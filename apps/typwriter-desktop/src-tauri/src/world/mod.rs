@@ -1,11 +1,12 @@
+mod package_index;
 mod progress;
+pub use package_index::{PackageIndex, PackageSnapshot, TemplateMetadata};
 pub use progress::TauriProgress;
 
 use chrono::Datelike;
 use ecow::EcoString;
 use log::{error, info};
 use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -16,7 +17,7 @@ use std::{
     },
     time::Instant,
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use typst::{
     diag::{FileError, FileResult},
     foundations::{Bytes, Datetime, Duration},
@@ -28,17 +29,10 @@ use typst::{
 };
 use typst_ide::IdeWorld;
 use typst_kit::{
-    downloader::{Downloader, ProgressDownloader, SystemDownloader},
+    downloader::{ProgressDownloader, SystemDownloader},
     fonts::{self, FontStore},
     packages::{FsPackages, SystemPackages, UniversePackages},
 };
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateMetadata {
-    pub path: String,
-    pub entrypoint: String,
-}
 
 pub struct EditorWorld {
     /// Workspace root on disk — updatable when the user opens a new folder.
@@ -121,17 +115,8 @@ pub struct EditorWorld {
     /// `PackageSpec` being fetched.
     packages: SystemPackages,
 
-    /// A separate (progress-free) downloader used only for fetching the package
-    /// index for autocomplete (`SystemPackages` owns its downloader and does
-    /// not expose it).
-    index_downloader: SystemDownloader,
-
-    /// Lazily cached list of all available packages and templates from the Typst registry.
-    /// Populated on the first call to `IdeWorld::packages()` or template queries.
-    package_index: OnceLock<(
-        Vec<(PackageSpec, Option<EcoString>)>,
-        HashMap<(EcoString, EcoString), TemplateMetadata>,
-    )>,
+    /// Disk-cached Typst Universe package index with ETag/TTL background refresh.
+    package_index: Arc<PackageIndex>,
 }
 
 impl EditorWorld {
@@ -175,6 +160,12 @@ impl EditorWorld {
         );
         let packages =
             SystemPackages::from_parts(data_dir, cache_dir, UniversePackages::new(downloader));
+        let index_cache_dir = app_handle
+            .path()
+            .app_cache_dir()
+            .ok()
+            .map(|dir| dir.join("package-index"));
+        let package_index = Arc::new(PackageIndex::new(index_cache_dir, user_agent));
         Self {
             root: RwLock::new(root),
             session_gate: RwLock::new(()),
@@ -195,8 +186,7 @@ impl EditorWorld {
             shadow_versions: RwLock::new(HashMap::new()),
             app_handle,
             packages,
-            index_downloader: SystemDownloader::new(user_agent),
-            package_index: OnceLock::new(),
+            package_index,
         }
     }
 
@@ -549,11 +539,20 @@ impl EditorWorld {
         &self.packages
     }
 
-    pub fn template_map(&self) -> &HashMap<(EcoString, EcoString), TemplateMetadata> {
-        &self
-            .package_index
-            .get_or_init(|| fetch_package_index(&self.index_downloader))
-            .1
+    pub fn package_snapshot(&self) -> &PackageSnapshot {
+        self.package_index.snapshot()
+    }
+
+    /// Kick off disk-cache load and conditional background refresh of the
+    /// Typst Universe package index. Non-blocking and safe to call at startup.
+    pub fn start_package_index_refresh(&self) {
+        self.package_index.start_background_load();
+    }
+
+    /// Ensure at least one package-index load/refresh attempt completes when
+    /// currently empty (used by the explicit Package Browser command).
+    pub fn ensure_package_index_for_browser(&self) {
+        self.package_index.wait_if_empty();
     }
 }
 
@@ -722,13 +721,10 @@ impl IdeWorld for EditorWorld {
 
     /// Returns all available packages from the Typst preview registry.
     ///
-    /// The index is fetched lazily on first call and cached for the app
-    /// lifetime. Returns an empty slice if the network is unavailable.
+    /// Served immediately from the in-memory/disk cache; refreshes in the
+    /// background when missing or stale.
     fn packages(&self) -> &[(PackageSpec, Option<EcoString>)] {
-        self.package_index
-            .get_or_init(|| fetch_package_index(&self.index_downloader))
-            .0
-            .as_slice()
+        self.package_index.packages()
     }
 
     /// Returns all file IDs currently known to the world (cached or shadowed).
@@ -739,107 +735,6 @@ impl IdeWorld for EditorWorld {
         ids.extend(self.shadow.read().keys().copied());
         ids.into_iter().collect()
     }
-}
-
-/// Download and parse the Typst preview package index from the registry.
-///
-/// Returns a `(Vec<(PackageSpec, Option<EcoString>)>, HashMap<(EcoString, EcoString), TemplateMetadata>)`
-/// suitable for [`IdeWorld::packages`] and template lookups. Returns empty collections on any error.
-fn fetch_package_index(
-    downloader: &SystemDownloader,
-) -> (
-    Vec<(PackageSpec, Option<EcoString>)>,
-    HashMap<(EcoString, EcoString), TemplateMetadata>,
-) {
-    const INDEX_URL: &str = "https://packages.typst.org/preview/index.json";
-    let t = Instant::now();
-
-    // The `&dyn Any` download key (`&"package index"`) matches the convention
-    // typst-kit uses for the index; it lets a progress wrapper skip it. This
-    // downloader has no wrapper, so the key is irrelevant here.
-    let data = match downloader.download(&"package index", INDEX_URL) {
-        Ok(d) => d,
-        Err(_) => {
-            info!(
-                "package_index: network error ({:.1}ms)",
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-            return (vec![], HashMap::new());
-        }
-    };
-
-    let json: serde_json::Value = match serde_json::from_slice(&data) {
-        Ok(v) => v,
-        Err(_) => {
-            info!(
-                "package_index: parse error ({:.1}ms)",
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-            return (vec![], HashMap::new());
-        }
-    };
-
-    let array = match json.as_array() {
-        Some(a) => a,
-        None => {
-            info!(
-                "package_index: invalid format ({:.1}ms)",
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-            return (vec![], HashMap::new());
-        }
-    };
-
-    let mut packages: Vec<(PackageSpec, Option<EcoString>)> = Vec::with_capacity(array.len());
-    let mut templates: HashMap<(EcoString, EcoString), TemplateMetadata> = HashMap::new();
-
-    for entry in array {
-        let Some(name) = entry.get("name").and_then(|n| n.as_str()) else {
-            continue;
-        };
-        let Some(version_str) = entry.get("version").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Ok(version) = version_str.parse::<typst::syntax::package::PackageVersion>() else {
-            continue;
-        };
-        let description = entry
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(EcoString::from);
-        let spec = PackageSpec {
-            namespace: EcoString::from("preview"),
-            name: EcoString::from(name),
-            version,
-        };
-
-        if let Some(tmpl) = entry.get("template").and_then(|t| t.as_object()) {
-            let path = tmpl
-                .get("path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("template")
-                .to_string();
-            let entrypoint = tmpl
-                .get("entrypoint")
-                .and_then(|e| e.as_str())
-                .unwrap_or("main.typ")
-                .to_string();
-            templates.insert(
-                (spec.namespace.clone(), spec.name.clone()),
-                TemplateMetadata { path, entrypoint },
-            );
-        }
-
-        packages.push((spec, description));
-    }
-
-    info!(
-        "package_index: fetched {} packages, {} templates ({:.1}ms)",
-        packages.len(),
-        templates.len(),
-        t.elapsed().as_secs_f64() * 1000.0
-    );
-    (packages, templates)
 }
 
 #[cfg(test)]

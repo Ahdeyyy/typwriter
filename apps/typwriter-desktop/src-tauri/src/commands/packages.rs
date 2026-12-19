@@ -11,7 +11,6 @@ use ecow::EcoString;
 use log::info;
 use serde::Serialize;
 use tauri::State;
-use typst_ide::IdeWorld;
 
 use crate::world::{EditorWorld, TemplateMetadata};
 
@@ -39,16 +38,29 @@ pub struct PackageEntry {
 /// Returns an empty list when the index could not be fetched (offline, first
 /// run). That is deliberately not an error: the browser shows an empty state,
 /// and the editor keeps working.
-#[tauri::command(async)]
-pub fn list_packages(world: State<'_, Arc<EditorWorld>>) -> Vec<PackageEntry> {
+#[tauri::command]
+pub async fn list_packages(
+    world: State<'_, Arc<EditorWorld>>,
+) -> Result<Vec<PackageEntry>, String> {
     let t = Instant::now();
-    let templates = world.template_map();
+    // If the index is currently empty (e.g. cold first launch or previously
+    // offline), give a fresh load/fetch attempt a chance to complete so the
+    // browser doesn't falsely show an empty state. Offload the blocking wait so
+    // it never parks a Tokio async worker thread.
+    let world_for_wait = Arc::clone(world.inner());
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        world_for_wait.ensure_package_index_for_browser();
+    })
+    .await;
+
+    let snapshot = world.package_snapshot();
+    let templates = &snapshot.templates;
 
     // One bucket per (namespace, name), collecting every version seen.
     let mut buckets: HashMap<(String, String), Vec<(typst::syntax::package::PackageVersion, Option<String>)>> =
         HashMap::new();
 
-    for (spec, description) in world.packages() {
+    for (spec, description) in &snapshot.packages {
         buckets
             .entry((spec.namespace.to_string(), spec.name.to_string()))
             .or_default()
@@ -87,5 +99,5 @@ pub fn list_packages(world: State<'_, Arc<EditorWorld>>) -> Vec<PackageEntry> {
         entries.len(),
         t.elapsed().as_secs_f64() * 1000.0
     );
-    entries
+    Ok(entries)
 }

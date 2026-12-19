@@ -92,7 +92,7 @@
     result.match(
       (entries) => {
         templatePackages = entries.filter((e) => e.isTemplate);
-        templatesLoaded = true;
+        templatesLoaded = entries.length > 0;
         templatesLoading = false;
       },
       (err) => {

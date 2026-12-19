@@ -33,6 +33,7 @@
   let packages = $state<PackageEntry[]>([]);
   let loading = $state(false);
   let loaded = false;
+  let loadInFlight = false;
 
   // Initialize workspace from template state
   let initDialogOpen = $state(false);
@@ -90,19 +91,21 @@
     selected = 0;
     void tick().then(() => inputEl?.focus());
 
-    // Fetched once per session. The Rust side caches the index for the app
-    // lifetime, so a second call would be cheap anyway — this just avoids the
-    // round-trip and the loading flash.
-    if (loaded) return;
+    // Cache non-empty results for the session to avoid a loading flash on
+    // reopen, but allow reopening after reconnecting to retry when empty.
+    if (loaded || loadInFlight) return;
+    loadInFlight = true;
     loading = true;
     void listPackages().match(
       (entries) => {
         packages = entries;
-        loaded = true;
+        loaded = entries.length > 0;
+        loadInFlight = false;
         loading = false;
       },
       (err) => {
         logError("package browser: listing failed:", err);
+        loadInFlight = false;
         loading = false;
       },
     );

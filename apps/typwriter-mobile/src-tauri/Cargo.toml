@@ -45,6 +45,9 @@ typst-html = "0.15.1"
 typst-kit = { version = "0.15.1", features = ["embedded-fonts", "scan-fonts", "system-packages", "universe-packages", "system-downloader"] }
 typstyle-core = "0.15"
 ecow = { version = "0.2", features = ["serde"] }
+ureq = { version = "2", default-features = false, features = ["native-tls", "gzip"] }
+native-tls = "0.2"
+env_proxy = "0.4"
 png = "0.18"
 zip = { version = "=9.8.1", default-features = false, features = ["deflate"] }
 base64 = "0.23"

@@ -8,14 +8,13 @@
 
 use chrono::Datelike;
 use ecow::EcoString;
-use log::info;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        OnceLock,
+        Arc,
     },
     time::{Duration as StdDuration, SystemTime},
 };
@@ -30,10 +29,12 @@ use typst::{
 };
 use typst_ide::IdeWorld;
 use typst_kit::{
-    downloader::{Downloader, SystemDownloader},
+    downloader::SystemDownloader,
     fonts::FontStore,
     packages::{FsPackages, SystemPackages, UniversePackages},
 };
+
+use crate::package_index::PackageIndex;
 
 /// One cached file: either a parsed source (text) or raw bytes (binary asset).
 enum FileSlot {
@@ -116,10 +117,8 @@ pub struct MobileWorld {
     /// Package resolution: custom data/cache dirs (an app-reachable folder)
     /// backed by Typst Universe downloads for missing packages.
     packages: SystemPackages,
-    /// A separate downloader used only for fetching the package index for
-    /// autocomplete (`SystemPackages` owns its downloader privately).
-    index_downloader: SystemDownloader,
-    package_index: OnceLock<Vec<(PackageSpec, Option<EcoString>)>>,
+    /// Disk-cached Typst Universe package index with ETag/TTL background refresh.
+    package_index: Arc<PackageIndex>,
     /// "Now" (UTC instant), chosen once per compile so a document compiled
     /// across midnight doesn't straddle two dates. Cleared by `revalidate()`.
     now: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
@@ -155,7 +154,11 @@ impl MobileWorld {
         local_file_id(Path::new("__no-main__")).expect("sentinel path is valid")
     }
 
-    pub fn new(package_cache: Option<PathBuf>, package_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        package_cache: Option<PathBuf>,
+        package_dir: Option<PathBuf>,
+        index_cache_dir: Option<PathBuf>,
+    ) -> Self {
         let user_agent = "typwriter-mobile";
         let packages = SystemPackages::from_parts(
             package_dir.map(FsPackages::new),
@@ -182,8 +185,7 @@ impl MobileWorld {
             font_loads: AtomicUsize::new(0),
             slots: Mutex::new(HashMap::new()),
             packages,
-            index_downloader: SystemDownloader::new(user_agent),
-            package_index: OnceLock::new(),
+            package_index: Arc::new(PackageIndex::new(index_cache_dir, user_agent.to_string())),
             now: Mutex::new(None),
         }
     }
@@ -243,6 +245,12 @@ impl MobileWorld {
             let _ = self.fonts_cv.wait_for(&mut ready, timeout);
         }
         *ready
+    }
+
+    /// Kick off disk-cache load and conditional background refresh of the
+    /// Typst Universe package index. Non-blocking and safe to call at startup.
+    pub fn start_package_index_refresh(&self) {
+        self.package_index.start_background_load();
     }
 
     /// Update the workspace root and flush all caches. Cached paths are
@@ -533,9 +541,7 @@ impl IdeWorld for MobileWorld {
     }
 
     fn packages(&self) -> &[(PackageSpec, Option<EcoString>)] {
-        self.package_index
-            .get_or_init(|| fetch_package_index(&self.index_downloader))
-            .as_slice()
+        self.package_index.packages()
     }
 
     fn files(&self) -> Vec<FileId> {
@@ -544,47 +550,6 @@ impl IdeWorld for MobileWorld {
         ids.extend(self.slots.lock().keys().copied());
         ids.into_iter().collect()
     }
-}
-
-/// Download and parse the Typst preview package index. Returns an empty vec on
-/// any network or parse error (cached, so we don't retry per keystroke).
-fn fetch_package_index(downloader: &SystemDownloader) -> Vec<(PackageSpec, Option<EcoString>)> {
-    const INDEX_URL: &str = "https://packages.typst.org/preview/index.json";
-    // The `&dyn Any` download key matches the convention typst-kit uses for
-    // the index; this downloader has no progress wrapper, so it's irrelevant.
-    let data = match downloader.download(&"package index", INDEX_URL) {
-        Ok(d) => d,
-        Err(_) => return vec![],
-    };
-    let json: serde_json::Value = match serde_json::from_slice(&data) {
-        Ok(v) => v,
-        Err(_) => return vec![],
-    };
-    let Some(array) = json.as_array() else {
-        return vec![];
-    };
-    let packages: Vec<(PackageSpec, Option<EcoString>)> = array
-        .iter()
-        .filter_map(|entry| {
-            let name = entry.get("name")?.as_str()?;
-            let version_str = entry.get("version")?.as_str()?;
-            let version: typst::syntax::package::PackageVersion = version_str.parse().ok()?;
-            let description = entry
-                .get("description")
-                .and_then(|d| d.as_str())
-                .map(EcoString::from);
-            Some((
-                PackageSpec {
-                    namespace: EcoString::from("preview"),
-                    name: EcoString::from(name),
-                    version,
-                },
-                description,
-            ))
-        })
-        .collect();
-    info!("package_index: fetched {} packages", packages.len());
-    packages
 }
 
 #[cfg(test)]
@@ -642,7 +607,7 @@ mod tests {
     /// A world rooted at `root`. Package dirs are `None` — no test here
     /// resolves a package, and that keeps the network out of the picture.
     fn world_at(root: &Path) -> MobileWorld {
-        let world = MobileWorld::new(None, None);
+        let world = MobileWorld::new(None, None, None);
         world.set_root(root.to_path_buf());
         world
     }

@@ -285,6 +285,7 @@ pub fn run() {
             // workspace is opened. Never blocks startup; workspace open and
             // the compile worker call this again as a (free) safety net.
             world.ensure_fonts_loading();
+            world.start_package_index_refresh();
 
             Ok(())
         })

@@ -6548,8 +6548,10 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "ecow",
+ "env_proxy",
  "log",
  "lru",
+ "native-tls",
  "notify",
  "openssl",
  "parking_lot 0.13.0",
@@ -6579,6 +6581,7 @@ dependencies = [
  "typst-render",
  "typst-svg",
  "typstyle-core",
+ "ureq",
  "zip",
 ]
 

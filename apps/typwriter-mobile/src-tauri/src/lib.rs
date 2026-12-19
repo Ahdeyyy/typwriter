@@ -7,6 +7,7 @@ mod compiler;
 mod document;
 mod folders;
 mod fonts;
+mod package_index;
 mod renderer;
 mod spell;
 mod watcher;
@@ -110,7 +111,13 @@ pub fn run() {
             // main thread — that stalled the whole app at startup whenever a
             // fonts folder had been picked. The full font set loads on a
             // background thread and is swapped in when ready.
-            let world = Arc::new(MobileWorld::new(cache, pkgdir));
+            let index_cache_dir = handle
+                .path()
+                .app_cache_dir()
+                .ok()
+                .map(|dir| dir.join("package-index"));
+            let world = Arc::new(MobileWorld::new(cache, pkgdir, index_cache_dir));
+            world.start_package_index_refresh();
             app.manage(world.clone());
             fonts::load_in_background(handle, world);
             app.manage(Arc::new(CompileState::default()));
