@@ -59,6 +59,19 @@ pub fn run() {
                     .expect("static 404 builds")
             };
 
+            let png_response = |bytes: Vec<u8>| {
+                tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::OK)
+                    .header(tauri::http::header::CONTENT_TYPE, "image/png")
+                    .header(
+                        tauri::http::header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable",
+                    )
+                    .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(bytes)
+                    .expect("png response builds")
+            };
+
             let Some((fp, bucket)) = parse_preview_key(request.uri().path()) else {
                 responder.respond(not_found());
                 return;
@@ -71,22 +84,22 @@ pub fn run() {
                 responder.respond(not_found());
                 return;
             };
+
+            // Fast path: serve hot RAM cache hits without a blocking-pool hop.
+            // `try_get_cached` uses `try_lock()`, so it never blocks the handler thread.
+            if let Some(bytes) = renderer.try_get_cached(fp, bucket) {
+                responder.respond(png_response(bytes.to_vec()));
+                return;
+            }
+
+            let fp = fp.to_string();
             let state = state.inner().clone();
             let renderer = renderer.inner().clone();
 
             // Rendering can take 50–300 ms; never block the protocol thread.
             tauri::async_runtime::spawn_blocking(move || {
                 let response = match renderer.render(&state, &fp, bucket) {
-                    Some(bytes) => tauri::http::Response::builder()
-                        .status(tauri::http::StatusCode::OK)
-                        .header(tauri::http::header::CONTENT_TYPE, "image/png")
-                        .header(
-                            tauri::http::header::CACHE_CONTROL,
-                            "public, max-age=31536000, immutable",
-                        )
-                        .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .body(bytes)
-                        .expect("png response builds"),
+                    Some(bytes) => png_response(bytes.to_vec()),
                     None => not_found(),
                 };
                 responder.respond(response);

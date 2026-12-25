@@ -121,7 +121,9 @@ pub async fn read_file(
     let workspace = workspace.inner().clone();
     let world = world.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _gate = world.session_gate.write();
+        // Shared read lock: reading a file never replaces the session root and
+        // should not stall behind an in-flight compile.
+        let _gate = world.session_gate.read();
         if let Some(session) = workspace.document.lock().as_ref() {
             if rel_path != session.name {
                 return Err("Only the opened document is accessible in this session".into());
@@ -210,7 +212,9 @@ pub async fn save_file(
     let world = world.inner().clone();
     let watcher = watcher.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _gate = world.session_gate.write();
+        // Shared read lock: saving a file mutates its own sync/document/slot
+        // locks and should not stall behind an in-flight compile.
+        let _gate = world.session_gate.read();
         if crate::document::save(
             &app,
             &workspace,
@@ -323,7 +327,17 @@ pub async fn get_completions(
         let doc = compile.document.lock().clone();
         let doc_ref: Option<&PagedDocument> = doc.as_deref();
 
-        let source = Source::new(id, text);
+        // Reuse the cached parsed Source and apply `replace(&text)` incrementally
+        // so untouched syntax nodes & span IDs stay intact for comemo memoization.
+        let source = match world.source(id) {
+            Ok(mut cached) => {
+                if cached.text() != text {
+                    cached.replace(&text);
+                }
+                cached
+            }
+            Err(_) => Source::new(id, text),
+        };
         let query_world = CompletionWorld {
             inner: &*world,
             source: source.clone(),

@@ -72,13 +72,13 @@
       layout.previewPinned = !layout.previewPinned;
       if (!layout.previewPinned) return;
       await editor.flush();
-      if (compileStore.stale) await compileStore.run();
+      await compileStore.ensureFresh();
       return;
     }
     previewStartPage = null;
     app.openOverlay("preview"); // opens immediately (skeleton / last pages)
     await editor.flush(); // persist current text
-    if (compileStore.stale) await compileStore.run();
+    await compileStore.ensureFresh();
     // Only meaningful against the document we just compiled, hence after the
     // run; a null result (caret in code, or nothing rendered) leaves the
     // preview at the top.
@@ -156,7 +156,9 @@
 
     <div class="relative flex min-w-0 flex-1 flex-col">
       <main class="min-h-0 flex-1">
-        {#if editor.loading}
+        {#if editor.fileKind === "text"}
+          <EditorHost />
+        {:else if editor.loading}
           <div class="flex flex-col gap-2 p-4" style:padding-top="var(--editor-pad-top)">
             {#each [0, 1, 2, 3, 4, 5, 6, 7] as id (id)}
               <Skeleton class="h-4 w-full" />
@@ -170,8 +172,6 @@
           <div class="text-muted-foreground flex h-full items-center justify-center p-8 text-center text-sm">
             This file type can't be opened in the editor.
           </div>
-        {:else if editor.fileKind === "text"}
-          <EditorHost />
         {:else}
           <EmptyTab />
         {/if}

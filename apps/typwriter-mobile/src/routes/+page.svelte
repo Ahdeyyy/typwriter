@@ -27,15 +27,19 @@
     const version = workspace.version;
     const documentOpening = startDocumentOpening();
     const restoreWorkspace = async () => {
-      await settings.init();
-      await documentOpening.ready;
+      // Run settings hydration, pending OS file opens, and workspace listing
+      // concurrently instead of serially to cut cold-start waterfall latency.
+      const [, , listResult] = await Promise.all([
+        settings.init(),
+        documentOpening.ready,
+        workspace.refreshList(),
+      ]);
       if (disposed || version !== workspace.version) return;
       // Re-open the previously active workspace on launch. Silently fall back
       // to the home screen if it no longer exists.
       const last = settings.lastWorkspace;
       if (last) {
-        const result = await workspace.refreshList();
-        if (disposed || version !== workspace.version || result.isErr()) return;
+        if (listResult.isErr()) return;
         // Ids replaced names; a name saved by an older build still finds its
         // (app-storage) workspace.
         const target = workspace.workspaces.find(

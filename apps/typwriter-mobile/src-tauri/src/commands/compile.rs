@@ -14,7 +14,7 @@ use tauri::{AppHandle, State};
 use typst_layout::PagedDocument;
 
 use crate::{
-    compiler::{serialize_diags, CompileResult, CompileState, PageMeta},
+    compiler::{fingerprint_pages, serialize_diags, CompileResult, CompileState, PageMeta},
     workspace::WorkspaceState,
     world::MobileWorld,
 };
@@ -31,7 +31,11 @@ pub async fn compile(
     let workspace = workspace.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _gate = world.session_gate.write();
+        // Hold `session_gate.read()` (not `.write()`) so tab switches, saves,
+        // and completions can proceed concurrently while a compile runs;
+        // `compile_lock` serializes overlapping compile invocations.
+        let _gate = world.session_gate.read();
+        let _compile_guard = state.compile_lock.lock();
         crate::document::refresh(&app, &workspace)?;
         Ok(run_compile(&world, &state))
     })
@@ -44,10 +48,18 @@ fn run_compile(world: &MobileWorld, state: &CompileState) -> CompileResult {
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
     // Give the background font load a chance to finish so the first compile
-    // doesn't render with the embedded-only set. Bounded: a hung SAF read
-    // must never freeze the pipeline, so after the timeout we compile with
-    // whatever fonts are installed.
+    // doesn't render with the embedded-only set. Bounded and cancellable on
+    // workspace/document switches so a slow SAF font scan never stalls switches.
     if !world.wait_for_fonts(std::time::Duration::from_secs(10)) {
+        if world.session_change_pending() {
+            return CompileResult {
+                generation,
+                pages: None,
+                errors: vec![],
+                warnings: vec![],
+                compile_ms: t.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
         warn!(
             "compile: gen={generation} font load did not finish within 10s — \
              compiling with the embedded set only ({} families available)",
@@ -72,19 +84,25 @@ fn run_compile(world: &MobileWorld, state: &CompileState) -> CompileResult {
     }
 
     let result = typst::compile::<PagedDocument>(world);
+    // Bound Typst's global memoization cache across long mobile sessions while
+    // retaining hot incremental entries for fast repeat compiles.
+    typst::comemo::evict(10);
     let warnings = serialize_diags(world, &result.warnings);
 
     let compile_ms = t.elapsed().as_secs_f64() * 1000.0;
     match result.output {
         Ok(doc) => {
-            // Fingerprint each page and build the lookup map.
-            let mut lookup: HashMap<String, usize> = HashMap::new();
+            // Stable content-only page fingerprints (parallelized for multi-page
+            // docs) so unchanged pages hit both RAM LRU and WebView HTTP cache.
+            let fps = fingerprint_pages(&doc);
+            let mut lookup: HashMap<String, usize> = HashMap::with_capacity(fps.len());
             let pages: Vec<PageMeta> = doc
                 .pages()
                 .iter()
+                .zip(fps)
                 .enumerate()
-                .map(|(i, page)| {
-                    let fp = format!("{:032x}", typst::utils::hash128(&page.frame));
+                .map(|(i, (page, raw_fp))| {
+                    let fp = format!("{raw_fp:032x}");
                     lookup.insert(fp.clone(), i);
                     PageMeta {
                         fingerprint: fp,

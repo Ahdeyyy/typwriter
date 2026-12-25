@@ -86,7 +86,7 @@ export function initBodyLockSafety() {
 
   const target = window;
   const onPointerDown = () => {
-    if (!anyModalOpen() && (body.style.pointerEvents === "none" || body.style.overflow === "hidden")) {
+    if ((body.style.pointerEvents === "none" || body.style.overflow === "hidden") && !anyModalOpen()) {
       releaseIfStuck();
     }
   };

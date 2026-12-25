@@ -26,7 +26,7 @@ use crate::{
     },
     watcher::WatcherState,
     workspace::{
-        build_tree, detect_main_file, read_meta, remap_meta, resolve_in_root, update_meta,
+        build_tree, detect_main_file_in_tree, read_meta, remap_meta, resolve_in_root, update_meta,
         workspaces_root, EntryChange, FileNode, MetaRemap, WorkspaceInfo, WorkspaceMeta,
         WorkspaceState,
     },
@@ -176,37 +176,48 @@ fn folder_meta(entry: &FolderEntry) -> WorkspaceMeta {
 
 #[tauri::command]
 pub async fn list_workspaces(app: AppHandle) -> Result<Vec<WorkspaceMeta>, String> {
-    let root = root_dir(&app);
-    let system = system_dir(&app);
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = root_dir(&app);
+        let system = system_dir(&app);
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+                Ok(_) => false,
+                Err(_) => entry.path().is_dir(),
+            };
+            if !is_dir {
+                continue;
+            }
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let meta = read_meta(&path);
+            out.push(WorkspaceMeta {
+                id: app_id(name),
+                name: name.to_string(),
+                path: path.to_string_lossy().into_owned(),
+                kind: "app",
+                last_opened_ms: meta.last_opened_ms,
+                system: system.as_deref() == Some(path.as_path()),
+            });
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        let meta = read_meta(&path);
-        out.push(WorkspaceMeta {
-            id: app_id(name),
-            name: name.to_string(),
-            path: path.to_string_lossy().into_owned(),
-            kind: "app",
-            last_opened_ms: meta.last_opened_ms,
-            system: system.as_deref() == Some(path.as_path()),
+        out.extend(registry::read(&app).folders.iter().map(folder_meta));
+        out.sort_by(|a, b| {
+            b.last_opened_ms
+                .cmp(&a.last_opened_ms)
+                .then(a.name.cmp(&b.name))
         });
-    }
-    out.extend(registry::read(&app).folders.iter().map(folder_meta));
-    out.sort_by(|a, b| {
-        b.last_opened_ms
-            .cmp(&a.last_opened_ms)
-            .then(a.name.cmp(&b.name))
-    });
-    Ok(out)
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Where "New workspace" will create the next one, as a readable label, or
@@ -425,39 +436,23 @@ fn open_workspace_blocking(
         }
     };
 
+    // Build the file tree once before taking `session_gate` so we reuse it for
+    // both main-file detection and the returned WorkspaceInfo, keeping the
+    // session write lock as brief as possible.
+    let tree = build_tree(&dir);
+
     // Record last-opened and persist the resolved main file in one pass.
     let mut main_file = None;
     let meta = update_meta(&dir, |meta| {
-        main_file = detect_main_file(&dir, meta.main_file.as_deref());
+        main_file = detect_main_file_in_tree(&dir, &tree, meta.main_file.as_deref());
         meta.main_file = main_file.clone();
         meta.last_opened_ms = Some(now_ms());
     })?;
 
-    let _gate = world.session_gate.write();
-    *workspace.document.lock() = None;
-    // Stops the previous folder's polling, if any.
-    workspace.replace_sync(sync.clone());
-    *workspace.root.write() = Some(dir.clone());
-    world.set_root(dir.clone());
-    // Follow the new root. This also tears down the previous workspace's
-    // watcher, whose paths mean nothing here. A folder workspace needs none:
-    // nothing but the folder sync writes to its private mirror, and the sync
-    // reports what it brings in itself — no second poll, no extra latency.
-    match &sync {
-        None => watcher.start(dir.clone(), app.clone()),
-        Some(sync) => {
-            watcher.stop();
-            sync.set_hot(meta.active_tab.clone());
-            sync.start_polling(false);
-        }
-    }
-    // Drop the previous workspace's compiled document so the preview (and PDF
-    // export) can never serve the old workspace's pages after a switch.
-    *compile.document.lock() = None;
-    compile.page_lookup.lock().clear();
-    if let Some(rel) = &main_file {
-        world.set_main(world.rel_to_id(rel)?);
-    }
+    let main_id = match &main_file {
+        Some(rel) => Some(world.rel_to_id(rel)?),
+        None => None,
+    };
 
     let still_exists = |rel: &str| {
         resolve_in_root(&dir, rel)
@@ -483,6 +478,33 @@ fn open_workspace_blocking(
     // file it falls back to.
     let cursor = meta.cursor.filter(|_| active_tab.is_some());
 
+    {
+        let _gate = world.lock_session_for_change();
+        *workspace.document.lock() = None;
+        // Stops the previous folder's polling, if any.
+        workspace.replace_sync(sync.clone());
+        *workspace.root.write() = Some(dir.clone());
+        world.set_root(dir.clone());
+        // Drop the previous workspace's compiled document so the preview (and PDF
+        // export) can never serve the old workspace's pages after a switch.
+        *compile.document.lock() = None;
+        compile.page_lookup.lock().clear();
+        if let Some(id) = main_id {
+            world.set_main(id);
+        }
+    }
+
+    // Start watching / polling after releasing `session_gate` so frontend reads
+    // and compilation can begin immediately.
+    match &sync {
+        None => watcher.start(dir.clone(), app.clone()),
+        Some(sync) => {
+            watcher.stop();
+            sync.set_hot(meta.active_tab.clone());
+            sync.start_polling(false);
+        }
+    }
+
     info!(
         "open_workspace: {name:?} main={main_file:?} tabs={} ({:.1}ms)",
         open_tabs.len(),
@@ -492,7 +514,7 @@ fn open_workspace_blocking(
         id,
         name,
         root: dir.to_string_lossy().into_owned(),
-        tree: build_tree(&dir),
+        tree,
         main_file,
         last_file,
         open_tabs,
@@ -824,9 +846,12 @@ pub async fn rescan_workspace(
                 warn!("rescan: folder sync failed: {e}");
             }
         }
-        let _gate = world.session_gate.write();
+        let _gate = world.session_gate.read();
         crate::document::refresh(&app, &workspace)?;
-        world.clear_cache();
+        // Content-verified revalidation catches even same-length/same-mtime
+        // external replacements while keeping immutable package files and
+        // unchanged `Source` trees warm for incremental compilation.
+        world.revalidate_for_resume();
         tree_of(&workspace)
     })
     .await

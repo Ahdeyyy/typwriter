@@ -109,6 +109,9 @@ class KeyboardVisibility {
     const vv = window.visualViewport;
     const root = document.documentElement;
 
+    let lastAppHeight = -1;
+    let lastInsetTop = -1;
+
     const apply = () => {
       this.frame = 0;
       // A width change means rotation; the remembered height is for the old one.
@@ -138,8 +141,15 @@ class KeyboardVisibility {
       if (covered < KEYBOARD_MIN_PX) this.baseHeight = Math.max(this.baseHeight, layoutH);
 
       const shrunk = this.baseHeight - layoutH;
-      root.style.setProperty("--app-height", `${Math.max(0, layoutH - inset)}px`);
-      root.style.setProperty("--app-inset-top", `${panned}px`);
+      const nextAppHeight = Math.max(0, layoutH - inset);
+      if (nextAppHeight !== lastAppHeight) {
+        lastAppHeight = nextAppHeight;
+        root.style.setProperty("--app-height", `${nextAppHeight}px`);
+      }
+      if (panned !== lastInsetTop) {
+        lastInsetTop = panned;
+        root.style.setProperty("--app-inset-top", `${panned}px`);
+      }
       this.visible = covered > KEYBOARD_MIN_PX || shrunk > KEYBOARD_MIN_PX;
       // Whichever mode we're in, exactly one of the two terms is the keyboard.
       const measured = Math.max(covered, shrunk);

@@ -56,17 +56,27 @@ class CompletionStore {
       if (update.selectionSet) this.clear();
       return;
     }
+    const scope = completionScope(update.state);
     // Cached candidates are valid only while their surrounding syntax stays
     // unchanged. Changing an argument, string delimiter or path invalidates it.
     if (this.all.length) {
+      const hint = update.changes && update.startState ? update : undefined;
       const inRegion = this.snapshot && this.snapshot.view === update.view &&
-        this.snapshot.relPath === editor.relPath && canReuseCompletions(this.snapshot, update.state);
-      if (inRegion) this.refilter(update.state);
-      else this.clear();
+        this.snapshot.relPath === editor.relPath &&
+        canReuseCompletions(this.snapshot, update.state, scope, hint);
+      if (inRegion) {
+        if (this.snapshot) {
+          this.snapshot.lastDoc = update.state.doc;
+          this.snapshot.lastTo = head;
+        }
+        this.refilter(update.state);
+      } else {
+        this.clear();
+      }
     }
     const line = update.state.doc.lineAt(head);
     const before = update.state.doc.sliceString(line.from, head);
-    if (!autoTriggerApplies(before, completionScope(update.state))) {
+    if (!autoTriggerApplies(before, scope)) {
       this.clear();
       return;
     }
@@ -101,30 +111,39 @@ class CompletionStore {
     if (!relPath?.endsWith(".typ") || editor.view !== view || !view.state.selection.main.empty) return;
     const seq = this.requestSeq;
     const head = view.state.selection.main.head;
-    const text = view.state.doc.toString();
+    const startDoc = view.state.doc;
+    const text = startDoc.toString();
     const res = await getCompletions(relPath, text, head, explicit);
     if (seq !== this.requestSeq) return; // stale response
     if (editor.view !== view || editor.relPath !== relPath) return;
-    if (view.state.selection.main.head !== head || view.state.doc.toString() !== text) return;
+    const currentDoc = view.state.doc;
+    if (view.state.selection.main.head !== head) return;
+    if (currentDoc !== startDoc && currentDoc.toString() !== text) return;
     res.match(
-      (r) => this.adopt(view, relPath, r.completions.map(toStripItem), r.from),
+      (r) => this.adopt(view, relPath, text, currentDoc, r.completions.map(toStripItem), r.from),
       () => this.clear(),
     );
   }
 
   /** Install a fresh candidate set and pick the anchor it replaces from. */
-  private adopt(view: EditorView, relPath: string, all: StripItem[], typstFrom: number) {
+  private adopt(
+    view: EditorView,
+    relPath: string,
+    text: string,
+    doc: EditorState["doc"],
+    all: StripItem[],
+    typstFrom: number,
+  ) {
     const state = view.state;
     if (!all.length || typstFrom < 0 || typstFrom > state.selection.main.head) {
       this.clear();
       return;
     }
     this.all = all;
-    const text = state.doc.toString();
     const to = state.selection.main.head;
     const scope = completionScope(state);
     this.from = completionAnchor(text, to, typstFrom, scope, all);
-    this.snapshot = { text, from: this.from, to, scope, view, relPath };
+    this.snapshot = { text, from: this.from, to, scope, lastDoc: doc, lastTo: to, view, relPath };
     this.refilter(state);
   }
 

@@ -2,15 +2,19 @@ import { appDataDir, documentDir, homeDir, join } from "@tauri-apps/api/path";
 import { displayPath, workspaceLocation, type DisplayPathRoot } from "#lib/paths.ts";
 
 class PathDisplayStore {
-  private roots = $state<DisplayPathRoot[]>([]);
+  private roots = $state.raw<DisplayPathRoot[]>([]);
   /** Where managed workspaces live — mirrors `workspaces_root` in
    *  src-tauri/src/workspace.rs (`<documents>/Typwriter`, else
    *  `<app data>/workspaces`). Both candidates are listed: which one the
    *  backend picked depends on whether Documents resolved there. */
-  private workspaceRoots = $state<string[]>([]);
+  private workspaceRoots = $state.raw<string[]>([]);
+  private started = false;
 
-  constructor() {
-    if (typeof window === "undefined") return;
+  /** Resolve OS roots lazily on first display query instead of during cold
+   *  module import, keeping startup IPC out of the critical first-paint path. */
+  private ensureLoaded() {
+    if (this.started || typeof window === "undefined") return;
+    this.started = true;
 
     // Home may be unavailable on Android. Resolve each directory separately
     // so managed storage and Documents still get readable labels.
@@ -37,6 +41,7 @@ class PathDisplayStore {
   }
 
   format(path: string): string {
+    this.ensureLoaded();
     return displayPath(path, this.roots);
   }
 
@@ -44,6 +49,7 @@ class PathDisplayStore {
    *  storage root, or `null` when it is the shared managed folder (or not yet
    *  known). */
   location(path: string): string | null {
+    this.ensureLoaded();
     if (this.workspaceRoots.length === 0) return null;
     return workspaceLocation(path, this.workspaceRoots, this.roots);
   }

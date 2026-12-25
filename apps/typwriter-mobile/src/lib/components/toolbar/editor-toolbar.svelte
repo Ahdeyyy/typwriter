@@ -115,7 +115,7 @@
 <!-- Floating pill toolbar, styled like the phone header's buttons: a
      translucent, blurred pill over the text. Transparent wrapper keeps the pill
      off the edges and anchors the heading picker directly above it. -->
-<div class="relative shrink-0 px-2 pb-2">
+<div class="relative shrink-0 px-2 pb-2" data-no-ripple>
   {#if headingOpen}
     <!-- Outside-tap catcher. Keeps editor focus so the keyboard stays up. -->
     <button

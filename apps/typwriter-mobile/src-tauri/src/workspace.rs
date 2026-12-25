@@ -117,7 +117,7 @@ pub struct WorkspaceInfo {
 }
 
 /// Per-workspace metadata persisted at `<workspace>/.typwriter/mobile.json`.
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceMetaFile {
     pub main_file: Option<String>,
@@ -283,16 +283,19 @@ pub fn read_meta(workspace_root: &Path) -> WorkspaceMetaFile {
 static META_LOCK: Mutex<()> = Mutex::new(());
 
 /// Read a workspace's metadata, apply `edit`, and write it back as one
-/// operation with respect to every other `update_meta` call. Returns the
-/// metadata as persisted.
+/// operation with respect to every other `update_meta` call — skipping the disk
+/// write when the metadata did not change. Returns the resulting metadata.
 pub fn update_meta(
     workspace_root: &Path,
     edit: impl FnOnce(&mut WorkspaceMetaFile),
 ) -> Result<WorkspaceMetaFile, String> {
     let _guard = META_LOCK.lock();
-    let mut meta = read_meta(workspace_root);
+    let before = read_meta(workspace_root);
+    let mut meta = before.clone();
     edit(&mut meta);
-    write_meta(workspace_root, &meta)?;
+    if meta != before {
+        write_meta(workspace_root, &meta)?;
+    }
     Ok(meta)
 }
 
@@ -302,6 +305,8 @@ fn write_meta(workspace_root: &Path, meta: &WorkspaceMetaFile) -> Result<(), Str
     let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(META_FILE), json).map_err(|e| e.to_string())
 }
+
+const MAX_TREE_DEPTH: usize = 32;
 
 /// Build the file tree rooted at `root`. Directories first, then files, each
 /// alphabetical; hidden entries (`.`-prefixed, incl. `.typwriter`) are skipped.
@@ -315,40 +320,49 @@ pub fn build_tree(root: &Path) -> FileNode {
         name,
         rel_path: String::new(),
         is_dir: true,
-        children: read_children(root, root),
+        children: read_children(root, "", 0),
     }
 }
 
-fn read_children(dir: &Path, root: &Path) -> Vec<FileNode> {
+fn read_children(dir: &Path, parent_rel: &str, depth: usize) -> Vec<FileNode> {
+    if depth >= MAX_TREE_DEPTH {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut dirs: Vec<FileNode> = Vec::new();
     let mut files: Vec<FileNode> = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        let os_name = entry.file_name();
+        let Some(file_name) = os_name.to_str() else {
             continue;
         };
         if file_name.starts_with('.') {
             continue; // hides dot-files and .typwriter
         }
-        let rel_path = path
-            .strip_prefix(root)
-            .ok()
-            .and_then(|p| p.to_str())
-            .map(|s| s.replace('\\', "/"))
-            .unwrap_or_default();
-        let is_dir = path.is_dir();
+        // `entry.file_type()` avoids an extra stat syscall per entry on Android/Linux.
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+            Ok(_) => false,
+            Err(_) => entry.path().is_dir(),
+        };
+        let rel_path = if parent_rel.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{parent_rel}/{file_name}")
+        };
+        let children = if is_dir {
+            read_children(&entry.path(), &rel_path, depth + 1)
+        } else {
+            Vec::new()
+        };
         let node = FileNode {
             name: file_name.to_string(),
             rel_path,
             is_dir,
-            children: if is_dir {
-                read_children(&path, root)
-            } else {
-                Vec::new()
-            },
+            children,
         };
         if is_dir {
             dirs.push(node);
@@ -356,15 +370,18 @@ fn read_children(dir: &Path, root: &Path) -> Vec<FileNode> {
             files.push(node);
         }
     }
-    let by_name = |a: &FileNode, b: &FileNode| a.name.to_lowercase().cmp(&b.name.to_lowercase());
-    dirs.sort_by(by_name);
-    files.sort_by(by_name);
+    dirs.sort_by_cached_key(|n| n.name.to_lowercase());
+    files.sort_by_cached_key(|n| n.name.to_lowercase());
     dirs.into_iter().chain(files).collect()
 }
 
-/// Detect the main file for a freshly opened workspace: persisted setting if it
-/// still exists, else `main.typ`, else the first `*.typ` found, else none.
-pub fn detect_main_file(root: &Path, persisted: Option<&str>) -> Option<String> {
+/// Detect the main file for a freshly opened workspace using an already-built
+/// file tree so opening doesn't walk the workspace directory twice.
+pub fn detect_main_file_in_tree(
+    root: &Path,
+    tree: &FileNode,
+    persisted: Option<&str>,
+) -> Option<String> {
     if let Some(rel) = persisted {
         if root.join(rel).is_file() {
             return Some(rel.to_string());
@@ -373,34 +390,19 @@ pub fn detect_main_file(root: &Path, persisted: Option<&str>) -> Option<String> 
     if root.join("main.typ").is_file() {
         return Some("main.typ".to_string());
     }
-    first_typ_file(root, root)
+    first_typ_in_tree(tree)
 }
 
-fn first_typ_file(dir: &Path, root: &Path) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut sorted: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| !n.starts_with('.'))
-                .unwrap_or(false)
-        })
-        .collect();
-    sorted.sort();
-    for path in &sorted {
-        if path.is_file() && path.extension().map_or(false, |e| e == "typ") {
-            return path
-                .strip_prefix(root)
-                .ok()
-                .and_then(|p| p.to_str())
-                .map(|s| s.replace('\\', "/"));
+fn first_typ_in_tree(node: &FileNode) -> Option<String> {
+    // Check direct files first (matching `first_typ_file`'s breadth-before-depth order).
+    for child in &node.children {
+        if !child.is_dir && child.name.ends_with(".typ") {
+            return Some(child.rel_path.clone());
         }
     }
-    for path in &sorted {
-        if path.is_dir() {
-            if let Some(found) = first_typ_file(path, root) {
+    for child in &node.children {
+        if child.is_dir {
+            if let Some(found) = first_typ_in_tree(child) {
                 return Some(found);
             }
         }

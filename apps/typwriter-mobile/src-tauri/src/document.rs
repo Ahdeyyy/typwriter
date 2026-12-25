@@ -282,7 +282,7 @@ pub async fn open_document(
         std::fs::create_dir_all(&root)
             .map_err(|e| format!("Cannot create the document's compilation directory: {e}"))?;
         let id = crate::world::local_file_id(Path::new(&name)).ok_or("Invalid document name")?;
-        let _gate = world.session_gate.write();
+        let _gate = world.lock_session_for_change();
         write_mirror(&root, &name, &source)
             .map_err(|e| format!("Cannot prepare the selected document for editing: {e}"))?;
         let session = DocumentSession {

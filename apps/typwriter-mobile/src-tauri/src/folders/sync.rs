@@ -276,9 +276,12 @@ impl FolderSync {
                 mirror: &self.mirror,
                 snapshot: &mut snapshot,
                 inbound: &mut inbound,
+                dirty: false,
             };
             let result = f(&mut ops);
-            persist(&self.mirror, &snapshot);
+            if ops.dirty {
+                persist(&self.mirror, &snapshot);
+            }
             result
         };
         self.report(inbound);
@@ -474,6 +477,8 @@ pub struct SyncOps<'a> {
     /// Changes copied *into* the mirror along the way (a conflict brings the
     /// other device's version in), reported once the lock is released.
     inbound: &'a mut Vec<FileChange>,
+    /// Whether `snapshot` was mutated and needs persisting.
+    dirty: bool,
 }
 
 impl SyncOps<'_> {
@@ -494,10 +499,13 @@ impl SyncOps<'_> {
                             self.inbound.push(change);
                         }
                         self.snapshot.insert(rel.to_string(), stamp);
+                        self.dirty = true;
                     }
                     None => {
                         remove_local(self.mirror, rel);
-                        self.snapshot.remove(rel);
+                        if self.snapshot.remove(rel).is_some() {
+                            self.dirty = true;
+                        }
                         self.inbound.push(FileChange {
                             rel_path: rel.to_string(),
                             kind: ChangeKind::Removed,
@@ -529,6 +537,7 @@ impl SyncOps<'_> {
         match self.remote.read(rel) {
             Ok(theirs) if theirs == local => {
                 self.snapshot.insert(rel.to_string(), stamp);
+                self.dirty = true;
                 true
             }
             _ => false,
@@ -554,18 +563,21 @@ impl SyncOps<'_> {
     pub fn rename(&mut self, from: &str, new_name: &str, to: &str) -> Result<(), String> {
         self.remote.rename(from, new_name)?;
         remap_keys(self.snapshot, from, Some(to));
+        self.dirty = true;
         Ok(())
     }
 
     pub fn move_into(&mut self, from: &str, new_parent: &str, to: &str) -> Result<(), String> {
         self.remote.move_into(from, new_parent)?;
         remap_keys(self.snapshot, from, Some(to));
+        self.dirty = true;
         Ok(())
     }
 
     pub fn remove(&mut self, rel: &str) -> Result<(), String> {
         self.remote.remove(rel)?;
         remap_keys(self.snapshot, rel, None);
+        self.dirty = true;
         Ok(())
     }
 
@@ -575,9 +587,12 @@ impl SyncOps<'_> {
         match self.remote.stat(rel) {
             Ok(Some(stamp)) => {
                 self.snapshot.insert(rel.to_string(), stamp);
+                self.dirty = true;
             }
             _ => {
-                self.snapshot.remove(rel);
+                if self.snapshot.remove(rel).is_some() {
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -606,10 +621,19 @@ fn remap_keys(snapshot: &mut Snapshot, from: &str, to: Option<&str>) {
 /// flagged for a change that never happened.
 fn copy_in(mirror: &Path, rel: &str, bytes: &[u8]) -> Result<Option<FileChange>, String> {
     let local = resolve_in_root(mirror, rel)?;
-    if std::fs::read(&local).ok().as_deref() == Some(bytes) {
-        return Ok(None);
-    }
-    let existed = local.is_file();
+    // Skip reading the existing file into RAM when its size already differs
+    // (or it does not exist yet).
+    let existed = match std::fs::metadata(&local) {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() == bytes.len() as u64
+                && std::fs::read(&local).ok().as_deref() == Some(bytes)
+            {
+                return Ok(None);
+            }
+            true
+        }
+        _ => false,
+    };
     write_local(mirror, rel, bytes)?;
     Ok(Some(FileChange {
         rel_path: rel.to_string(),
@@ -726,7 +750,12 @@ fn local_entries(mirror: &Path) -> Vec<(String, bool)> {
             }
             let child = join_rel(&rel, &name);
             let path = entry.path();
-            let is_dir = path.is_dir();
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => path.is_dir(),
+                Ok(_) => false,
+                Err(_) => path.is_dir(),
+            };
             out.push((child.clone(), is_dir));
             if is_dir {
                 stack.push((path, child));

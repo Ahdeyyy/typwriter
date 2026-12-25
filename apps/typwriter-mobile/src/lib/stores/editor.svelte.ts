@@ -30,12 +30,15 @@ class EditorStore {
   loading = $state(false);
 
   /** Open editor tabs (workspace-relative file paths), Obsidian-style. */
-  tabs = $state<string[]>([]);
+  tabs = $state.raw<string[]>([]);
   /** True when the active tab is an empty "new tab" (no file selected yet). */
   newTabOpen = $state(false);
 
   /** Text most recently loaded from disk; the editor screen seeds CM with it. */
   loadedText = $state("");
+  /** Incremented whenever a new file is loaded into the editor (drives in-place
+   *  EditorView state swaps without destroying and recreating the view). */
+  docLoadSeq = $state(0);
   /** Set by the screen component once the EditorView exists. */
   view = $state.raw<EditorView | null>(null);
 
@@ -61,9 +64,28 @@ class EditorStore {
   private loadRequest = 0;
   private editVersion = 0;
   // Saves can finish after the screen has unmounted its CodeMirror view.
-  // Retain the latest text so a coalesced save can still drain newer edits.
+  // Retain the latest immutable CM Text rope (O(1) ref, no per-keystroke
+  // toString flattening) plus fallback string so coalesced saves still drain.
+  private lastDoc: EditorView["state"]["doc"] | null = null;
   private buffer = "";
   private documentVersion = 0;
+
+  /** Precomputed set of basenames shared by 2+ open tabs for O(1) tabLabel. */
+  private duplicateBasenames = $derived.by(() => {
+    // Ephemeral lookup tables built inside $derived.by — never mutated externally.
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const counts = new Map<string, number>();
+    for (const tab of this.tabs) {
+      const name = basename(tab);
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const dupes = new Set<string>();
+    for (const [name, count] of counts) {
+      if (count > 1) dupes.add(name);
+    }
+    return dupes;
+  });
 
   /** Run a programmatic CM mutation (e.g. loading a file) without marking the
    *  buffer dirty — `setState`/`dispatch` fire the updateListener synchronously. */
@@ -95,8 +117,7 @@ class EditorStore {
   /** Label for any open tab, disambiguated the same way as `displayName`. */
   tabLabel(relPath: string): string {
     const name = basename(relPath);
-    const duplicated = this.tabs.filter((t) => basename(t) === name).length > 1;
-    if (!duplicated) return name;
+    if (!this.duplicateBasenames.has(name)) return name;
     const parts = relPath.split("/");
     return parts.length > 1 ? `${parts[parts.length - 2]}/${name}` : name;
   }
@@ -108,7 +129,7 @@ class EditorStore {
       // Keep the previous identity until the read succeeds. The host unmounts
       // while loading, so also retain the saved text for a failed switch.
       if (this.fileKind === "text") {
-        this.buffer = this.view?.state.doc.toString() ?? this.buffer;
+        this.buffer = this.view?.state.doc.toString() ?? this.lastDoc?.toString() ?? this.buffer;
         this.loadedText = this.buffer;
       }
       this.loading = true;
@@ -125,6 +146,7 @@ class EditorStore {
             this.fileKind = "text";
             this.loadedText = content.content;
             this.buffer = content.content;
+            this.lastDoc = null;
             this.dirty = false;
             this.externallyChanged = false;
             // The buffer this caret was recorded against is now the one the
@@ -135,6 +157,7 @@ class EditorStore {
             } else {
               this.pendingCursor = null;
             }
+            this.docLoadSeq++;
           } else if (content.type === "image") {
             this.fileKind = "image";
             this.imageDataUrl = content.data;
@@ -452,6 +475,7 @@ class EditorStore {
   private applyTextFromDisk(text: string) {
     this.loadedText = text;
     this.buffer = text;
+    this.lastDoc = null;
     this.dirty = false;
     const view = this.view;
     if (!view) return;
@@ -518,6 +542,7 @@ class EditorStore {
     this.fileKind = null;
     this.loadedText = "";
     this.buffer = "";
+    this.lastDoc = null;
     this.imageDataUrl = null;
     this.dirty = false;
     this.externallyChanged = false;
@@ -581,17 +606,20 @@ class EditorStore {
   handleDocChanged() {
     if (this.suppressChange) return;
     this.editVersion++;
-    this.buffer = this.view?.state.doc.toString() ?? this.buffer;
+    // Store O(1) reference to CodeMirror's immutable Text rope instead of
+    // flattening the whole document to a JS string on every keystroke.
+    if (this.view) this.lastDoc = this.view.state.doc;
     this.dirty = true;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => void this.flush(), settings.autosaveMs);
-    // Keep diagnostics live: debounce a compile that follows a save. This does
-    // NOT render the preview (renderer stays lazy) — it only refreshes
-    // errors/warnings. Debounced so it never runs on the per-keystroke hot path.
+    // Keep diagnostics live: debounce a compile that follows a save without
+    // overriding the user's autosave delay or firing a duplicate compile when
+    // `flush()` → `compileStore.onSaved()` already started one.
     if (this.liveTimer) clearTimeout(this.liveTimer);
+    const liveDelay = Math.max(LIVE_COMPILE_MS, settings.autosaveMs);
     this.liveTimer = setTimeout(() => {
-      void this.flush().andThen(() => compileStore.run());
-    }, LIVE_COMPILE_MS);
+      void this.flush().andThen(() => compileStore.ensureFresh());
+    }, liveDelay);
   }
 
   /**
@@ -639,7 +667,8 @@ class EditorStore {
     }
     const relPath = this.relPath;
     const version = this.documentVersion;
-    const content = this.view?.state.doc.toString() ?? this.buffer;
+    const savedDoc = this.view?.state.doc ?? null;
+    const content = savedDoc ? savedDoc.toString() : (this.lastDoc ? this.lastDoc.toString() : this.buffer);
     this.buffer = content;
     this.saving = true;
     this.saveError = null;
@@ -650,11 +679,14 @@ class EditorStore {
       .map(() => {
         // A save acknowledges only the bytes it sent. Keep newer edits dirty
         // and drain them before file/workspace switches are allowed to finish.
-        if (
-          version === this.documentVersion &&
-          !this.externallyChanged &&
-          (this.view?.state.doc.toString() ?? this.buffer) === content
-        ) {
+        // Fast path: for real CodeMirror immutable `Text` ropes, reference
+        // equality proves no edits landed without re-flattening to a string.
+        const currentDoc = this.view?.state.doc ?? null;
+        const unchanged =
+          savedDoc && currentDoc === savedDoc && typeof savedDoc.eq === "function"
+            ? true
+            : (currentDoc?.toString() ?? this.lastDoc?.toString() ?? this.buffer) === content;
+        if (version === this.documentVersion && !this.externallyChanged && unchanged) {
           this.dirty = false;
           this.externallyChanged = false;
         }

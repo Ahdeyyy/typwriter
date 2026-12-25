@@ -11,6 +11,8 @@ export interface StripItem {
   template: string;
 }
 
+const stripMeta = new WeakMap<StripItem, { labelLower: string; initialsLower: string }>();
+
 /**
  * Convert a typst-ide completion `apply` string into a CodeMirror snippet
  * template. typst-ide marks placeholders as `${name}` (default text, e.g.
@@ -39,11 +41,16 @@ export function typstApplyToSnippet(apply: string): string {
 }
 
 export function toStripItem(c: IpcCompletion): StripItem {
-  return {
+  const item: StripItem = {
     label: c.label,
     kind: c.kind,
     template: typstApplyToSnippet(c.apply ?? c.label),
   };
+  stripMeta.set(item, {
+    labelLower: c.label.toLowerCase(),
+    initialsLower: wordInitials(c.label).toLowerCase(),
+  });
+  return item;
 }
 
 // ─── Relevance ────────────────────────────────────────────────────────────────
@@ -60,13 +67,17 @@ export function toStripItem(c: IpcCompletion): StripItem {
  * matches `toString`. A word starts at the beginning, after a separator, or at
  * a lower→upper transition.
  */
+function isSep(ch: string): boolean {
+  return ch === "-" || ch === "_" || ch === ".";
+}
+
 function wordInitials(label: string): string {
   let out = "";
   for (let i = 0; i < label.length; i++) {
-    const ch = label[i];
-    if (/[-_.]/.test(ch)) continue;
-    const prev = label[i - 1];
-    if (i === 0 || /[-_.]/.test(prev) || (prev === prev.toLowerCase() && ch !== ch.toLowerCase())) {
+    const ch = label[i]!;
+    if (isSep(ch)) continue;
+    const prev = i > 0 ? label[i - 1]! : "";
+    if (i === 0 || isSep(prev) || (prev === prev.toLowerCase() && ch !== ch.toLowerCase())) {
       out += ch;
     }
   }
@@ -110,6 +121,24 @@ function subsequenceScore(hay: string, needle: string): number | null {
  * own order for the "nothing typed yet" case (`#|`, or the button on a blank
  * line).
  */
+function scoreCompletionPrecomputed(
+  label: string,
+  labelLower: string,
+  initialsLower: string,
+  prefix: string,
+  prefixLower: string,
+): number | null {
+  if (!prefix) return 0;
+  const shorter = Math.max(0, 40 - label.length); // 0..40
+  if (label.startsWith(prefix)) return 300 + shorter;
+
+  if (labelLower.startsWith(prefixLower)) return 200 + shorter;
+  if (initialsLower.startsWith(prefixLower)) return 100 + shorter;
+
+  const sub = subsequenceScore(labelLower, prefixLower);
+  return sub === null ? null : sub + shorter / 4;
+}
+
 export function scoreCompletion(label: string, prefix: string): number | null {
   if (!prefix) return 0;
   const shorter = Math.max(0, 40 - label.length); // 0..40
@@ -136,11 +165,16 @@ export function rankCompletions(
   limit: number,
 ): StripItem[] {
   if (!prefix) return items.slice(0, limit);
+  const prefixLower = prefix.toLowerCase();
   const scored: { item: StripItem; score: number; index: number }[] = [];
-  items.forEach((item, index) => {
-    const score = scoreCompletion(item.label, prefix);
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]!;
+    const meta = stripMeta.get(item);
+    const score = meta
+      ? scoreCompletionPrecomputed(item.label, meta.labelLower, meta.initialsLower, prefix, prefixLower)
+      : scoreCompletion(item.label, prefix);
     if (score !== null) scored.push({ item, score, index });
-  });
+  }
   // Ties keep typst's order, which already puts locals before globals.
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
   return scored.slice(0, limit).map((s) => s.item);
@@ -182,7 +216,8 @@ export function completionAnchor(
   text: string, cursor: number, typstFrom: number, scope: CompletionScope, candidates: readonly StripItem[],
 ): number {
   if (scope !== "markup" || typstFrom !== cursor) return typstFrom;
-  const from = wordStartBefore(text, 0, cursor);
+  const lineStart = cursor > 0 ? text.lastIndexOf("\n", cursor - 1) + 1 : 0;
+  const from = wordStartBefore(text.slice(lineStart, cursor), lineStart, cursor);
   const prefix = text.slice(from, cursor);
   return from < cursor && candidates.some((item) => scoreCompletion(item.label, prefix) !== null) ? from : typstFrom;
 }

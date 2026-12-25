@@ -21,7 +21,7 @@ import { settings } from "./settings.svelte";
 import { compileStore } from "./compile.svelte";
 
 class WorkspaceStore {
-  workspaces = $state<WorkspaceMeta[]>([]);
+  workspaces = $state.raw<WorkspaceMeta[]>([]);
   /** Where "New workspace" creates folders, or null before the user chose. */
   location = $state<string | null>(null);
   /** The open workspace's id (`app:<name>` / `folder:<hex>`); empty for a
@@ -36,7 +36,7 @@ class WorkspaceStore {
    *  indicator, the header alert and the toast's "Details" all open it. */
   syncDetailsOpen = $state(false);
   root = $state<string | null>(null);
-  tree = $state<FileNode | null>(null);
+  tree = $state.raw<FileNode | null>(null);
   mainFile = $state<string | null>(null);
   document = $state(false);
 
@@ -138,10 +138,14 @@ class WorkspaceStore {
       if (!this.ownsWorkspace(generation, root) || request !== this.treeRequest) return;
       if (app.screen !== "editor") return;
       this.replaceTree(tree);
-      compileStore.onSaved();
       // A file edited elsewhere is the whole reason for this path; a clean
-      // buffer should show it rather than the text from before.
-      if (!editor.dirty) void editor.reloadActiveFromDisk(false);
+      // buffer should show it rather than the text from before. Avoid calling
+      // `compileStore.onSaved()` twice when `reloadActiveFromDisk` runs.
+      if (!editor.dirty && !editor.newTabOpen && editor.relPath) {
+        void editor.reloadActiveFromDisk(false);
+      } else {
+        compileStore.onSaved();
+      }
     });
   }
 

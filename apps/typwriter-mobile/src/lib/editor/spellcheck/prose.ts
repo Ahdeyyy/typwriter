@@ -109,7 +109,13 @@ export function extractProse(
 
   const push = (out: string, docFrom: number, docTo: number) => {
     const block = blocks[blocks.length - 1] ?? -1;
-    if (pieces.length && (block !== chunkBlock || codeLineBetween(slice(lastWordEnd, docFrom)))) flush();
+    if (
+      pieces.length &&
+      (block !== chunkBlock ||
+        (lastWordEnd >= 0 && docFrom > lastWordEnd && codeLineBetween(slice(lastWordEnd, docFrom))))
+    ) {
+      flush();
+    }
     if (!pieces.length) {
       // A chunk never starts with a space.
       if (out === " ") return;

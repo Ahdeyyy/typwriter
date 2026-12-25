@@ -77,6 +77,7 @@
 <div
   class="no-scrollbar mb-2 flex h-10 shrink-0 items-stretch gap-1 overflow-x-auto px-3"
   style="touch-action: pan-x;"
+  data-no-ripple
 >
   {#each completions.items as item, i (item.label + i)}
     <button

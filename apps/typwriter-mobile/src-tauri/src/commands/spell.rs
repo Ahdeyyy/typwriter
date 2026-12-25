@@ -38,17 +38,24 @@ pub async fn spell_check(
     texts: Vec<String>,
 ) -> Result<SpellReport, String> {
     let mut total = 0;
-    let texts: Vec<String> = texts
-        .into_iter()
-        .take(MAX_TEXTS)
-        .take_while(|text| {
-            total += text.encode_utf16().count();
-            total <= MAX_TOTAL_UTF16
-        })
-        .collect();
+    let texts: Arc<Vec<String>> = Arc::new(
+        texts
+            .into_iter()
+            .take(MAX_TEXTS)
+            .take_while(|text| {
+                total += if text.is_ascii() {
+                    text.len()
+                } else {
+                    text.encode_utf16().count()
+                };
+                total <= MAX_TOTAL_UTF16
+            })
+            .collect(),
+    );
 
     // Spelling: the bundled dictionary, on a blocking thread, while the
-    // device's service is asked for grammar alongside it.
+    // device's service is asked for grammar alongside it. Sharing `Arc<Vec<_>>`
+    // avoids cloning the paragraph batch on every spellcheck IPC call.
     let bundled = {
         let state = state.inner().clone();
         let texts = texts.clone();

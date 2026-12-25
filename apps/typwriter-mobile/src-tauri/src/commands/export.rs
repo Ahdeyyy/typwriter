@@ -230,11 +230,18 @@ fn render_pdf_bytes(
         .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?
         .clone();
 
-    let mut doc = (*orig_doc).clone();
+    let has_title = options
+        .title
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_author = options
+        .author
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty());
 
     let page_ranges = if let Some(range_str) = &options.page_range {
         if !range_str.trim().is_empty() {
-            let ranges = parse_to_page_ranges(range_str, doc.pages().len())?;
+            let ranges = parse_to_page_ranges(range_str, orig_doc.pages().len())?;
             Some(typst_library::layout::PageRanges::new(ranges))
         } else {
             None
@@ -243,16 +250,19 @@ fn render_pdf_bytes(
         None
     };
 
-    if let Some(title) = &options.title {
-        if !title.trim().is_empty() {
-            doc.info_mut().title = Some(title.trim().into());
+    let owned_doc = if has_title || has_author {
+        let mut cloned = (*orig_doc).clone();
+        if let Some(title) = options.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            cloned.info_mut().title = Some(title.into());
         }
-    }
-    if let Some(author) = &options.author {
-        if !author.trim().is_empty() {
-            doc.info_mut().author = vec![author.trim().into()];
+        if let Some(author) = options.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            cloned.info_mut().author = vec![author.into()];
         }
-    }
+        Some(cloned)
+    } else {
+        None
+    };
+    let doc: &typst_layout::PagedDocument = owned_doc.as_ref().unwrap_or(&*orig_doc);
 
     let standards = match &options.standard {
         Some(s) if !s.trim().is_empty() => parse_pdf_standard(s)?,
@@ -285,7 +295,7 @@ fn render_pdf_bytes(
         pretty: false,
     };
 
-    typst_pdf::pdf(&doc, &pdf_options).map_err(|diags| {
+    typst_pdf::pdf(doc, &pdf_options).map_err(|diags| {
         diags
             .iter()
             .map(|d| d.message.to_string())
@@ -317,18 +327,39 @@ fn render_png_pages(
         _ => (0..total).collect(),
     };
 
-    let mut pages = Vec::with_capacity(indices.len());
-    for &i in &indices {
-        let page = &doc.pages()[i];
-        let bytes = render_page(page, scale)?;
-        let name = if indices.len() == 1 && total == 1 {
-            format!("{prefix}.png")
-        } else {
-            format!("{prefix}-{}.png", i + 1)
-        };
-        pages.push((name, bytes));
+    let doc_pages = doc.pages();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    if indices.len() < 4 || workers <= 1 {
+        let mut pages = Vec::with_capacity(indices.len());
+        for &i in &indices {
+            let bytes = render_page(&doc_pages[i], scale)?;
+            let name = if indices.len() == 1 && total == 1 {
+                format!("{prefix}.png")
+            } else {
+                format!("{prefix}-{}.png", i + 1)
+            };
+            pages.push((name, bytes));
+        }
+        return Ok(pages);
     }
-    Ok(pages)
+
+    let chunk_size = indices.len().div_ceil(workers);
+    let mut results: Vec<Result<(String, Vec<u8>), String>> =
+        (0..indices.len()).map(|_| Err(String::new())).collect();
+    std::thread::scope(|scope| {
+        for (idx_chunk, out_chunk) in indices.chunks(chunk_size).zip(results.chunks_mut(chunk_size))
+        {
+            scope.spawn(move || {
+                for (&i, slot) in idx_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *slot = render_page(&doc_pages[i], scale)
+                        .map(|bytes| (format!("{prefix}-{}.png", i + 1), bytes));
+                }
+            });
+        }
+    });
+    results.into_iter().collect()
 }
 
 fn render_svg_pages(
@@ -353,18 +384,40 @@ fn render_svg_pages(
         _ => (0..total).collect(),
     };
 
+    let doc_pages = doc.pages();
     let svg_opts = typst_svg::SvgOptions::default();
-    let mut pages = Vec::with_capacity(indices.len());
-    for &i in &indices {
-        let page = &doc.pages()[i];
-        let svg = typst_svg::svg(page, &svg_opts);
-        let name = if indices.len() == 1 && total == 1 {
-            format!("{prefix}.svg")
-        } else {
-            format!("{prefix}-{}.svg", i + 1)
-        };
-        pages.push((name, svg.into_bytes()));
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    if indices.len() < 4 || workers <= 1 {
+        let mut pages = Vec::with_capacity(indices.len());
+        for &i in &indices {
+            let svg = typst_svg::svg(&doc_pages[i], &svg_opts);
+            let name = if indices.len() == 1 && total == 1 {
+                format!("{prefix}.svg")
+            } else {
+                format!("{prefix}-{}.svg", i + 1)
+            };
+            pages.push((name, svg.into_bytes()));
+        }
+        return Ok(pages);
     }
+
+    let chunk_size = indices.len().div_ceil(workers);
+    let mut pages: Vec<(String, Vec<u8>)> = (0..indices.len())
+        .map(|_| (String::new(), Vec::new()))
+        .collect();
+    std::thread::scope(|scope| {
+        for (idx_chunk, out_chunk) in indices.chunks(chunk_size).zip(pages.chunks_mut(chunk_size)) {
+            scope.spawn(move || {
+                let opts = typst_svg::SvgOptions::default();
+                for (&i, slot) in idx_chunk.iter().zip(out_chunk.iter_mut()) {
+                    let svg = typst_svg::svg(&doc_pages[i], &opts);
+                    *slot = (format!("{prefix}-{}.svg", i + 1), svg.into_bytes());
+                }
+            });
+        }
+    });
     Ok(pages)
 }
 

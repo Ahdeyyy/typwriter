@@ -10,6 +10,7 @@
 //!
 //! The dictionary is parsed on first use, on a blocking thread.
 
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -153,19 +154,20 @@ impl SpellState {
 
 /// A word the bundled checker should look up.
 #[derive(Debug, PartialEq, Eq)]
-struct Word {
+struct Word<'a> {
     /// UTF-16 offsets into the text.
     start: usize,
     end: usize,
-    /// The word as the dictionary spells it (curly apostrophes made straight).
-    normalized: String,
+    /// The word as the dictionary spells it (curly apostrophes made straight;
+    /// borrowed zero-copy for the 99.9% of words without curly apostrophes).
+    normalized: Cow<'a, str>,
 }
 
 /// The words in `text` worth checking: runs of letters, with apostrophes
 /// inside a word kept (`don't`, `dog's`). Skipped as almost always deliberate:
 /// anything with a digit or underscore, single letters, ALL-CAPS acronyms,
 /// and words with a capital after the first letter (`iPhone`, `camelCase`).
-fn words(text: &str) -> impl Iterator<Item = Word> + '_ {
+fn words(text: &str) -> impl Iterator<Item = Word<'_>> + '_ {
     let mut chars = text.char_indices().peekable();
     let mut utf16 = 0usize;
     std::iter::from_fn(move || loop {
@@ -180,12 +182,16 @@ fn words(text: &str) -> impl Iterator<Item = Word> + '_ {
         };
         let mut end_byte = start_byte;
         let mut end16 = start16;
+        let mut has_curly = false;
         while let Some(&(index, c)) = chars.peek() {
             if !is_word_char(c) {
                 break;
             }
             utf16 += c.len_utf16();
             chars.next();
+            if c == '\u{2019}' {
+                has_curly = true;
+            }
             // An apostrophe only counts if a letter follows it.
             if !is_apostrophe(c) {
                 end_byte = index + c.len_utf8();
@@ -194,10 +200,15 @@ fn words(text: &str) -> impl Iterator<Item = Word> + '_ {
         }
         let raw = &text[start_byte..end_byte];
         if worth_checking(raw) {
+            let normalized = if has_curly {
+                Cow::Owned(raw.replace('\u{2019}', "'"))
+            } else {
+                Cow::Borrowed(raw)
+            };
             return Some(Word {
                 start: start16,
                 end: end16,
-                normalized: raw.replace('\u{2019}', "'"),
+                normalized,
             });
         }
     })

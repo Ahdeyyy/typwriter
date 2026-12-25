@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy } from "svelte";
   import type { ResultAsync } from "neverthrow";
   import { getVersion } from "@tauri-apps/api/app";
   import { toast } from "svelte-sonner";
@@ -27,7 +27,6 @@
   import { spell } from "#lib/stores/spell.svelte.ts";
   import { updater, type UpdateStatus } from "#lib/stores/updater.svelte.ts";
   import { pickFontsDir, clearFontsDir, getFontsStatus, getTypstVersion } from "#lib/ipc/commands.ts";
-  import LicensesScreen from "./licenses-screen.svelte";
   import DictionaryScreen from "./dictionary-screen.svelte";
 
   /** Settings' sub-screens: they share the sheet and go back to settings. */
@@ -36,6 +35,7 @@
     dictionary: "Your dictionary",
   };
   const subScreenTitle = $derived(subScreenTitles[app.overlay]);
+  const isOpen = $derived(app.overlay === "settings" || subScreenTitle !== undefined);
 
   const spellSource = $derived(
     spell.deviceGrammar === true
@@ -53,20 +53,29 @@
   let viewportHeight = $state("100%");
   let viewportTop = $state(0);
 
-  onMount(() => {
+  $effect(() => {
+    if (!isOpen) return;
     const viewport = window.visualViewport;
     if (!viewport) return;
+    let frame = 0;
     const resize = () => {
+      frame = 0;
       const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
-      viewportTop = Math.max(0, Math.round(viewport.offsetTop));
-      viewportHeight = `${Math.min(layoutHeight, Math.round(viewport.height) + viewportTop)}px`;
+      const top = Math.max(0, Math.round(viewport.offsetTop));
+      const height = `${Math.min(layoutHeight, Math.round(viewport.height) + top)}px`;
+      if (top !== viewportTop) viewportTop = top;
+      if (height !== viewportHeight) viewportHeight = height;
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(resize);
     };
     resize();
-    viewport.addEventListener("resize", resize);
-    viewport.addEventListener("scroll", resize);
+    viewport.addEventListener("resize", schedule);
+    viewport.addEventListener("scroll", schedule);
     return () => {
-      viewport.removeEventListener("resize", resize);
-      viewport.removeEventListener("scroll", resize);
+      cancelAnimationFrame(frame);
+      viewport.removeEventListener("resize", schedule);
+      viewport.removeEventListener("scroll", schedule);
     };
   });
 
@@ -79,7 +88,7 @@
    *  that knows what actually loaded. */
   function refreshFontsStatus(): ResultAsync<boolean, string> {
     return getFontsStatus().map((status) => {
-      settings.setFontsDir(status.folder);
+      if (status.folder !== settings.fontsDir) settings.setFontsDir(status.folder);
       fontFamilies = status.familyCount;
       fontsLoading = status.loading;
       return status.loading;
@@ -158,18 +167,30 @@
     available: "Check for updates",
     failed: "Check failed · Retry",
   };
-  onMount(() => {
-    getVersion().then((v) => (version = v)).catch(() => {});
-    // The Typst release this build compiles with — the same value documents see
-    // as `sys.version`, read from the compiler rather than hardcoded here.
-    void getTypstVersion().map((v) => (typstVersion = v));
+  let versionsLoaded = false;
+
+  $effect(() => {
+    if (!isOpen) {
+      if (fontPoll) {
+        clearTimeout(fontPoll);
+        fontPoll = null;
+      }
+      return;
+    }
+    if (!versionsLoaded) {
+      versionsLoaded = true;
+      getVersion().then((v) => (version = v)).catch(() => {});
+      // The Typst release this build compiles with — the same value documents see
+      // as `sys.version`, read from the compiler rather than hardcoded here.
+      void getTypstVersion().map((v) => (typstVersion = v));
+    }
     // The backend's persisted source is the truth for the fonts folder — sync
     // the display so a stale/failed frontend store can never show the wrong
     // state after a restart.
     void refreshFontsStatus().map((loading) => {
       // Opening settings while the startup load is still running: follow it in
       // rather than leaving the embedded-only count on screen as if it were final.
-      if (loading) trackFontLoad();
+      if (loading && isOpen) trackFontLoad();
     });
   });
 
@@ -191,7 +212,7 @@
 </script>
 
 <Sheet.Root
-  open={app.overlay === "settings" || subScreenTitle !== undefined}
+  open={isOpen}
   onOpenChange={(o) => {
     if (!o) app.closeOverlay();
   }}
@@ -211,7 +232,9 @@
       </div>
       <Sheet.Description class="sr-only">App preferences and third-party software notices.</Sheet.Description>
       {#if app.overlay === "licenses"}
-        <LicensesScreen />
+        {#await import("./licenses-screen.svelte") then { default: LicensesScreen }}
+          <LicensesScreen />
+        {/await}
       {:else if app.overlay === "dictionary"}
         <DictionaryScreen />
       {:else}

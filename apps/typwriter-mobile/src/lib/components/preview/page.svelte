@@ -8,41 +8,22 @@
     meta,
     bucket,
     index,
-    onVisible,
+    near,
+    registerPage,
   }: {
     meta: PageMeta;
     bucket: number;
     index: number;
-    onVisible: (index: number) => void;
+    near: boolean;
+    registerPage: (index: number, el: HTMLElement) => () => void;
   } = $props();
 
   let host = $state<HTMLElement | null>(null);
-  let near = $state(false); // <img> mounts only when near the viewport
 
   $effect(() => {
-    if (!host) return;
-    // Pre-load ~1.5 screens ahead; report which page is centered.
-    const loadObserver = new IntersectionObserver(
-      ([e]) => {
-        if (e.isIntersecting) {
-          near = true;
-          loadObserver.disconnect();
-        }
-      },
-      { rootMargin: "150% 0%" },
-    );
-    const centerObserver = new IntersectionObserver(
-      ([e]) => {
-        if (e.isIntersecting) onVisible(index);
-      },
-      { threshold: 0.5 },
-    );
-    loadObserver.observe(host);
-    centerObserver.observe(host);
-    return () => {
-      loadObserver.disconnect();
-      centerObserver.disconnect();
-    };
+    const el = host;
+    if (!el) return;
+    return registerPage(index, el);
   });
 
   const src = $derived(previewUrl(meta.fingerprint, bucket));
@@ -50,10 +31,14 @@
   // A recompile or a zoom change gives the page a new URL. Swapping it straight
   // into the <img> blanks the page until the new render decodes, which flashes
   // every page on every save. Keep the old render up and swap once the new one
-  // is ready to paint.
+  // is ready to paint. Pages far outside the viewport unload their <img> to
+  // release decoded bitmap memory and avoid offscreen decode storms.
   let shown = $state<string | null>(null);
   $effect(() => {
-    if (!near) return;
+    if (!near) {
+      shown = null;
+      return;
+    }
     const next = src;
     const prev = untrack(() => shown);
     if (prev === null || prev === next) {

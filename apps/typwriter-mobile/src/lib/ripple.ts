@@ -88,7 +88,22 @@ export function installRipple(root: Document = document): () => void {
     release: (() => void) | null;
   } | null = null;
 
+  let moveAttached = false;
+
+  const detachMove = () => {
+    if (!moveAttached) return;
+    moveAttached = false;
+    root.removeEventListener("pointermove", onMove, { capture: true });
+  };
+
+  const attachMove = () => {
+    if (moveAttached) return;
+    moveAttached = true;
+    root.addEventListener("pointermove", onMove, { passive: true, capture: true });
+  };
+
   const cancel = () => {
+    detachMove();
     if (!pending) return;
     window.clearTimeout(pending.timer);
     pending.release?.();
@@ -108,7 +123,9 @@ export function installRipple(root: Document = document): () => void {
       timer: 0,
       release: null as (() => void) | null,
     };
+    attachMove();
     p.timer = window.setTimeout(() => {
+      detachMove();
       p.release = startWave(p.el, p.x, p.y);
     }, TAP_DELAY);
     pending = p;
@@ -118,6 +135,7 @@ export function installRipple(root: Document = document): () => void {
     if (!pending || e.pointerId !== pending.pointerId || pending.release) return;
     // Still inside the tap delay and the finger is travelling: it's a scroll.
     if (Math.hypot(e.clientX - pending.x, e.clientY - pending.y) > TAP_SLOP) {
+      detachMove();
       window.clearTimeout(pending.timer);
       pending = null;
     }
@@ -137,13 +155,11 @@ export function installRipple(root: Document = document): () => void {
   };
 
   root.addEventListener("pointerdown", onDown, { passive: true, capture: true });
-  root.addEventListener("pointermove", onMove, { passive: true, capture: true });
   root.addEventListener("pointerup", onUp, { passive: true, capture: true });
   root.addEventListener("pointercancel", onCancel, { passive: true, capture: true });
   return () => {
     cancel();
     root.removeEventListener("pointerdown", onDown, { capture: true });
-    root.removeEventListener("pointermove", onMove, { capture: true });
     root.removeEventListener("pointerup", onUp, { capture: true });
     root.removeEventListener("pointercancel", onCancel, { capture: true });
   };
