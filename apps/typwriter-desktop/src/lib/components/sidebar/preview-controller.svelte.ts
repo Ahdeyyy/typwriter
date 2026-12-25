@@ -926,16 +926,25 @@ export class PreviewController {
     // window, or just to point at something — must not drive the editor's
     // caret, whose cursor-sync would then reach back and move the slide.
     if (preview.presentationMode) return;
-    // The handler sits on the wrapping <Button>, so `e.target` can be the
-    // button itself (keyboard activation, border clicks) — reading natural
-    // dimensions off it would send NaN to the backend. Locate the <img> and
-    // measure against its rect instead.
     const el = e.currentTarget as HTMLElement;
     const img = el.querySelector("img");
-    if (!img || img.naturalWidth === 0) return;
+    if (!img || img.naturalWidth === 0 || img.naturalHeight === 0) return;
     const rect = img.getBoundingClientRect();
-    const px = ((e.clientX - rect.left) / rect.width) * img.naturalWidth;
-    const py = ((e.clientY - rect.top) / rect.height) * img.naturalHeight;
+    if (rect.width === 0 || rect.height === 0) return;
+    // Clamp to [0, 1] so clicks on rounded corners or borders still map cleanly.
+    const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    // Re-scale against the clicked image's own zoom bucket when it differs
+    // from the active `preview.zoom` (e.g. clicking mid-zoom while old frames
+    // are still on screen) so the backend's `x / pipeline.zoom` lands on the
+    // exact typst point.
+    const fp = this.committedPages[pageIndex];
+    const dash = fp ? fp.lastIndexOf("-") : -1;
+    const imgZoom = dash >= 0 ? Number(fp!.slice(dash + 1)) / 1000 : 0;
+    const zoomScale =
+      imgZoom > 0 && preview.zoom > 0 ? preview.zoom / imgZoom : 1;
+    const px = u * img.naturalWidth * zoomScale;
+    const py = v * img.naturalHeight * zoomScale;
 
     const result = await jumpFromClick(pageIndex, px, py);
     if (result.isErr() || !result.value) return;

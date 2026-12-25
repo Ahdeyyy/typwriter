@@ -400,9 +400,9 @@
       onmousemove={() => ctrl.notePointerActivity()}
     >
       {#if !preview.blackout && ctrl.committedPages[ctrl.visiblePage]}
-        <Button
-          variant="ghost"
-          class="block h-full md:h-full w-full rounded-none border-0 bg-transparent p-0 hover:bg-transparent"
+        <button
+          type="button"
+          class="block h-full w-full rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
           onclick={(e) => ctrl.handlePageClick(e, ctrl.visiblePage)}
         >
           <img
@@ -413,7 +413,7 @@
             onload={() => ctrl.notifyImageLoaded(ctrl.visiblePage, ctrl.committedPages[ctrl.visiblePage]!)}
             onerror={() => ctrl.notifyImageError(ctrl.visiblePage, ctrl.committedPages[ctrl.visiblePage]!)}
           />
-        </Button>
+        </button>
       {/if}
     </div>
   {:else if preview.paginated}
@@ -430,9 +430,9 @@
           {#if ctrl.committedPages[ctrl.visiblePage]}
             {@const fp = ctrl.committedPages[ctrl.visiblePage]!}
             {@const dims = ctrl.dimsFor(fp)}
-            <Button
-              variant="ghost"
-              class="block h-auto md:h-auto rounded-none border-0 bg-transparent p-0 hover:bg-transparent"
+            <button
+              type="button"
+              class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
               onclick={(e) => ctrl.handlePageClick(e, ctrl.visiblePage)}
             >
               <img
@@ -445,7 +445,7 @@
                 onload={() => ctrl.notifyImageLoaded(ctrl.visiblePage, fp)}
                 onerror={() => ctrl.notifyImageError(ctrl.visiblePage, fp)}
               />
-            </Button>
+            </button>
           {:else}
             {@const sk = ctrl.skeletonDims(ctrl.visiblePage)}
             <div
@@ -490,9 +490,9 @@
             {#if ctrl.committedPages[i]}
               {@const fp = ctrl.committedPages[i]!}
               {@const dims = ctrl.dimsFor(fp)}
-              <Button
-                variant="ghost"
-                class="block h-auto md:h-auto rounded-none border-0 bg-transparent p-0 hover:bg-transparent"
+              <button
+                type="button"
+                class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
                 onclick={(e) => ctrl.handlePageClick(e, i)}
               >
                 <img
@@ -507,7 +507,7 @@
                   onload={() => ctrl.notifyImageLoaded(i, fp)}
                   onerror={() => ctrl.notifyImageError(i, fp)}
                 />
-              </Button>
+              </button>
             {:else}
               <!-- Placeholder while the page renders or sits outside the decode
                    window. Laid out exactly like the image above so swapping
