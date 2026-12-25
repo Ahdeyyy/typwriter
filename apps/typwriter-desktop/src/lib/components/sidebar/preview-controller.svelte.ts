@@ -218,6 +218,9 @@ export class PreviewController {
   }
 
   private runWatchdogTick() {
+    // Skip work completely when no preview pane is visible (e.g. on Home screen
+    // or with the preview collapsed).
+    if (!this.isPopout && !preview.paneVisible && !preview.poppedOut) return;
     const pages = preview.pages;
     for (let i = 0; i < pages.length; i++) {
       const fingerprint = pages[i];
@@ -367,6 +370,14 @@ export class PreviewController {
     // Read unconditionally so scrolling re-runs the effect and slides the
     // windows along; the checks below only read it for long documents.
     void preview.visiblePage;
+
+    if (incoming.length === 0) {
+      // Workspace cleared/switched: release accumulated fingerprint dimensions
+      // and resync counters so `pageDims` cannot grow without bound.
+      if (this.pageDims.size > 0) this.pageDims.clear();
+      this.resyncCounts.clear();
+      this.lastDims = null;
+    }
 
     const curLen = untrack(() => this.committedPages.length);
     // Stage 4a: reconcile the committed (on-screen) buffer length with the

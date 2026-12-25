@@ -153,6 +153,11 @@ impl DocumentWatcher {
         if !path.starts_with(&self.root) {
             return;
         }
+        // Fast path: already recorded (common case across hundreds of
+        // `World::source`/`World::file` calls per compile).
+        if self.paths.read().contains(path) {
+            return;
+        }
         let added = self.paths.write().insert(path.to_path_buf());
         if added {
             self.watch_parents(path);
@@ -162,14 +167,12 @@ impl DocumentWatcher {
 
     fn watch_parents(&self, path: &Path) {
         let mut directories = self.directories.lock();
-        // A deleted watched directory is no longer registered by all backends.
-        directories.retain(|dir| dir.is_dir());
         for dir in path
             .ancestors()
             .skip(1)
             .take_while(|p| p.starts_with(&self.root))
         {
-            if dir.is_dir() && !directories.contains(dir) {
+            if !directories.contains(dir) && dir.is_dir() {
                 match self.watcher.lock().watch(dir, RecursiveMode::NonRecursive) {
                     Ok(()) => {
                         directories.insert(dir.to_path_buf());
@@ -280,22 +283,30 @@ fn dispatch_loop(
         generation,
     } = scope;
     let debounce = Duration::from_millis(100);
+    // Hard cap on how long continuous chatter in an external directory can
+    // delay dispatching real edits.
+    let max_batch_wait = Duration::from_millis(400);
 
     while let Ok(first) = rx.recv() {
+        let batch_deadline = Instant::now() + max_batch_wait;
         let mut batch: Vec<notify::Result<Event>> = vec![first];
         loop {
-            match rx.recv_timeout(debounce) {
+            let remaining = batch_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(debounce.min(remaining)) {
                 Ok(ev) => batch.push(ev),
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
 
-        let t_batch = Instant::now();
-        let _session = world.session_gate.read();
-        if generation != world.session_generation() {
-            return;
-        }
+        // Pre-filter irrelevant events and events whose paths ALL lie inside
+        // ignored directories (`.typwriter/`, `.git/`, `node_modules/`, etc.)
+        // BEFORE taking `session_gate.read()` or running `probe_disk` stat
+        // syscalls. Renames crossing the ignore boundary keep one non-ignored
+        // endpoint and still pass through to `scope_changes`.
         let events: Vec<Event> = batch
             .into_iter()
             .flatten()
@@ -310,7 +321,20 @@ fn dispatch_loop(
                 }
                 ev
             })
+            .filter(|ev| {
+                !ev.paths.is_empty() && ev.paths.iter().any(|p| !is_ignored_path(&root, p))
+            })
             .collect();
+
+        if events.is_empty() {
+            continue;
+        }
+
+        let t_batch = Instant::now();
+        let _session = world.session_gate.read();
+        if generation != world.session_generation() {
+            return;
+        }
 
         // Settling create/modify/remove against the *current* filesystem is
         // only sound now that the batch has gone quiet — that's why this runs

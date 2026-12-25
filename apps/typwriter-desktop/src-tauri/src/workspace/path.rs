@@ -27,6 +27,26 @@ impl WorkspacePath {
         Ok(Self { abs: abs_path })
     }
 
+    /// Fast variant when the caller already holds a canonicalized `root`,
+    /// avoiding a redundant `root.canonicalize()` syscall per lookup.
+    pub fn from_absolute_inside_canonical(
+        canonical_root: &Path,
+        abs_path: PathBuf,
+    ) -> Result<Self, WorkspaceError> {
+        if !abs_path.is_absolute() {
+            return Err(WorkspaceError::ExpectedAbsoluteWorkspacePath { path: abs_path });
+        }
+        let check_path = canonicalize_existing_ancestor(&abs_path)?;
+        if check_path.starts_with(canonical_root) {
+            Ok(Self { abs: abs_path })
+        } else {
+            Err(WorkspaceError::PathOutsideWorkspace {
+                path: abs_path,
+                root: canonical_root.to_path_buf(),
+            })
+        }
+    }
+
     pub fn into_path_buf(self) -> PathBuf {
         self.abs
     }

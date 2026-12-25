@@ -1,7 +1,6 @@
 import {
     enterPresentation,
     exitPresentation,
-    getZoom,
     jumpFromCursor,
     setZoom,
     syncPreview,
@@ -128,148 +127,136 @@ class PreviewStore {
     private _paginatedBeforePresentation = false;
     private _zoomBeforePresentation: number | null = null;
     private _presentationScaleApplied = false;
+    /** Coalesces rapid bursts of `preview:page-updated` events (e.g. 100 pages
+     *  emitted at once on open/zoom) into a single reactive flush per microtask,
+     *  eliminating O(N²) `syncPagesEffect` re-scans. */
+    private _pendingPageUpdates = new Map<number, string>();
+    private _pageFlushScheduled = false;
+
+    private _flushPendingPageUpdates(): void {
+        this._pageFlushScheduled = false;
+        if (this._pendingPageUpdates.size === 0) return;
+        const updates = this._pendingPageUpdates;
+        this._pendingPageUpdates = new Map();
+        let maxIdx = -1;
+        for (const idx of updates.keys()) {
+            if (idx > maxIdx) maxIdx = idx;
+        }
+        while (this.pages.length <= maxIdx) {
+            this.pages.push(null);
+        }
+        for (const [idx, fp] of updates) {
+            this.pages[idx] = fp;
+        }
+    }
 
     async init(): Promise<void> {
         const gen = ++this._initGen;
-        // Only the main window seeds the zoom from settings. The popout is a
-        // *mirror* — it should adopt whatever the main window broadcasts via
-        // `crossWindowState`, not stamp its own defaultPreviewZoom back onto
-        // the shared channel and override what the user just zoomed to.
-        if (!isPopoutWindow()) {
-            const desiredZoom = settings.defaultPreviewZoom;
-            this.zoom = desiredZoom;
-            setZoom(desiredZoom).mapErr((err) =>
-                logError('preview: applying default zoom failed:', err)
-            );
-            const zoomResult = await getZoom();
-            if (zoomResult.isOk()) {
-                this.zoom = zoomResult.value;
-            }
-        }
+        const popout = isPopoutWindow();
 
-        const totalPagesResult = await onPreviewTotalPages(({ count }) => {
-            // Stage 3a: the total page count changed. Growing/shrinking `pages`
-            // resizes the scroll container — a prime cause of the scroll
-            // position jumping mid-edit (added skeletons push content down,
-            // removed pages pull it up).
-            logPreview('event:total-pages', {
-                count,
-                prevCount: this.totalPages,
-                prevPagesLen: this.pages.length,
-            });
-            this.totalPages = count;
-            while (this.pages.length < count) {
-                this.pages.push(null);
-            }
-            if (this.pages.length > count) {
-                this.pages = this.pages.slice(0, count);
-            }
-        });
-        if (totalPagesResult.isOk()) {
-            if (gen !== this._initGen) {
-                totalPagesResult.value();
-                return;
-            }
-            this._unlisteners.push(totalPagesResult.value);
-        } else {
-            logError('preview: onPreviewTotalPages listener failed:', totalPagesResult.error);
-        }
+        // Only the main window seeds the zoom from settings. Skip the redundant
+        // `await getZoom()` round-trip right after `setZoom(desiredZoom)`.
+        const zoomPromise = !popout
+            ? (() => {
+                  const desiredZoom = settings.defaultPreviewZoom;
+                  this.zoom = desiredZoom;
+                  return setZoom(desiredZoom).mapErr((err) =>
+                      logError('preview: applying default zoom failed:', err)
+                  );
+              })()
+            : Promise.resolve();
 
-        const updatedResult = await onPreviewPageUpdated(({ index, fingerprint }) => {
-            // Stage 3b: one page slot got a new fingerprint (new render). A
-            // changed fingerprint for an *existing* slot swaps the image in
-            // place (no reflow); a brand-new index extends the buffer.
-            const prev = this.pages[index] ?? null;
-            logPreview('event:page-updated', {
-                index,
-                changed: prev !== fingerprint,
-                isNewSlot: index >= this.pages.length,
-                fingerprint: fingerprint.slice(0, 12),
-            });
-            while (this.pages.length <= index) {
-                this.pages.push(null);
-            }
-            this.pages[index] = fingerprint;
-        });
-        if (updatedResult.isOk()) {
-            if (gen !== this._initGen) {
-                updatedResult.value();
-                return;
-            }
-            this._unlisteners.push(updatedResult.value);
-        } else {
-            logError('preview: onPreviewPageUpdated listener failed:', updatedResult.error);
-        }
-
-        const removedResult = await onPreviewPageRemoved(({ index }) => {
-            // Stage 3c: a trailing page was dropped. Removing a slot shrinks the
-            // scroll container; if the user was scrolled below it, the viewport
-            // jumps upward.
-            logPreview('event:page-removed', {
-                index,
-                prevPagesLen: this.pages.length,
-                prevTotal: this.totalPages,
-            });
-            // Derive the count from the array rather than decrementing: on a
-            // shrink the backend emits `total-pages` (which already truncated
-            // `pages`) *and* one `page-removed` per dropped index — a blind
-            // decrement per event would double-count the shrink and clamp
-            // `visiblePage` to a bogus smaller total.
-            if (index < this.pages.length) this.pages.splice(index, 1);
-            this.totalPages = this.pages.length;
-        });
-        if (removedResult.isOk()) {
-            if (gen !== this._initGen) {
-                removedResult.value();
-                return;
-            }
-            this._unlisteners.push(removedResult.value);
-        } else {
-            logError('preview: onPreviewPageRemoved listener failed:', removedResult.error);
-        }
-
-        if (isPopoutWindow()) {
-            const cursorResult = await onEditorCursorPosition(({ path, offset, showHighlight }) => {
-                this._runCursorJump(path, offset, showHighlight);
-            });
-            if (cursorResult.isOk()) {
-                if (gen !== this._initGen) {
-                    cursorResult.value();
-                    return;
+        // Register all event listeners concurrently instead of awaiting 5–6
+        // sequential IPC round-trips.
+        const [
+            ,
+            totalPagesResult,
+            updatedResult,
+            removedResult,
+            cursorResult,
+            compileStateResult,
+        ] = await Promise.all([
+            zoomPromise,
+            onPreviewTotalPages(({ count }) => {
+                logPreview('event:total-pages', {
+                    count,
+                    prevCount: this.totalPages,
+                    prevPagesLen: this.pages.length,
+                });
+                // Flush any queued page updates before resizing, and drop any
+                // pending updates beyond the new length.
+                for (const idx of [...this._pendingPageUpdates.keys()]) {
+                    if (idx >= count) this._pendingPageUpdates.delete(idx);
                 }
-                this._unlisteners.push(cursorResult.value);
+                this.totalPages = count;
+                while (this.pages.length < count) {
+                    this.pages.push(null);
+                }
+                if (this.pages.length > count) {
+                    this.pages = this.pages.slice(0, count);
+                }
+            }),
+            onPreviewPageUpdated(({ index, fingerprint }) => {
+                this._pendingPageUpdates.set(index, fingerprint);
+                if (!this._pageFlushScheduled) {
+                    this._pageFlushScheduled = true;
+                    queueMicrotask(() => this._flushPendingPageUpdates());
+                }
+            }),
+            onPreviewPageRemoved(({ index }) => {
+                this._flushPendingPageUpdates();
+                logPreview('event:page-removed', {
+                    index,
+                    prevPagesLen: this.pages.length,
+                    prevTotal: this.totalPages,
+                });
+                if (index < this.pages.length) this.pages.splice(index, 1);
+                this.totalPages = this.pages.length;
+            }),
+            popout
+                ? onEditorCursorPosition(({ path, offset, showHighlight }) => {
+                      this._runCursorJump(path, offset, showHighlight);
+                  })
+                : Promise.resolve(null),
+            onPreviewCompileState(({ status, revision, reason, stale }) => {
+                logPreview('event:compile-state', { status, revision, reason, stale });
+                this.isCompiling = status === 'started';
+                this.lastCompileRevision = revision;
+                this.lastCompileReason = reason;
+                this.staleRender = stale;
+            }),
+        ]);
+
+        const register = (
+            label: string,
+            res: Awaited<ReturnType<typeof onPreviewTotalPages>> | null,
+        ): boolean => {
+            if (!res) return true;
+            if (res.isOk()) {
+                if (gen !== this._initGen) {
+                    res.value();
+                    return false;
+                }
+                this._unlisteners.push(res.value);
             } else {
-                logError('preview: onEditorCursorPosition listener failed:', cursorResult.error);
+                logError(`preview: ${label} listener failed:`, res.error);
             }
+            return true;
+        };
+
+        const active =
+            register('onPreviewTotalPages', totalPagesResult) &&
+            register('onPreviewPageUpdated', updatedResult) &&
+            register('onPreviewPageRemoved', removedResult) &&
+            register('onEditorCursorPosition', cursorResult) &&
+            register('onPreviewCompileState', compileStateResult);
+
+        if (!active || gen !== this._initGen) {
+            for (const unlisten of this._unlisteners) unlisten();
+            this._unlisteners = [];
+            return;
         }
 
-        const compileStateResult = await onPreviewCompileState(({ status, revision, reason, stale }) => {
-            // Stage 3d: compile lifecycle marker. Brackets the page events above
-            // so you can attribute a burst of total-pages/page-updated/-removed
-            // churn to a specific compile (and its `reason`: typing vs save vs …).
-            logPreview('event:compile-state', { status, revision, reason, stale });
-            this.isCompiling = status === 'started';
-            this.lastCompileRevision = revision;
-            this.lastCompileReason = reason;
-            this.staleRender = stale;
-        });
-        if (compileStateResult.isOk()) {
-            if (gen !== this._initGen) {
-                compileStateResult.value();
-                return;
-            }
-            this._unlisteners.push(compileStateResult.value);
-        } else {
-            logError('preview: onPreviewCompileState listener failed:', compileStateResult.error);
-        }
-
-        // Both windows pull current cached state instead of forcing a
-        // recompile. Rust's `open_folder` already requests a compile when a
-        // main file is detected, and the Save / Watcher / MainFile paths
-        // trigger their own compiles. Re-running an explicit compile on every
-        // workspace open invalidates the page cache for free — the popout
-        // then sees a blank flash and the main window can't behave as a
-        // portal-source for an already-rendered document.
         syncPreview().mapErr((err) =>
             logError('preview: initial syncPreview failed:', err)
         );
@@ -311,6 +298,8 @@ class PreviewStore {
             this._cursorTimer = null;
         }
         this._clearHighlight();
+        this._pendingPageUpdates.clear();
+        this._pageFlushScheduled = false;
         this.pages = [];
         this.totalPages = 0;
         this.scrollTarget = null;
@@ -548,12 +537,16 @@ class PreviewStore {
     }
 
     private async _applyZoom(scale: number): Promise<void> {
+        const previous = this.zoom;
+        // Optimistically update the toolbar label immediately so zooming feels
+        // instant, reverting only if the IPC fails.
+        this.zoom = scale;
         const result = await setZoom(scale);
         if (result.isErr()) {
+            this.zoom = previous;
             logError('preview: setZoom failed:', result.error);
             return;
         }
-        this.zoom = scale;
         triggerPreview('zoom').mapErr((err) =>
             logError('preview: triggerPreview after zoom failed:', err)
         );

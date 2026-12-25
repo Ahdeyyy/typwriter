@@ -16,6 +16,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use rayon::prelude::*;
 use typst::foundations::Smart;
 use typst::layout::{Frame, FrameItem};
 use typst::visualize::{FixedStroke, Paint};
@@ -32,9 +33,16 @@ pub type PageFingerprint = u128;
 /// not be handed the previous release's PNGs.
 const FINGERPRINT_SALT: (&str, u32) = (env!("CARGO_PKG_VERSION"), 1);
 
-/// Fingerprint every page in the document.
+/// Fingerprint every page in the document. Uses Rayon when there are enough
+/// pages to amortize scheduling overhead, cutting multi-page fingerprint time
+/// on every compile.
 pub fn fingerprint_pages(doc: &PagedDocument) -> Vec<PageFingerprint> {
-    doc.pages().iter().map(fingerprint_page).collect()
+    let pages = doc.pages();
+    if pages.len() >= 4 {
+        pages.par_iter().map(fingerprint_page).collect()
+    } else {
+        pages.iter().map(fingerprint_page).collect()
+    }
 }
 
 /// Fingerprint one page. See [`PageFingerprint`].
@@ -204,55 +212,96 @@ const LCS_CELL_BUDGET: usize = 4_000_000;
 /// The returned rows read in document order: every row for a given gap comes
 /// before the survivor that follows it.
 pub fn align_pages(before: &[PageFingerprint], after: &[PageFingerprint]) -> Vec<PageAlignment> {
-    if before.len().saturating_mul(after.len()) > LCS_CELL_BUDGET {
-        return align_positional(before, after);
+    // Strip identical prefix and suffix first: an edit to 1 page in a 2,500-page
+    // document collapses the DP table to 1×1 instead of hitting the budget.
+    let mut prefix = 0usize;
+    let min_len = before.len().min(after.len());
+    while prefix < min_len && before[prefix] == after[prefix] {
+        prefix += 1;
     }
 
-    let n = before.len();
-    let m = after.len();
-
-    // lcs[i][j] = length of the longest common subsequence of before[i..]
-    // and after[j..]. Built backwards so the walk below can go forwards,
-    // which keeps the output in document order without a reverse.
-    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if before[i] == after[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
+    let mut suffix = 0usize;
+    let rem_min = (before.len() - prefix).min(after.len() - prefix);
+    while suffix < rem_min
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
     }
 
-    let mut out = Vec::new();
-    // Pages dropped / inserted since the last survivor. Flushed as paired
-    // `Changed` rows (plus leftovers) whenever a survivor is reached.
-    let mut dropped: Vec<usize> = Vec::new();
-    let mut inserted: Vec<usize> = Vec::new();
+    let mid_before = &before[prefix..before.len() - suffix];
+    let mid_after = &after[prefix..after.len() - suffix];
 
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if before[i] == after[j] {
-            flush_gap(&mut out, &mut dropped, &mut inserted);
-            out.push(PageAlignment {
-                kind: PageChangeKind::Unchanged,
-                before: Some(i),
-                after: Some(j),
-            });
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            dropped.push(i);
-            i += 1;
+    let mut out = Vec::with_capacity(before.len().max(after.len()));
+    for idx in 0..prefix {
+        out.push(PageAlignment {
+            kind: PageChangeKind::Unchanged,
+            before: Some(idx),
+            after: Some(idx),
+        });
+    }
+
+    if !mid_before.is_empty() || !mid_after.is_empty() {
+        if mid_before.len().saturating_mul(mid_after.len()) > LCS_CELL_BUDGET {
+            for mut row in align_positional(mid_before, mid_after) {
+                row.before = row.before.map(|i| i + prefix);
+                row.after = row.after.map(|j| j + prefix);
+                out.push(row);
+            }
         } else {
-            inserted.push(j);
-            j += 1;
+            let n = mid_before.len();
+            let m = mid_after.len();
+            let stride = m + 1;
+            // Flat 1D DP buffer (1 allocation instead of `n + 1` Vecs).
+            let mut lcs = vec![0u32; (n + 1) * stride];
+            for i in (0..n).rev() {
+                let row = i * stride;
+                let next_row = (i + 1) * stride;
+                for j in (0..m).rev() {
+                    lcs[row + j] = if mid_before[i] == mid_after[j] {
+                        lcs[next_row + j + 1] + 1
+                    } else {
+                        lcs[next_row + j].max(lcs[row + j + 1])
+                    };
+                }
+            }
+
+            let mut dropped: Vec<usize> = Vec::new();
+            let mut inserted: Vec<usize> = Vec::new();
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < n && j < m {
+                if mid_before[i] == mid_after[j] {
+                    flush_gap(&mut out, &mut dropped, &mut inserted);
+                    out.push(PageAlignment {
+                        kind: PageChangeKind::Unchanged,
+                        before: Some(prefix + i),
+                        after: Some(prefix + j),
+                    });
+                    i += 1;
+                    j += 1;
+                } else if lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1] {
+                    dropped.push(prefix + i);
+                    i += 1;
+                } else {
+                    inserted.push(prefix + j);
+                    j += 1;
+                }
+            }
+            dropped.extend((i..n).map(|k| prefix + k));
+            inserted.extend((j..m).map(|k| prefix + k));
+            flush_gap(&mut out, &mut dropped, &mut inserted);
         }
     }
-    dropped.extend(i..n);
-    inserted.extend(j..m);
-    flush_gap(&mut out, &mut dropped, &mut inserted);
+
+    let b_tail = before.len() - suffix;
+    let a_tail = after.len() - suffix;
+    for k in 0..suffix {
+        out.push(PageAlignment {
+            kind: PageChangeKind::Unchanged,
+            before: Some(b_tail + k),
+            after: Some(a_tail + k),
+        });
+    }
+
     out
 }
 

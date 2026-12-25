@@ -303,13 +303,18 @@ impl PageDiffEngine {
             "page_diff: full render side={side:?} page={page_index} scale={scale} ({:.1}ms)",
             t.elapsed().as_secs_f64() * 1000.0
         );
-        self.cache.lock().insert(key, png);
+        self.cache.lock().insert(key, Arc::from(png));
         Ok(key_to_path(key))
     }
 
+    /// Non-blocking cache check for the `previewimg://` fast path.
+    pub fn try_page_bytes(&self, key: PageCacheKey) -> Option<Arc<[u8]>> {
+        self.cache.try_lock()?.get(key)
+    }
+
     /// PNG bytes for a diff thumbnail, for the `previewimg://` handler.
-    pub fn page_bytes(&self, key: PageCacheKey) -> Option<Vec<u8>> {
-        self.cache.lock().get(key).cloned()
+    pub fn page_bytes(&self, key: PageCacheKey) -> Option<Arc<[u8]>> {
+        self.cache.lock().get(key)
     }
 
     /// Drop every rendered thumbnail. Called when the workspace changes —
@@ -486,6 +491,7 @@ impl PageDiffEngine {
         let files = self.vcs.snapshot_files(commit_id)?;
         let world = SnapshotWorld::new(&self.world, &self.vcs, files, main_rel)?;
         let result = typst::compile::<PagedDocument>(&world);
+        typst::comemo::evict(10);
         result.output.map_err(|diags| {
             let detail = diags
                 .iter()
@@ -571,12 +577,15 @@ impl PageDiffEngine {
             if self.is_stale(request_id) {
                 return (None, truncated);
             }
-            let rendered: Vec<(PageCacheKey, Vec<u8>)> = batch
+            let rendered: Vec<(PageCacheKey, Arc<[u8]>)> = batch
                 .par_iter()
                 .filter_map(|&(_, is_before, page_idx, key)| {
+                    if self.is_stale(request_id) {
+                        return None;
+                    }
                     let doc = if is_before { before_doc } else { after_doc };
                     match render_page(&doc.pages()[page_idx], PAGE_DIFF_SCALE) {
-                        Ok(png) => Some((key, png)),
+                        Ok(png) => Some((key, Arc::from(png))),
                         Err(err) => {
                             error!("page_diff: render page={page_idx} err=\"{err}\"");
                             None
@@ -584,6 +593,10 @@ impl PageDiffEngine {
                     }
                 })
                 .collect();
+
+            if self.is_stale(request_id) {
+                return (None, truncated);
+            }
 
             let mut cache = self.cache.lock();
             for (key, png) in rendered {

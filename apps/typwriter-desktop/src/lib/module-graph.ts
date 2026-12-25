@@ -14,6 +14,8 @@
 
 import { parser } from 'codemirror-typst';
 import { dirname, normalize } from '#lib/paths.ts';
+import { labelName, type LabelDef } from '#lib/references.ts';
+import { lineAt, lineStarts } from '#lib/text-position.ts';
 import type { SyntaxNode } from '@lezer/common';
 
 /** The quoted string inside a `Str` node's text, unescaped. */
@@ -295,6 +297,187 @@ export function extractImports(text: string): ImportEntry[] {
         },
     });
     return imports;
+}
+
+/**
+ * Single-pass extraction of all scope facts (`moduleRefs`, `bibSources`,
+ * `letValues`, `imports`) from one `parser.parse(text)` + one `tree.iterate`
+ * walk, avoiding 4 redundant full-document Lezer parses per file.
+ */
+export function extractFileFacts(text: string): FileScopeFacts {
+    if (!text) return emptyFacts();
+    return extractTreeFacts(text, false, '').facts;
+}
+
+/**
+ * Single-pass extraction of scope facts AND `<label>` definitions from one
+ * `parser.parse(text)` + one `tree.iterate` walk (replaces 5 separate full
+ * parses per `.typ` file during workspace scans).
+ */
+export function extractFileFactsWithLabels(
+    text: string,
+    path = ''
+): { labels: LabelDef[]; facts: FileScopeFacts } {
+    if (!text) return { labels: [], facts: emptyFacts() };
+    return extractTreeFacts(text, true, path);
+}
+
+function extractTreeFacts(
+    text: string,
+    includeLabels: boolean,
+    path: string
+): { labels: LabelDef[]; facts: FileScopeFacts } {
+    const tree = parser.parse(text);
+    const moduleRefs: SourceRef[] = [];
+    const bibSources: SourceRef[] = [];
+    const letValues: Record<string, string[]> = {};
+    const imports: ImportEntry[] = [];
+    const labels: LabelDef[] = [];
+    let starts: number[] | null = null;
+
+    const literalValues = (node: SyntaxNode): string[] | null => {
+        if (node.type.name === 'Str') return [strValue(text.slice(node.from, node.to))];
+        if (node.type.name === 'Parenthesized' || node.type.name === 'Array') {
+            const values: string[] = [];
+            for (let item = node.firstChild; item; item = item.nextSibling) {
+                const kind = item.type.name;
+                if (kind === 'Str') {
+                    values.push(strValue(text.slice(item.from, item.to)));
+                } else if (
+                    kind !== 'Comma' &&
+                    kind !== 'LeftParen' &&
+                    kind !== 'RightParen'
+                ) {
+                    return null;
+                }
+            }
+            return values;
+        }
+        return null;
+    };
+
+    tree.iterate({
+        enter(node) {
+            switch (node.name) {
+                case 'Label': {
+                    if (!includeLabels) return;
+                    const name = labelName(text.slice(node.from, node.to));
+                    if (!name) return;
+                    if (!starts) starts = lineStarts(text);
+                    labels.push({
+                        name,
+                        path,
+                        from: node.from,
+                        to: node.to,
+                        line: lineAt(starts, node.from),
+                    });
+                    return;
+                }
+                case 'ModuleInclude': {
+                    const ref = firstSourceExpr(node.node, text);
+                    if (ref) moduleRefs.push(ref);
+                    return;
+                }
+                case 'ModuleImport': {
+                    const ref = firstSourceExpr(node.node, text);
+                    if (ref) moduleRefs.push(ref);
+                    if (!ref || ref.kind !== 'str') return;
+
+                    let afterColon = false;
+                    let pendingName: string | null = null;
+                    let expectAlias = false;
+                    const flushPending = () => {
+                        if (pendingName !== null) {
+                            imports.push({
+                                module: ref.value,
+                                name: pendingName,
+                                local: pendingName,
+                            });
+                            pendingName = null;
+                        }
+                    };
+                    for (
+                        let child = node.node.firstChild;
+                        child;
+                        child = child.nextSibling
+                    ) {
+                        const name = child.type.name;
+                        if (name === 'Colon') {
+                            afterColon = true;
+                            continue;
+                        }
+                        if (!afterColon) continue;
+                        switch (name) {
+                            case 'Star':
+                                imports.push({ module: ref.value, name: null, local: '*' });
+                                return;
+                            case 'As':
+                                expectAlias = true;
+                                continue;
+                            case 'Comma':
+                                flushPending();
+                                continue;
+                            case 'Ident':
+                                break;
+                            default:
+                                continue;
+                        }
+                        const id = text.slice(child.from, child.to);
+                        if (pendingName === null) {
+                            pendingName = id;
+                        } else if (expectAlias) {
+                            imports.push({ module: ref.value, name: pendingName, local: id });
+                            pendingName = null;
+                            expectAlias = false;
+                        } else {
+                            flushPending();
+                            pendingName = id;
+                        }
+                    }
+                    flushPending();
+                    return;
+                }
+                case 'FuncCall': {
+                    const callee = node.node.getChild('Ident');
+                    if (!callee) return;
+                    if (text.slice(callee.from, callee.to) !== 'bibliography') return;
+                    const args = node.node.getChild('Args');
+                    if (args) bibSources.push(...collectPositionalArgs(args, text));
+                    return;
+                }
+                case 'LetBinding': {
+                    let name: string | null = null;
+                    let valueNode: SyntaxNode | null = null;
+                    let sawEq = false;
+                    for (
+                        let child = node.node.firstChild;
+                        child && !valueNode;
+                        child = child.nextSibling
+                    ) {
+                        const kind = child.type.name;
+                        if (!name && kind === 'Ident') {
+                            name = text.slice(child.from, child.to);
+                            continue;
+                        }
+                        if (kind === 'Params') continue;
+                        if (kind === 'Eq') {
+                            sawEq = true;
+                            valueNode = child.nextSibling;
+                        }
+                    }
+                    if (!name || !sawEq || !valueNode) return;
+                    const values = literalValues(valueNode);
+                    if (values) letValues[name] = values;
+                    return;
+                }
+            }
+        },
+    });
+
+    return {
+        labels,
+        facts: { moduleRefs, bibSources, letValues, imports },
+    };
 }
 
 /** The availability picture for a document: which files contribute labels,

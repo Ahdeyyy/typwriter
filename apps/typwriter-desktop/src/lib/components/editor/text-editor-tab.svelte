@@ -1120,11 +1120,19 @@
   // Separate from the diagnostics path above on purpose: grammar results
   // arrive on their own (debounced, per-file) schedule and must not be cleared
   // when a compile or an LSP toggle rewrites the lint state.
-  function applyGrammarToView(tabId: string, view: EditorView) {
+  // Track the exact `GrammarReport` reference last dispatched to each mounted
+  // `EditorView` so a grammar update for Tab A never re-dispatches and rebuilds
+  // decorations on untouched background tabs.
+  const lastDispatchedGrammar = new WeakMap<EditorView, unknown>();
+
+  function applyGrammarToView(tabId: string, view: EditorView, force = false) {
     const tab = editor.tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    const report = grammar.reportFor(tab.relPath);
+    if (!force && lastDispatchedGrammar.get(view) === report) return;
+    lastDispatchedGrammar.set(view, report);
     view.dispatch({
-      effects: setGrammarLints.of(grammar.lintsFor(tab.relPath)),
+      effects: setGrammarLints.of(report?.lints ?? []),
     });
   }
 
@@ -1142,7 +1150,7 @@
     if (!id) return;
     untrack(() => {
       const view = tabViews.get(id);
-      if (view) applyGrammarToView(id, view);
+      if (view) applyGrammarToView(id, view, true);
     });
   });
 </script>

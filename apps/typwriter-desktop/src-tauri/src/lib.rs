@@ -89,7 +89,7 @@ pub fn run() {
             // mean a file read; the synchronous form ran that on the main
             // thread, and scrolling a long document turned into a burst of
             // main-thread disk reads. Mirrors the mobile app's handler.
-            let path = request.uri().path().trim_start_matches('/').to_string();
+            let path_str = request.uri().path().trim_start_matches('/');
             let not_found = || {
                 tauri::http::Response::builder()
                     .status(tauri::http::StatusCode::NOT_FOUND)
@@ -97,8 +97,20 @@ pub fn run() {
                     .body(Vec::new())
                     .expect("static response should build")
             };
+            let ok_response = |bytes: Vec<u8>| {
+                tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::OK)
+                    .header(tauri::http::header::CONTENT_TYPE, "image/png")
+                    .header(
+                        tauri::http::header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable",
+                    )
+                    .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(bytes)
+                    .expect("png response should build")
+            };
 
-            let Some(key) = parse_key(&path) else {
+            let Some(key) = parse_key(path_str) else {
                 responder.respond(not_found());
                 return;
             };
@@ -106,23 +118,24 @@ pub fn run() {
                 responder.respond(not_found());
                 return;
             };
-            let pipeline = pipeline.inner().clone();
-            // Page-diff thumbnails ride the same scheme but live in their own
-            // LRU, so a big comparison can't evict the pages the live preview
-            // is showing. Keys are `(content hash, zoom bucket)` in both
-            // caches — a key present in both is the same bytes by
-            // construction, so the order of the fallback doesn't matter.
             let page_diff = ctx
                 .app_handle()
                 .try_state::<Arc<PageDiffEngine>>()
                 .map(|state| state.inner().clone());
 
+            // Fast path: non-blocking in-memory LRU hit avoids spawning a
+            // blocking worker task for already-resident pages.
+            if let Some(bytes) = pipeline
+                .try_page_bytes_in_memory(key)
+                .or_else(|| page_diff.as_ref().and_then(|e| e.try_page_bytes(key)))
+            {
+                responder.respond(ok_response(bytes.to_vec()));
+                return;
+            }
+
+            let path = path_str.to_string();
+            let pipeline = pipeline.inner().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                // A panic here would previously escape into a WebView2 COM
-                // callback and abort the process. It now happens on a worker
-                // thread, but the frontend's `onerror` path still recovers from
-                // a 404, so keep degrading to that rather than taking the
-                // thread down.
                 let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pipeline
                         .page_bytes(key)
@@ -136,21 +149,7 @@ pub fn run() {
                     return;
                 };
 
-                responder.respond(
-                    tauri::http::Response::builder()
-                        .status(tauri::http::StatusCode::OK)
-                        .header(tauri::http::header::CONTENT_TYPE, "image/png")
-                        // Key encodes both content hash and zoom, so bytes are
-                        // immutable for the lifetime of the cache entry. The
-                        // webview is free to cache aggressively.
-                        .header(
-                            tauri::http::header::CACHE_CONTROL,
-                            "public, max-age=31536000, immutable",
-                        )
-                        .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .body(bytes)
-                        .expect("png response should build"),
-                );
+                responder.respond(ok_response(bytes.to_vec()));
             });
         })
         .plugin(tauri_plugin_dialog::init())

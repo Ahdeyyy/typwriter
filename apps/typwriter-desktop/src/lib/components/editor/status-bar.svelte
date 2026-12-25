@@ -60,12 +60,19 @@
         : documentStats(settled),
   );
 
+  // Extract the heading outline only when `settled` changes, NOT on every
+  // cursor movement — keeping `selection.to` in a separate `$derived` avoids a
+  // full-document Lezer parse on every keystroke and arrow key.
+  const outlineItems = $derived(isTypst ? extractOutline(settled) : []);
+
   // Where the caret is, so the writer can see which section they are editing
   // without opening the outline panel.
   const breadcrumb = $derived.by(() => {
-    if (!isTypst) return "";
-    const items = extractOutline(settled);
-    const chain = outlineBreadcrumb(items, activeOutlineIndex(items, selection.to));
+    if (!isTypst || outlineItems.length === 0) return "";
+    const chain = outlineBreadcrumb(
+      outlineItems,
+      activeOutlineIndex(outlineItems, selection.to),
+    );
     return chain.map((item) => item.title).join(" › ");
   });
 

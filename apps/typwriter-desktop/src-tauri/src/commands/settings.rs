@@ -300,7 +300,7 @@ pub fn get_app_settings(handle: AppHandle) -> AppSettings {
     read_settings(&handle)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_onboarding_completed(handle: AppHandle) -> bool {
     let Ok(store) = handle.store(STORE_FILE) else {
         warn!("settings: could not open {STORE_FILE}");
@@ -312,7 +312,7 @@ pub fn get_onboarding_completed(handle: AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_onboarding_completed(handle: AppHandle, completed: bool) {
     let Ok(store) = handle.store(STORE_FILE) else {
         warn!("settings: could not open {STORE_FILE}");
@@ -444,7 +444,7 @@ fn scan_system_font_families() -> Vec<SystemFontFamily> {
         .into_iter()
         .map(|(name, monospace)| SystemFontFamily { name, monospace })
         .collect();
-    out.sort_unstable_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_cached_key(|f| f.name.to_lowercase());
 
     info!(
         "scan_system_font_families: {} families ({:.1}ms)",

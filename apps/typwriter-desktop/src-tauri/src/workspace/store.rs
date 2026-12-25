@@ -44,17 +44,32 @@ pub fn remember_document(handle: &AppHandle, path: &Path, root: &Path) {
         return;
     };
     let path = path.to_string_lossy().replace('\\', "/");
-    let mut recent = recent_documents(handle);
-    recent.retain(|entry| entry != &path);
-    recent.insert(0, path.clone());
-    recent.truncate(MAX_RECENT);
-    store.set(KEY_RECENT_DOCUMENTS, json!(recent));
+    let root_str = root.to_string_lossy().replace('\\', "/");
+    let mut recent: Vec<String> = store
+        .get(KEY_RECENT_DOCUMENTS)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     let mut roots = store
         .get(KEY_DOCUMENT_ROOTS)
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    roots.insert(path, json!(root.to_string_lossy().replace('\\', "/")));
-    store.set(KEY_DOCUMENT_ROOTS, json!(roots));
+
+    let already_top = recent.first().map(|s| s.as_str()) == Some(path.as_str());
+    let same_root = roots.get(&path).and_then(|v| v.as_str()) == Some(root_str.as_str());
+    if already_top && same_root {
+        return;
+    }
+
+    if !already_top {
+        recent.retain(|entry| entry != &path);
+        recent.insert(0, path.clone());
+        recent.truncate(MAX_RECENT);
+        store.set(KEY_RECENT_DOCUMENTS, json!(recent));
+    }
+    if !same_root {
+        roots.insert(path, json!(root_str));
+        store.set(KEY_DOCUMENT_ROOTS, json!(roots));
+    }
     if let Err(err) = store.save() {
         warn!("Could not remember document: {err}");
     }
@@ -75,8 +90,15 @@ pub fn remove_recent_document(handle: &AppHandle, path: &str) {
     let Ok(store) = handle.store(STORE_FILE) else {
         return;
     };
-    let mut recent = recent_documents(handle);
+    let mut recent: Vec<String> = store
+        .get(KEY_RECENT_DOCUMENTS)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let before = recent.len();
     recent.retain(|entry| entry != path);
+    if recent.len() == before {
+        return;
+    }
     store.set(KEY_RECENT_DOCUMENTS, json!(recent));
     if let Err(err) = store.save() {
         warn!("Could not remove recent document: {err}");
@@ -106,6 +128,11 @@ pub fn add_recent_workspace(handle: &AppHandle, root: &Path) {
         .get(KEY_RECENT_WORKSPACES)
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
+
+    // Already at the head of the recent list — skip rewriting `app_data.json`.
+    if list.first() == Some(&path_str) {
+        return;
+    }
 
     // Remove duplicates of this path.
     list.retain(|p| p != &path_str);
@@ -202,6 +229,10 @@ pub fn set_workspace_main_file(handle: &AppHandle, root: &Path, main_file: &Path
         })
         .unwrap_or_default();
 
+    if map.get(&root_key).and_then(|v| v.as_str()) == Some(main_val.as_str()) {
+        return;
+    }
+
     map.insert(root_key, json!(main_val));
 
     store.set(KEY_WORKSPACE_MAIN_FILES, JsonValue::Object(map));
@@ -234,6 +265,30 @@ pub fn get_workspace_main_file(handle: &AppHandle, root: &Path) -> Option<String
 
 // ─── Per-workspace open tabs ─────────────────────────────────────────────────
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionTabsFile {
+    #[serde(default)]
+    tabs: Vec<String>,
+    #[serde(default)]
+    active_tab_id: Option<String>,
+    #[serde(default)]
+    unsaved: HashMap<String, String>,
+    #[serde(default)]
+    cursor: Option<usize>,
+}
+
+/// Per-session file path under `<app_data_dir>/sessions/<sha256>.json`.
+/// Keeping open tabs and unsaved hot-exit buffers out of monolithic
+/// `app_data.json` avoids serializing and IPC-broadcasting every workspace's
+/// unsaved text buffers on every tab switch, cursor move, or edit.
+fn session_tabs_path(handle: &AppHandle, root: &Path) -> Option<std::path::PathBuf> {
+    let dir = handle.path().app_data_dir().ok()?.join("sessions");
+    let key = root.to_string_lossy();
+    let hash = crate::workspace::document::document_id(Path::new(key.as_ref()));
+    Some(dir.join(format!("{hash}.json")))
+}
+
 /// Persist the list of open tabs, the active tab, any unsaved editor buffers
 /// (`relPath -> content`), and the active tab's caret offset for the workspace
 /// at `root`. The unsaved map powers hot-exit restore: edits that never reached
@@ -249,9 +304,38 @@ pub fn save_workspace_tabs(
     cursor: Option<usize>,
 ) -> Result<(), String> {
     // Visibility/autosave and a session switch can persist concurrently. Keep
-    // the read-modify-write map update intact across different document keys.
+    // writes atomic per session key.
     let _write = TABS_WRITE_LOCK.lock();
     let t = Instant::now();
+
+    if let Some(path) = session_tabs_path(handle, root) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create session storage dir: {e}"))?;
+        }
+        let payload = SessionTabsFile {
+            tabs,
+            active_tab_id,
+            unsaved,
+            cursor,
+        };
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| format!("Cannot serialize session recovery data: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &bytes)
+            .map_err(|e| format!("Cannot write session recovery data: {e}"))?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Cannot save session recovery data: {err}"));
+        }
+        log::debug!(
+            "store: saved workspace tabs ({:.1}ms, {} bytes)",
+            t.elapsed().as_secs_f64() * 1000.0,
+            bytes.len()
+        );
+        return Ok(());
+    }
+
     let store = handle
         .store(STORE_FILE)
         .map_err(|e| format!("Cannot open session storage: {e}"))?;
@@ -291,6 +375,8 @@ pub fn save_workspace_tabs(
 }
 
 /// Look up the persisted open tabs for the workspace rooted at `root`.
+/// Reads the fast per-session file first, falling back to legacy entries stored
+/// in `app_data.json` so existing users keep their open tabs seamlessly.
 pub fn get_workspace_tabs(
     handle: &AppHandle,
     root: &Path,
@@ -300,6 +386,14 @@ pub fn get_workspace_tabs(
     HashMap<String, String>,
     Option<usize>,
 )> {
+    if let Some(path) = session_tabs_path(handle, root) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(file) = serde_json::from_slice::<SessionTabsFile>(&bytes) {
+                return Some((file.tabs, file.active_tab_id, file.unsaved, file.cursor));
+            }
+        }
+    }
+
     let store = handle.store(STORE_FILE).ok()?;
     let root_key = root.to_string_lossy().to_string();
 

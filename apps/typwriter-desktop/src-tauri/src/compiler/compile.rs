@@ -96,15 +96,15 @@ impl CachedFileDiags {
     /// Takes the hash lookup as a closure rather than a `&EditorWorld` so the
     /// invalidation rule — the part that decides whether stale diagnostics get
     /// shown — can be unit-tested without constructing a Tauri `AppHandle`.
-    fn is_fresh(&self, current_hash: impl Fn(FileId) -> Option<u128>) -> bool {
+    fn is_fresh(&self, mut current_hash: impl FnMut(FileId) -> Option<u128>) -> bool {
         self.deps
             .iter()
             .all(|&(id, hash)| current_hash(id) == Some(hash))
     }
 }
 
-/// Content fingerprint of a file as the world currently sees it, or `None` if
-/// it can no longer be read.
+/// Content fingerprint of a source file as the world currently sees it, or
+/// `None` if it can no longer be read.
 fn current_source_hash(world: &EditorWorld, id: FileId) -> Option<u128> {
     Some(typst::utils::hash128(world.source(id).ok()?.text()))
 }
@@ -148,14 +148,23 @@ pub fn collect_workspace_diagnostics(
         .collect();
 
     // Reuse what is still valid; compile the rest in parallel.
+    // Memoize per-FileId hashes across all targets in this pass so shared
+    // imports (e.g. `template.typ`) are hashed once instead of once per chapter.
     let reused: Vec<Option<CachedFileDiags>> = {
         let cache = cache.lock();
+        let mut hash_memo: HashMap<FileId, Option<u128>> = HashMap::new();
         targets
             .iter()
             .map(|id| {
                 cache
                     .get(id)
-                    .filter(|entry| entry.is_fresh(|dep| current_source_hash(world, dep)))
+                    .filter(|entry| {
+                        entry.is_fresh(|dep| {
+                            *hash_memo
+                                .entry(dep)
+                                .or_insert_with(|| current_source_hash(world, dep))
+                        })
+                    })
                     .cloned()
             })
             .collect()
@@ -229,12 +238,15 @@ fn compile_one_for_diagnostics(world: &EditorWorld, id: FileId) -> CachedFileDia
         Err(errs) => errs.iter().map(|diag| serialize_one(world, diag)).collect(),
     };
 
-    // Fingerprint everything the compile touched. `reads` always contains `id`
-    // itself, since compiling an entry point reads it.
+    // Fingerprint project source files the compile read. Packages are
+    // immutable and binary assets are tracked via `file()`, never `source()` —
+    // calling `world.source()` on binaries used to re-read multi-MB images/PDFs
+    // from disk only to fail UTF-8 decoding.
     let deps = override_world
         .reads
         .into_inner()
         .into_iter()
+        .filter(|dep| !matches!(dep.root(), VirtualRoot::Package(_)))
         .filter_map(|dep| {
             let source = world.source(dep).ok()?;
             Some((dep, typst::utils::hash128(source.text())))
@@ -301,10 +313,9 @@ impl World for MainOverride<'_> {
         self.inner.source(id)
     }
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        // Binary assets are recorded too: `world.source` can't fingerprint
-        // them, so they're filtered out when the dep list is built. Recording
-        // them here keeps the trait impl honest about what was touched.
-        self.reads.lock().insert(id);
+        // Binary assets are not recorded in `reads` (source deps) — otherwise
+        // `compile_one_for_diagnostics` would call `world.source(id)` on them,
+        // forcing full disk re-reads + failed UTF-8 decoding on every image/PDF.
         self.inner.file(id)
     }
     fn font(&self, index: usize) -> Option<Font> {

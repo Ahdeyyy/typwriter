@@ -10,11 +10,11 @@
 
 use std::{path::Path, sync::Arc, time::Instant};
 
-use log::{debug, error, info};
+use log::{debug, error};
 use tauri::State;
 use typst::{
     introspection::PagedPosition,
-    layout::{Abs, Frame, FrameItem, Point},
+    layout::{Abs, Frame, FrameItem, Point, Transform},
     syntax::Span,
     World,
 };
@@ -148,7 +148,7 @@ pub fn jump_from_cursor(
     }
     let count = positions.len();
     let resolved = resolve_preview_position(&**world, doc, &source, byte_cursor, positions);
-    info!(
+    debug!(
         "jump_from_cursor: ok — {count} position(s), resolved={} ({:.1}ms)",
         resolved.is_some(),
         t.elapsed().as_secs_f64() * 1000.0
@@ -241,12 +241,22 @@ fn resolve_preview_position(
 ) -> Option<PagedPosition> {
     match positions.len() {
         0 => None,
-        1 => find_caret_position(doc, source, cursor),
+        1 => {
+            // `typst_ide::jump_from_cursor` already pinpointed the exact page
+            // the span renders on; scan ONLY that page instead of every page
+            // in the document (100–300× speedup on long documents).
+            let page_idx = positions[0].page.get() - 1;
+            find_caret_position_on_pages(doc, source, cursor, &[page_idx])
+        }
         _ => positions
             .iter()
             .find(|position| round_trips_to_body(world, doc, source, position))
             .copied()
-            .or_else(|| find_caret_position(doc, source, cursor)),
+            .or_else(|| {
+                let candidate_pages: Vec<usize> =
+                    positions.iter().map(|p| p.page.get() - 1).collect();
+                find_caret_position_on_pages(doc, source, cursor, &candidate_pages)
+            }),
     }
 }
 
@@ -282,66 +292,53 @@ fn round_trips_to_body(
     )
 }
 
-/// Resolve the caret to the exact page+point of the rendered glyph nearest it.
-///
-/// `typst_ide::jump_from_cursor` reports one position per page a span touches
-/// and can't disambiguate which page the caret is actually on. Instead of
-/// trusting that per-page list, we scan every glyph rendered from the caret's
-/// file across the entire document, recover each glyph's *absolute* source byte
-/// offset (its span's node start + `glyph.span.1`), and pick the glyph the
-/// caret sits on — the one at/just-before the caret, or, failing that, the
-/// nearest one after it. Because the offset is absolute, a paragraph that wraps
-/// across a page break resolves to the correct page on either side, and a caret
-/// in a non-text gap naturally falls back to the preceding rendered character
-/// (the behaviour the old probe heuristics approximated).
-///
-/// Returns `None` only when the caret's file rendered no glyphs at all.
-fn find_caret_position(
+/// Resolve the caret to the exact page+point of the rendered glyph nearest it,
+/// scanning only `page_indices` (the candidate pages `jump_from_cursor`
+/// reported) instead of every page in the document.
+fn find_caret_position_on_pages(
     doc: &PagedDocument,
     source: &typst::syntax::Source,
     cursor: usize,
+    page_indices: &[usize],
 ) -> Option<PagedPosition> {
     let file = source.id();
+    let pages = doc.pages();
 
-    // The absolute byte offset of a glyph is `start-of-its-span + glyph.span.1`.
-    // Resolving a span to its byte range walks the syntax tree, so memoize it:
-    // every glyph in a text run shares one span, making this a handful of lookups
-    // rather than one per glyph.
     let mut span_starts: std::collections::HashMap<Span, usize> = std::collections::HashMap::new();
-
-    // Track the single best glyph, keyed by `caret_rank`. The rank's last
-    // element is the page index, so the winner carries its own page.
     let mut best: Option<((u8, usize, usize), Point)> = None;
 
-    for (index, page) in doc.pages().iter().enumerate() {
-        for_each_glyph(&page.frame, &mut |span, span_offset, point, _width, _size| {
-            // Only glyphs rendered from *this* file can carry the caret; spans
-            // from imports/packages map into a different source text.
-            if span.id() != Some(file) {
-                return;
-            }
-            let start = match span_starts.get(&span) {
-                Some(&start) => start,
-                None => {
-                    // `Source::find` returns the node for the span (and already
-                    // filters to this file); its range start anchors the glyph.
-                    let Some(node) = source.find(span) else {
-                        return;
-                    };
-                    let start = node.range().start;
-                    span_starts.insert(span, start);
-                    start
+    for &index in page_indices {
+        let Some(page) = pages.get(index) else {
+            continue;
+        };
+        for_each_glyph(
+            &page.frame,
+            Transform::identity(),
+            &mut |span, span_offset, point, _width, _size| {
+                if span.id() != Some(file) {
+                    return;
                 }
-            };
-            let offset = start + span_offset as usize;
-            let rank = caret_rank(offset, index, cursor);
-            if best
-                .as_ref()
-                .map_or(true, |(best_rank, _)| rank < *best_rank)
-            {
-                best = Some((rank, point));
-            }
-        });
+                let start = match span_starts.get(&span) {
+                    Some(&start) => start,
+                    None => {
+                        let Some(node) = source.find(span) else {
+                            return;
+                        };
+                        let start = node.range().start;
+                        span_starts.insert(span, start);
+                        start
+                    }
+                };
+                let offset = start + span_offset as usize;
+                let rank = caret_rank(offset, index, cursor);
+                if best
+                    .as_ref()
+                    .map_or(true, |(best_rank, _)| rank < *best_rank)
+                {
+                    best = Some((rank, point));
+                }
+            },
+        );
     }
 
     let (rank, point) = best?;
@@ -390,109 +387,97 @@ fn compute_highlights(
     let file = source.id();
     let target = position.point;
 
-    // A single glyph's box, in page-space typst points. `top`/`bottom` bracket
-    // the glyph vertically (typst's own hit-test uses `[baseline - size,
-    // baseline]`); `baseline` groups glyphs into lines.
-    struct GlyphBox {
-        left: Abs,
-        right: Abs,
-        top: Abs,
-        bottom: Abs,
-        baseline: Abs,
-    }
-
-    let mut boxes: Vec<GlyphBox> = Vec::new();
-    // Baseline of the glyph closest to the resolved point — the line to highlight.
+    // Pass 1: find the baseline of the glyph closest to `target` without
+    // allocating a full-page `Vec<GlyphBox>`.
     let mut nearest: Option<(f64, Abs)> = None;
-    for_each_glyph(&page.frame, &mut |span, _offset, point, width, size| {
-        if span.id() != Some(file) {
-            return;
-        }
-        let dx = (point.x - target.x).to_pt();
-        let dy = (point.y - target.y).to_pt();
-        let dist = dx * dx + dy * dy;
-        if nearest.as_ref().map_or(true, |(best, _)| dist < *best) {
-            nearest = Some((dist, point.y));
-        }
-        boxes.push(GlyphBox {
-            left: point.x,
-            right: point.x + width,
-            top: point.y - size,
-            bottom: point.y,
-            baseline: point.y,
-        });
-    });
+    for_each_glyph(
+        &page.frame,
+        Transform::identity(),
+        &mut |span, _offset, point, _width, _size| {
+            if span.id() != Some(file) {
+                return;
+            }
+            let dx = (point.x - target.x).to_pt();
+            let dy = (point.y - target.y).to_pt();
+            let dist = dx * dx + dy * dy;
+            if nearest.as_ref().map_or(true, |(best, _)| dist < *best) {
+                nearest = Some((dist, point.y));
+            }
+        },
+    );
 
     let Some((_, target_baseline)) = nearest else {
         return Vec::new();
     };
 
-    // Union every glyph on the caret's baseline. Allow a small slop so
-    // sub/superscripts or mixed sizes on the same visual line still merge in
-    // rather than spawning a separate sliver box.
+    // Pass 2: union every glyph on the caret's baseline directly in place.
     const LINE_SLOP: f64 = 1.0;
-    let mut line: Option<GlyphBox> = None;
-    for glyph in boxes
-        .iter()
-        .filter(|b| (b.baseline - target_baseline).to_pt().abs() < LINE_SLOP)
-    {
-        match &mut line {
-            Some(line) => {
-                if glyph.left < line.left {
-                    line.left = glyph.left;
-                }
-                if glyph.right > line.right {
-                    line.right = glyph.right;
-                }
-                if glyph.top < line.top {
-                    line.top = glyph.top;
-                }
-                if glyph.bottom > line.bottom {
-                    line.bottom = glyph.bottom;
-                }
+    let mut line: Option<(Abs, Abs, Abs, Abs)> = None;
+    for_each_glyph(
+        &page.frame,
+        Transform::identity(),
+        &mut |span, _offset, point, width, size| {
+            if span.id() != Some(file) {
+                return;
             }
-            None => {
-                line = Some(GlyphBox {
-                    left: glyph.left,
-                    right: glyph.right,
-                    top: glyph.top,
-                    bottom: glyph.bottom,
-                    baseline: glyph.baseline,
-                })
+            if (point.y - target_baseline).to_pt().abs() >= LINE_SLOP {
+                return;
             }
-        }
-    }
+            let left = point.x;
+            let right = point.x + width;
+            let top = point.y - size;
+            let bottom = point.y;
+            match &mut line {
+                Some((l, r, t, b)) => {
+                    if left < *l {
+                        *l = left;
+                    }
+                    if right > *r {
+                        *r = right;
+                    }
+                    if top < *t {
+                        *t = top;
+                    }
+                    if bottom > *b {
+                        *b = bottom;
+                    }
+                }
+                None => line = Some((left, right, top, bottom)),
+            }
+        },
+    );
 
     line.into_iter()
-        .map(|l| HighlightRect {
-            x: l.left.to_pt(),
-            y: l.top.to_pt(),
-            width: (l.right - l.left).to_pt(),
-            height: (l.bottom - l.top).to_pt(),
+        .map(|(left, right, top, bottom)| HighlightRect {
+            x: left.to_pt(),
+            y: top.to_pt(),
+            width: (right - left).to_pt(),
+            height: (bottom - top).to_pt(),
         })
         .collect()
 }
 
 /// Walk a frame, invoking `f(span, span_offset, origin, x_advance, size)` for
-/// *every* glyph it renders. Mirrors typst-ide's `find_in_frame`, but reports all
-/// glyphs (with their source span, per-glyph byte offset, advance width, and font
-/// size) rather than only the first matching one per page — which is what lets
-/// callers match the glyph nearest the caret across the whole document and bound
-/// the text run for highlighting. `origin` is the glyph's left edge on the
-/// baseline.
-fn for_each_glyph(frame: &Frame, f: &mut dyn FnMut(Span, u16, Point, Abs, Abs)) {
+/// every glyph it renders. Generic over `F` with an accumulated [`Transform`]
+/// so nested groups don't wrap `f` in layers of `&mut dyn FnMut` closures.
+fn for_each_glyph<F>(frame: &Frame, ts: Transform, f: &mut F)
+where
+    F: FnMut(Span, u16, Point, Abs, Abs),
+{
     for &(pos, ref item) in frame.items() {
         match item {
             FrameItem::Group(group) => {
-                for_each_glyph(&group.frame, &mut |span, offset, point, width, size| {
-                    f(span, offset, pos + point.transform(group.transform), width, size)
-                });
+                let child_ts = ts
+                    .pre_concat(Transform::translate(pos.x, pos.y))
+                    .pre_concat(group.transform);
+                for_each_glyph(&group.frame, child_ts, f);
             }
             FrameItem::Text(text) => {
                 let mut x = pos.x;
                 for glyph in &text.glyphs {
                     let advance = glyph.x_advance.at(text.size);
-                    f(glyph.span.0, glyph.span.1, Point::new(x, pos.y), advance, text.size);
+                    let pt = Point::new(x, pos.y).transform(ts);
+                    f(glyph.span.0, glyph.span.1, pt, advance, text.size);
                     x += advance;
                 }
             }

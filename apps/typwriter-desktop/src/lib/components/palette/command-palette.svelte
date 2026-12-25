@@ -95,7 +95,19 @@
     editor.activeTab?.viewMode === "text" ? extractOutline(editor.activeTab.content) : [],
   );
 
-  const rows = $derived(buildRows(mode, term, { files, commands, outline }));
+  // Read ONLY the active mode's derived source inside `rows` so `$derived`
+  // laziness actually prevents full-document `extractOutline()` parses when
+  // opening Quick Open (files) or Command Palette (commands).
+  const rows = $derived.by(() => {
+    if (!ui.paletteOpen) return [];
+    if (mode === "files") {
+      return buildRows(mode, term, { files, commands: [], outline: [] });
+    }
+    if (mode === "commands") {
+      return buildRows(mode, term, { files: [], commands, outline: [] });
+    }
+    return buildRows(mode, term, { files: [], commands: [], outline });
+  });
 
   /** Group headers, but only in command mode — files and headings are ranked
    *  purely by score, and grouping them would fight the ranking. */

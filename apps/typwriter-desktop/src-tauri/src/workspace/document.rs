@@ -30,12 +30,19 @@ pub fn resolve_document(path: &Path, root: Option<&Path>) -> Result<(PathBuf, Pa
     // Check readability/UTF-8 before touching the old world or its buffers.
     std::fs::read_to_string(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let root = root.unwrap_or_else(|| path.parent().expect("an absolute file has a parent"));
+    let root = validate_document_root(&path, root)?;
+    Ok((path, root))
+}
+
+/// Validate a compilation root against an already-canonicalized document path
+/// without re-reading the document file from disk.
+pub fn validate_document_root(canonical_doc: &Path, root: &Path) -> Result<PathBuf, String> {
     let root =
         dunce::canonicalize(root).map_err(|e| format!("Cannot open compilation root: {e}"))?;
-    if !root.is_dir() || !path.starts_with(&root) {
+    if !root.is_dir() || !canonical_doc.starts_with(&root) {
         return Err("The compilation root must be a folder containing the document".into());
     }
-    Ok((path, root))
+    Ok(root)
 }
 
 /// Stable private cache identity; neighboring documents must never share state.

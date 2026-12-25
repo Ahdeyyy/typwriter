@@ -176,13 +176,17 @@ class EditorStore {
         if (this.activeTabId === tabId) {
             return;
         }
-        const request = ++this._navigationRequest;
         const tab = this.tabs.find((t) => t.id === tabId);
         if (!tab) return;
-        await this.flushActiveTab();
-        if (request !== this._navigationRequest || !this.tabs.includes(tab)) return;
+        const previousTabId = this.activeTabId;
+        // Switch immediately so clicking another tab never stalls behind
+        // formatting + disk I/O + VCS snapshot queueing; flush the previous
+        // dirty tab asynchronously in the background.
         this.activeTabId = tab.id;
         workspace.schedulePersistTabs();
+        if (previousTabId) {
+            void this.flushTab(previousTabId);
+        }
     }
 
     /** Restore a set of tabs at workspace-open time.
@@ -635,67 +639,56 @@ class EditorStore {
     }
 
     async flushAllTabs(): Promise<void> {
-        for (const tab of [...this.tabs]) {
-            await this.flushTab(tab.id);
-        }
+        await Promise.all([...this.tabs].map((tab) => this.flushTab(tab.id)));
     }
 
     /** Force every open tab to re-read its content from disk and replay that
-     *  content into CodeMirror. Used after operations that mutate the working
-     *  tree outside the editor — currently the VCS restore path.
-     *
-     *  Any in-memory unsaved edits are intentionally dropped: the user opted
-     *  into a restore. We also discard the shadow buffer per file so the next
-     *  compile sees the on-disk content, not stale shadow bytes. Tabs whose
-     *  file no longer exists are closed quietly. */
+     *  content into CodeMirror. Runs disk reads concurrently across all open
+     *  tabs instead of sequentially. */
     async reloadAllTabsFromDisk(): Promise<void> {
-        for (const tab of [...this.tabs]) {
-            this._clearTimers(tab.id);
-            // Drop the shadow buffer; disk is now the source of truth.
-            if (tab.viewMode === 'text') {
-                discardShadow(tab.absPath).mapErr((err) =>
-                    logError('reloadAllTabsFromDisk: discardShadow:', err)
-                );
-            }
-            const response = await this._readTab(tab);
-            if (!response) continue;
-            if (response.isErr()) {
-                // File is gone (e.g. restore deleted it). Close the tab.
-                await this.closeTab(tab.id, { flush: false });
-                continue;
-            }
-
-            if (tab.viewMode === 'unsupported') {
-                // Nothing to re-render, but the info card's size/timestamps
-                // describe the file the restore just rewrote.
-                if (response.value.type === 'unsupported') {
-                    tab.fileMeta = response.value.meta;
+        await Promise.all(
+            [...this.tabs].map(async (tab) => {
+                this._clearTimers(tab.id);
+                if (tab.viewMode === 'text') {
+                    discardShadow(tab.absPath).mapErr((err) =>
+                        logError('reloadAllTabsFromDisk: discardShadow:', err)
+                    );
                 }
-                continue;
-            }
-
-            if (tab.viewMode === 'image') {
-                if (response.value.type === 'image') {
-                    tab.imageSrc = imageAssetSrc(response.value.path);
+                const response = await this._readTab(tab);
+                if (!response) return;
+                if (response.isErr()) {
+                    await this.closeTab(tab.id, { flush: false });
+                    return;
                 }
+
+                if (tab.viewMode === 'unsupported') {
+                    if (response.value.type === 'unsupported') {
+                        tab.fileMeta = response.value.meta;
+                    }
+                    return;
+                }
+
+                if (tab.viewMode === 'image') {
+                    if (response.value.type === 'image') {
+                        tab.imageSrc = imageAssetSrc(response.value.path);
+                    }
+                    tab.hasUnsavedChanges = false;
+                    return;
+                }
+
+                if (response.value.type !== 'text') {
+                    return;
+                }
+                const content = response.value.content;
+                tab.content = content;
                 tab.hasUnsavedChanges = false;
-                continue;
-            }
-
-            if (response.value.type !== 'text') {
-                continue;
-            }
-            const content = response.value.content;
-            tab.content = content;
-            tab.hasUnsavedChanges = false;
-            // Push the new content through the regular sync channel so the
-            // CodeMirror updateListener doesn't fight us.
-            this.contentSyncRequest = {
-                tabId: tab.id,
-                content,
-                version: ++this._contentSyncVersion,
-            };
-        }
+                this.contentSyncRequest = {
+                    tabId: tab.id,
+                    content,
+                    version: ++this._contentSyncVersion,
+                };
+            })
+        );
     }
 
     // ─── External (on-disk) changes ──────────────────────────────────────────

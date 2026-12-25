@@ -37,7 +37,7 @@ class VcsStore {
     private diffRequest = 0;
     private pageRequest = 0;
     /** Newest first. Empty until the first [`refresh`] call resolves. */
-    history = $state<RestorePoint[]>([]);
+    history = $state.raw<RestorePoint[]>([]);
 
     /** Loading flag for the history list. */
     loading = $state(false);
@@ -55,7 +55,7 @@ class VcsStore {
     currentId = $state<string | null>(null);
 
     /** Currently displayed diff payload (or null if nothing's selected yet). */
-    diff = $state<WorkspaceDiff | null>(null);
+    diff = $state.raw<WorkspaceDiff | null>(null);
 
     /** Loading flag for the diff payload. */
     diffLoading = $state(false);
@@ -67,7 +67,7 @@ class VcsStore {
     // when the user opens it. Results arrive over events; `pageDiffRequestId`
     // is what makes a superseded result droppable.
 
-    pageDiff = $state<PageDiffPayload | null>(null);
+    pageDiff = $state.raw<PageDiffPayload | null>(null);
     pageDiffLoading = $state(false);
     pageDiffError = $state<string | null>(null);
     /** Id of the comparison we're still waiting for; `null` when idle. */
@@ -122,22 +122,14 @@ class VcsStore {
     refresh(limit?: number): ResultAsync<void, string> {
         const request = ++this.refreshRequest;
         this.loading = true;
-        // Pull HEAD in parallel with the history list — both are cheap, and
-        // we want the "you are here" highlight to land in the same paint as
-        // the timeline so nodes don't visibly re-style on first mount.
-        return vcsListHistory(limit)
-            .map((entries) => {
+        // Pull HEAD truly in parallel with the history list.
+        return ResultAsync.combine([vcsListHistory(limit), vcsCurrentId()])
+            .map(([entries, id]) => {
                 if (request !== this.refreshRequest) return;
                 this.history = entries;
-                // Reset selections if they no longer exist (e.g. after a
-                // history rewrite — not currently possible, but cheap).
                 const ids = new Set(entries.map((e) => e.id));
                 if (this.primaryId && !ids.has(this.primaryId)) this.primaryId = null;
                 if (this.secondaryId && !ids.has(this.secondaryId)) this.secondaryId = null;
-            })
-            .andThen(() => vcsCurrentId())
-            .map((id) => {
-                if (request !== this.refreshRequest) return;
                 this.currentId = id;
                 this.loading = false;
             })
@@ -361,14 +353,14 @@ class VcsStore {
      *  itself already succeeded on disk; the worst case is the UI looking
      *  stale until the user clicks around. */
     private async reloadAfterRestore(): Promise<void> {
-        try {
-            await editor.reloadAllTabsFromDisk();
-        } catch (err) {
-            logError('vcs: reloadAllTabsFromDisk failed:', err);
-        }
-        const treeResult = await workspace.refreshTree();
+        const [, treeResult, previewResult] = await Promise.all([
+            editor.reloadAllTabsFromDisk().catch((err) => {
+                logError('vcs: reloadAllTabsFromDisk failed:', err);
+            }),
+            workspace.refreshTree(),
+            triggerPreview('explicit'),
+        ]);
         treeResult.mapErr((err) => logError('vcs: refreshTree failed:', err));
-        const previewResult = await triggerPreview('explicit');
         previewResult.mapErr((err) => logError('vcs: triggerPreview failed:', err));
     }
 

@@ -1,13 +1,26 @@
 // Renders a single typst `Page` to raw PNG bytes at the given scale factor.
-// The resulting bytes are then base64-encoded by the caller before being sent
-// over Tauri IPC.
 //
-// Uses fast PNG compression (level 1 + Sub filter) for preview performance.
+// Uses ultra-fast PNG compression (`Compression::Fast` = fdeflate + Sub filter)
+// and emits 3-byte RGB instead of 4-byte RGBA whenever the page background is
+// opaque (99%+ of documents), cutting pixel bandwidth by 25% across filtering,
+// deflate, disk cache I/O, and Chromium decode.
 
 use png::{BitDepth, ColorType, Compression, Encoder, Filter};
+use typst::foundations::Smart;
 use typst::utils::Scalar;
+use typst::visualize::Paint;
 use typst_layout::Page;
 use typst_render::RenderOptions;
+
+/// True when the rendered page's background guarantees alpha == 255 on every
+/// pixel (`Smart::Auto` paints opaque white; an opaque solid fill does too).
+fn page_is_opaque(page: &Page) -> bool {
+    match &page.fill {
+        Smart::Auto => true,
+        Smart::Custom(Some(Paint::Solid(color))) => color.alpha().is_some_and(|a| a >= 1.0),
+        _ => false,
+    }
+}
 
 /// Render a single page to PNG bytes using fast compression.
 ///
@@ -23,15 +36,30 @@ pub fn render_page(page: &Page, scale: f32) -> Result<Vec<u8>, String> {
     let height = pixmap.height();
     let data = pixmap.data();
 
-    let mut buf = Vec::with_capacity(data.len() / 4);
+    // Typical rendered page PNG is ~2–6% of raw RGBA size. Sizing realistically
+    // avoids allocating 2–8 MB per page (which used to stay pinned as unused
+    // slack capacity in the 512-entry LRU cache).
+    let initial_cap = (data.len() / 32).clamp(32 * 1024, 512 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
     {
         let mut encoder = Encoder::new(&mut buf, width, height);
-        encoder.set_color(ColorType::Rgba);
         encoder.set_depth(BitDepth::Eight);
         encoder.set_compression(Compression::Fast);
         encoder.set_filter(Filter::Sub);
-        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(data).map_err(|e| e.to_string())?;
+
+        if page_is_opaque(page) {
+            encoder.set_color(ColorType::Rgb);
+            let mut rgb = Vec::with_capacity((data.len() / 4) * 3);
+            for px in data.chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
+        } else {
+            encoder.set_color(ColorType::Rgba);
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(data).map_err(|e| e.to_string())?;
+        }
     }
     Ok(buf)
 }

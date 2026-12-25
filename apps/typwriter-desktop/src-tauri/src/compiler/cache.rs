@@ -13,6 +13,7 @@
 
 use lru::LruCache;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use super::diff::PageFingerprint;
 
@@ -36,7 +37,12 @@ pub fn zoom_to_bucket(zoom: f32) -> ZoomBucket {
 /// so the capacity is bumped accordingly.
 const DEFAULT_CAPACITY: usize = 512;
 
-pub struct PageCache(LruCache<PageCacheKey, Vec<u8>>);
+/// Stores exact-sized `Arc<[u8]>` buffers so:
+///   * Zero slack capacity from PNG encoding is retained in RAM.
+///   * `get()` only bumps a refcount under the mutex (no multi-hundred-KB
+///     `memcpy` while holding the lock), and the same buffer can be handed to
+///     the background disk-cache writer without copying.
+pub struct PageCache(LruCache<PageCacheKey, Arc<[u8]>>);
 
 impl PageCache {
     pub fn new(capacity: usize) -> Self {
@@ -46,17 +52,17 @@ impl PageCache {
     }
 
     /// Retrieve cached PNG bytes (promotes entry to most-recent).
-    pub fn get(&mut self, key: PageCacheKey) -> Option<&Vec<u8>> {
-        self.0.get(&key)
+    pub fn get(&mut self, key: PageCacheKey) -> Option<Arc<[u8]>> {
+        self.0.get(&key).cloned()
     }
 
     /// Look up cached PNG bytes without touching LRU ordering.
-    pub fn peek(&self, key: PageCacheKey) -> Option<&Vec<u8>> {
+    pub fn peek(&self, key: PageCacheKey) -> Option<&Arc<[u8]>> {
         self.0.peek(&key)
     }
 
     /// Store PNG bytes in the cache.
-    pub fn insert(&mut self, key: PageCacheKey, png: Vec<u8>) {
+    pub fn insert(&mut self, key: PageCacheKey, png: Arc<[u8]>) {
         self.0.put(key, png);
     }
 

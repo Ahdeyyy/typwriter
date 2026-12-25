@@ -523,6 +523,8 @@
             <img
               src={buildPreviewUrl(fp)}
               alt="Slide {idx + 1}"
+              loading="lazy"
+              decoding="async"
               class="h-full w-full object-contain block pointer-events-none"
               draggable="false"
             />
@@ -588,6 +590,8 @@
             <img
               src={buildPreviewUrl(fp)}
               alt="Slide {idx + 1}"
+              loading="lazy"
+              decoding="async"
               class="h-full w-full object-contain block pointer-events-none"
               draggable="false"
             />

@@ -3,8 +3,8 @@ import { onCompileDiagnostics, type UnlistenFn } from '#lib/ipc/events.ts';
 import { logError } from '#lib/logger.ts';
 
 class DiagnosticsStore {
-    errors   = $state<SerializedDiagnostic[]>([]);
-    warnings = $state<SerializedDiagnostic[]>([]);
+    errors   = $state.raw<SerializedDiagnostic[]>([]);
+    warnings = $state.raw<SerializedDiagnostic[]>([]);
     paneOpen = $state(false);
 
     /** When true, tinymist owns diagnostics: the Rust compile-pipeline stream is

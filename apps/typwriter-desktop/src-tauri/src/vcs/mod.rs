@@ -54,9 +54,9 @@ use std::time::Instant;
 use log::{info, warn};
 use parking_lot::{Mutex, RwLock};
 
+use commit::CommitContext;
 use fs::LocalWorkingTreeFs;
 pub use fs::WorkingTreeFs;
-use index::TreeIndex;
 
 /// One queued auto-snapshot. The root is captured when the request is made,
 /// so a snapshot asked for just before a workspace switch still lands in the
@@ -134,9 +134,9 @@ pub struct VcsState {
     /// torn timeline. Holding this lock across `commit_if_changed` makes
     /// commit ordering deterministic.
     ///
-    /// The guarded value is the stat cache for the workspace last committed
-    /// to; it lives here because the walk is the only thing that touches it.
-    commit_lock: Mutex<Option<TreeIndex>>,
+    /// The guarded value holds the stat cache, cached HEAD manifest, and
+    /// verified-blob set for the workspace last committed to.
+    commit_lock: Mutex<Option<CommitContext>>,
     /// Queue feeding the auto-snapshot worker, which is spawned on first use.
     auto_tx: Mutex<Option<Sender<AutoSnapshotRequest>>>,
 }
@@ -151,14 +151,14 @@ impl VcsState {
         }
     }
 
-    /// Run `op` with the commit lock held and the stat cache for `root`
-    /// loaded, swapping the cache out if it belonged to another workspace.
-    fn with_index<T>(&self, root: &Path, op: impl FnOnce(&mut TreeIndex) -> T) -> T {
+    /// Run `op` with the commit lock held and the commit context for `root`
+    /// loaded, swapping the context out if it belonged to another workspace.
+    fn with_ctx<T>(&self, root: &Path, op: impl FnOnce(&mut CommitContext) -> T) -> T {
         let mut guard = self.commit_lock.lock();
-        if guard.as_ref().is_none_or(|index| index.root() != root) {
-            *guard = Some(TreeIndex::load(&LocalWorkingTreeFs, root));
+        if guard.as_ref().is_none_or(|ctx| ctx.root() != root) {
+            *guard = Some(CommitContext::load(&LocalWorkingTreeFs, root));
         }
-        op(guard.as_mut().expect("index loaded above"))
+        op(guard.as_mut().expect("context loaded above"))
     }
 
     /// Bind the VCS to a workspace root. Cheap and synchronous — call this on
@@ -242,19 +242,43 @@ impl VcsState {
     ) -> Result<Option<String>, String> {
         // Held across the whole walk-hash-write pass so a backgrounded
         // initial snapshot can't interleave with a save/compile commit.
-        self.with_index(root, |index| {
-            commit::commit_if_changed(root, &LocalWorkingTreeFs, index, trigger, message, retention)
+        self.with_ctx(root, |ctx| {
+            commit::commit_if_changed_ctx(
+                root,
+                &LocalWorkingTreeFs,
+                ctx,
+                trigger,
+                message,
+                retention,
+            )
+            .map(|(id, _)| id)
         })
+    }
+
+    /// Queue a structural file-operation snapshot on the VCS worker thread so
+    /// create/delete/rename/move/import commands return immediately without
+    /// waiting on a workspace walk or an in-flight initial snapshot.
+    pub fn request_file_op_snapshot(self: &Arc<Self>, message: &str) {
+        let Some(root) = self.workspace_root() else {
+            return;
+        };
+        self.enqueue_worker_request(AutoSnapshotRequest {
+            root,
+            trigger: CommitTrigger::FileOp,
+            message: message.to_string(),
+            policy: SnapshotPolicy {
+                on_save: true,
+                on_compile: true,
+                min_interval_seconds: 0,
+                retention: RetentionPolicy::unlimited(),
+            },
+        });
     }
 
     /// Queue an auto-snapshot gated by the user's [`SnapshotPolicy`], and
     /// return immediately. The snapshot itself is taken on a dedicated worker
     /// thread: walking the workspace must never sit on the save path or the
     /// compile worker, where a large tree used to stall both for seconds.
-    ///
-    /// Skips entirely when the relevant toggle is off; the
-    /// `min_interval_seconds` throttle is applied by the worker, against the
-    /// timestamp of the previous successful auto-snapshot.
     pub fn request_auto_snapshot(
         self: &Arc<Self>,
         trigger: CommitTrigger,
@@ -267,13 +291,15 @@ impl VcsState {
         let Some(root) = self.workspace_root() else {
             return;
         };
-        let request = AutoSnapshotRequest {
+        self.enqueue_worker_request(AutoSnapshotRequest {
             root,
             trigger,
             message: message.to_string(),
             policy: policy.clone(),
-        };
+        });
+    }
 
+    fn enqueue_worker_request(self: &Arc<Self>, request: AutoSnapshotRequest) {
         let mut tx = self.auto_tx.lock();
         if tx.is_none() {
             let (sender, receiver) = mpsc::channel();
@@ -297,22 +323,43 @@ impl VcsState {
     }
 
     fn run_auto_snapshot_worker(state: Weak<Self>, rx: Receiver<AutoSnapshotRequest>) {
-        while let Ok(request) = rx.recv() {
+        while let Ok(first) = rx.recv() {
+            // Drain and coalesce bursts of Save/Compile auto-snapshot requests
+            // for the same workspace into the latest one (while preserving
+            // user-visible FileOp requests so their messages aren't dropped).
+            let mut batch = vec![first];
+            while let Ok(next) = rx.try_recv() {
+                if next.trigger == CommitTrigger::FileOp {
+                    batch.push(next);
+                } else if let Some(last) = batch.last_mut() {
+                    if last.root == next.root && last.trigger != CommitTrigger::FileOp {
+                        *last = next;
+                    } else {
+                        batch.push(next);
+                    }
+                } else {
+                    batch.push(next);
+                }
+            }
+
             let Some(state) = state.upgrade() else {
                 return;
             };
-            if let Err(err) = state.auto_commit(&request) {
-                warn!(
-                    "vcs: {} auto-snapshot failed err=\"{err}\"",
-                    request.trigger.tag()
-                );
+            for request in batch {
+                if let Err(err) = state.auto_commit(&request) {
+                    warn!(
+                        "vcs: {} auto-snapshot failed err=\"{err}\"",
+                        request.trigger.tag()
+                    );
+                }
             }
         }
     }
 
     fn auto_commit(&self, request: &AutoSnapshotRequest) -> Result<(), String> {
         let policy = &request.policy;
-        if policy.min_interval_seconds > 0 {
+        let is_auto = matches!(request.trigger, CommitTrigger::Save | CommitTrigger::Compile);
+        if is_auto && policy.min_interval_seconds > 0 {
             if let Some(last) = *self.last_auto_snapshot.lock() {
                 if last.elapsed().as_secs() < policy.min_interval_seconds as u64 {
                     return Ok(());
@@ -325,7 +372,7 @@ impl VcsState {
             &request.message,
             &policy.retention,
         )?;
-        if result.is_some() {
+        if is_auto && result.is_some() {
             *self.last_auto_snapshot.lock() = Some(Instant::now());
         }
         Ok(())
@@ -381,8 +428,9 @@ impl VcsState {
     /// Diff a snapshot against the current working tree.
     pub fn diff_vs_current(&self, commit_id: &str) -> Result<WorkspaceDiff, String> {
         let root = self.workspace_root().ok_or("No workspace open")?;
-        let fs = LocalWorkingTreeFs;
-        diff::diff_vs_current(&root, &fs, commit_id)
+        self.with_ctx(&root, |ctx| {
+            diff::diff_vs_current(&root, &LocalWorkingTreeFs, &mut ctx.index, commit_id)
+        })
     }
 
     /// Diff two snapshots against each other.
@@ -397,8 +445,8 @@ impl VcsState {
         let root = self.workspace_root().ok_or("No workspace open")?;
         // Under the commit lock, so a queued auto-snapshot can't walk the
         // tree while it is half restored.
-        self.with_index(&root, |index| {
-            restore::restore_workspace(&root, &LocalWorkingTreeFs, index, commit_id)
+        self.with_ctx(&root, |ctx| {
+            restore::restore_workspace(&root, &LocalWorkingTreeFs, ctx, commit_id)
         })
     }
 
@@ -406,8 +454,8 @@ impl VcsState {
     /// workspace alone.
     pub fn restore_file(&self, commit_id: &str, path: &str) -> Result<(), String> {
         let root = self.workspace_root().ok_or("No workspace open")?;
-        self.with_index(&root, |index| {
-            restore::restore_file(&root, &LocalWorkingTreeFs, index, commit_id, path)
+        self.with_ctx(&root, |ctx| {
+            restore::restore_file(&root, &LocalWorkingTreeFs, ctx, commit_id, path)
         })
     }
 }

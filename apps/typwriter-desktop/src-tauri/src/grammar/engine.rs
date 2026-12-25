@@ -302,10 +302,16 @@ impl GrammarEngine {
             };
         };
 
-        let mut guard = self.built.lock();
-        let built = Built::sync(&mut guard, generation, &config);
-        let document = Document::new(text, &format.parser(), built.dictionary.as_ref());
-        let organized = built.group.organized_lints(&document);
+        // Release `self.built.lock()` immediately after linting so concurrent
+        // grammar checks / rule queries don't stall behind UTF-16 offset
+        // building, lint conversion, and sorting.
+        let (document, organized) = {
+            let mut guard = self.built.lock();
+            let built = Built::sync(&mut guard, generation, &config);
+            let document = Document::new(text, &format.parser(), built.dictionary.as_ref());
+            let organized = built.group.organized_lints(&document);
+            (document, organized)
+        };
 
         let source = document.get_source();
         let offsets = Utf16Offsets::new(source);

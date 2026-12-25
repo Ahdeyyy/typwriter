@@ -9,6 +9,10 @@ pub struct WorkingEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_file: bool,
+    /// File size + mtime when cheaply available from the directory entry
+    /// (free on Windows from `WIN32_FIND_DATA`), avoiding a second `stat()`
+    /// syscall per file during VCS walks.
+    pub stat: Option<FileStat>,
 }
 
 /// The cheap-to-read identity of a file's contents: if neither field moved,
@@ -98,11 +102,24 @@ impl WorkingTreeFs for LocalWorkingTreeFs {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
+            let is_dir = file_type.is_dir();
+            let is_file = file_type.is_file();
+            let stat = if is_file {
+                entry.metadata().ok().and_then(|meta| {
+                    Some(FileStat {
+                        len: meta.len(),
+                        modified: meta.modified().ok()?,
+                    })
+                })
+            } else {
+                None
+            };
             entries.push(WorkingEntry {
                 name,
                 path: entry.path(),
-                is_dir: file_type.is_dir(),
-                is_file: file_type.is_file(),
+                is_dir,
+                is_file,
+                stat,
             });
         }
         Ok(entries)

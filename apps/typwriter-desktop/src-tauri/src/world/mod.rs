@@ -1,3 +1,4 @@
+mod font_cache;
 mod package_index;
 mod progress;
 pub use package_index::{PackageIndex, PackageSnapshot, TemplateMetadata};
@@ -8,14 +9,14 @@ use ecow::EcoString;
 use log::{error, info};
 use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
-    time::Instant,
+    time::{Duration as StdDuration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 use typst::{
@@ -37,6 +38,9 @@ use typst_kit::{
 pub struct EditorWorld {
     /// Workspace root on disk — updatable when the user opens a new folder.
     root: RwLock<PathBuf>,
+    /// Canonicalized workspace root, cached once per session so standalone
+    /// dependency validation doesn't run `root.canonicalize()` on every read.
+    canonical_root: RwLock<Option<PathBuf>>,
     /// Compilation and session replacement cannot observe a half-rebound world.
     pub session_gate: RwLock<()>,
     /// Number of session replacements currently waiting on `session_gate`.
@@ -45,6 +49,10 @@ pub struct EditorWorld {
     session_generation: AtomicU64,
     /// Present only for standalone sessions; dependencies are discovered by reads.
     document_watcher: RwLock<Option<Arc<crate::workspace::watcher::DocumentWatcher>>>,
+    /// Project `FileId`s already validated & recorded with `document_watcher`
+    /// in the current standalone session. Turns hundreds of per-compile
+    /// `canonicalize()` syscalls into an O(1) read-lock hit.
+    tracked_doc_files: RwLock<HashSet<FileId>>,
 
     /// Filesystem provider. `VcsState` hands back the [`WorkingTreeFs`]
     /// accessor used to read source files, images and other assets.
@@ -88,10 +96,14 @@ pub struct EditorWorld {
 
     /// In-memory source cache: files the editor has open / has read
     /// Key: FileId, Value: the Source (typst's parsed form)
-    source_cache: Mutex<HashMap<FileId, Source>>,
+    source_cache: RwLock<HashMap<FileId, Source>>,
 
     /// Raw binary file cache (images, data files, etc.)
-    file_cache: Mutex<HashMap<FileId, Bytes>>,
+    file_cache: RwLock<HashMap<FileId, Bytes>>,
+
+    /// Short-TTL cache for `World::today(None)` (local date), avoiding repeated
+    /// OS clock + timezone conversions on every Typst/comemo probe.
+    cached_today: Mutex<Option<(Instant, Option<Datetime>)>>,
 
     /// Shadow map: editor buffer overrides for unsaved edits
     /// When present, this takes priority over reading from disk
@@ -166,12 +178,15 @@ impl EditorWorld {
             .ok()
             .map(|dir| dir.join("package-index"));
         let package_index = Arc::new(PackageIndex::new(index_cache_dir, user_agent));
+        let canonical_root = std::fs::canonicalize(&root).ok();
         Self {
             root: RwLock::new(root),
+            canonical_root: RwLock::new(canonical_root),
             session_gate: RwLock::new(()),
             session_changes_pending: AtomicUsize::new(0),
             session_generation: AtomicU64::new(0),
             document_watcher: RwLock::new(None),
+            tracked_doc_files: RwLock::new(HashSet::new()),
             vcs,
             main: RwLock::new(None),
             library: OnceLock::new(),
@@ -180,8 +195,9 @@ impl EditorWorld {
             font_load_started: AtomicBool::new(false),
             fonts_ready: Mutex::new(false),
             fonts_cv: Condvar::new(),
-            source_cache: Mutex::new(HashMap::new()),
-            file_cache: Mutex::new(HashMap::new()),
+            source_cache: RwLock::new(HashMap::new()),
+            file_cache: RwLock::new(HashMap::new()),
+            cached_today: Mutex::new(None),
             shadow: RwLock::new(HashMap::new()),
             shadow_versions: RwLock::new(HashMap::new()),
             app_handle,
@@ -202,6 +218,9 @@ impl EditorWorld {
     /// cycle whose results are about to be thrown away anyway.
     pub fn lock_session_for_change(&self) -> RwLockWriteGuard<'_, ()> {
         self.session_changes_pending.fetch_add(1, Ordering::AcqRel);
+        // Wake any compile worker blocked in `wait_until_fonts_loaded_cancellable`
+        // so switching workspaces during a cold font scan doesn't stall for seconds.
+        self.fonts_cv.notify_all();
         let guard = self.session_gate.write();
         self.session_changes_pending.fetch_sub(1, Ordering::AcqRel);
         guard
@@ -214,18 +233,23 @@ impl EditorWorld {
     }
 
     /// Build a [`FontStore`] from the embedded fonts, optionally the system
-    /// fonts, and the given extra directories. Mirrors the typst-cli 0.15 font
-    /// discovery pattern (`FontStore::new()` + `extend`).
-    fn build_font_store(extra_dirs: &[PathBuf], include_system: bool) -> FontStore {
-        let mut store = FontStore::new();
-        store.extend(fonts::embedded());
+    /// fonts (backed by the directory-mtime-validated on-disk metadata cache),
+    /// and the given extra directories.
+    fn build_font_store(
+        cache_dir: Option<&Path>,
+        extra_dirs: &[PathBuf],
+        include_system: bool,
+    ) -> FontStore {
         if include_system {
-            store.extend(fonts::system());
+            font_cache::load_or_scan_font_store(cache_dir, extra_dirs, true)
+        } else {
+            let mut store = FontStore::new();
+            store.extend(fonts::embedded());
+            for dir in extra_dirs {
+                store.extend(fonts::scan(dir));
+            }
+            store
         }
-        for dir in extra_dirs {
-            store.extend(fonts::scan(dir));
-        }
-        store
     }
 
     /// Install a font set, replacing any existing one. Previous allocations are
@@ -247,9 +271,7 @@ impl EditorWorld {
         *self.fonts_ready.lock()
     }
 
-    /// Block the calling thread until fonts are available. The compile worker
-    /// calls this before its first compile so it never renders against the
-    /// empty fallback book.
+    /// Block the calling thread until fonts are available.
     pub fn wait_until_fonts_loaded(&self) {
         let mut ready = self.fonts_ready.lock();
         while !*ready {
@@ -257,11 +279,24 @@ impl EditorWorld {
         }
     }
 
+    /// Like [`Self::wait_until_fonts_loaded`], but returns `false` early if a
+    /// session change is pending so workspace switches never stall behind a
+    /// cold font scan.
+    pub fn wait_until_fonts_loaded_cancellable(&self) -> bool {
+        let mut ready = self.fonts_ready.lock();
+        while !*ready {
+            if self.session_change_pending() {
+                return false;
+            }
+            self.fonts_cv.wait(&mut ready);
+        }
+        true
+    }
+
     /// Kick off the background font search exactly once. Idempotent — cheap to
     /// call at startup, on every workspace open and every compile (a single
-    /// atomic swap after the first). The system font scan can take seconds, so it runs on
-    /// its own thread; when it finishes the fonts are installed (which wakes
-    /// `wait_until_fonts_loaded`) and `app:fonts-loaded` is emitted.
+    /// atomic swap after the first). On warm cache this loads in ~10–25ms; on
+    /// cold cache the system scan runs on its own thread.
     pub fn ensure_fonts_loading(self: &Arc<Self>) {
         if self.font_load_started.swap(true, Ordering::AcqRel) {
             return;
@@ -270,18 +305,19 @@ impl EditorWorld {
         std::thread::spawn(move || {
             let t = Instant::now();
             let extra_dirs = crate::commands::settings::load_font_directories(&world.app_handle);
+            let cache_dir = world.app_handle.path().app_cache_dir().ok();
             // A corrupt font file or a stalled font directory can panic the
             // fontdb scan. Catch it so the compile worker is never left blocked
             // forever — fall back to embedded fonts only, which don't touch the
             // filesystem.
             let searched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Self::build_font_store(&extra_dirs, true)
+                Self::build_font_store(cache_dir.as_deref(), &extra_dirs, true)
             }));
             match searched {
                 Ok(store) => world.load_fonts(store),
                 Err(_) => {
                     error!("ensure_fonts_loading: font search panicked; falling back to embedded fonts only");
-                    world.load_fonts(Self::build_font_store(&[], false));
+                    world.load_fonts(Self::build_font_store(None, &[], false));
                 }
             }
             info!(
@@ -298,7 +334,8 @@ impl EditorWorld {
     /// and replace the current font set. Intended to be called from a
     /// background thread since `fontdb`'s system scan can be slow.
     pub fn reload_fonts_with(&self, extra_dirs: Vec<PathBuf>) {
-        self.load_fonts(Self::build_font_store(&extra_dirs, true));
+        let cache_dir = self.app_handle.path().app_cache_dir().ok();
+        self.load_fonts(Self::build_font_store(cache_dir.as_deref(), &extra_dirs, true));
     }
 
     /// Snapshot of the currently loaded font families (deduplicated, sorted).
@@ -312,7 +349,7 @@ impl EditorWorld {
             .families()
             .map(|(name, _)| name.to_string())
             .collect();
-        families.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        families.sort_by_cached_key(|name| name.to_lowercase());
         families.dedup();
         families
     }
@@ -361,10 +398,17 @@ impl EditorWorld {
     pub fn set_root(&self, path: PathBuf) {
         self.session_generation.fetch_add(1, Ordering::AcqRel);
         self.document_watcher.write().take();
+        self.tracked_doc_files.write().clear();
+        let canonical = if path.as_os_str().is_empty() {
+            None
+        } else {
+            std::fs::canonicalize(&path).ok()
+        };
+        *self.canonical_root.write() = canonical;
         *self.root.write() = path;
         *self.main.write() = None;
-        self.source_cache.lock().clear();
-        self.file_cache.lock().clear();
+        self.source_cache.write().clear();
+        self.file_cache.write().clear();
         self.shadow.write().clear();
         self.shadow_versions.write().clear();
     }
@@ -433,7 +477,7 @@ impl EditorWorld {
         }
 
         {
-            let mut cache = self.source_cache.lock();
+            let mut cache = self.source_cache.write();
             apply_edit_to_cache(&mut cache, id, &content);
         }
         // The shadow is still the authority for `has_shadow` and for rebuilding
@@ -458,13 +502,36 @@ impl EditorWorld {
     /// discarded edits) must go with it.
     pub fn shadow_remove(&self, id: FileId) {
         self.shadow.write().remove(&id);
-        self.source_cache.lock().remove(&id);
+        self.source_cache.write().remove(&id);
     }
 
     /// Full cache reset – call this after file system events for non-open files
     pub fn invalidate_file(&self, id: FileId) {
-        self.source_cache.lock().remove(&id);
-        self.file_cache.lock().remove(&id);
+        self.source_cache.write().remove(&id);
+        self.file_cache.write().remove(&id);
+    }
+
+    /// Evict every cached/shadowed project entry whose virtual path lives under
+    /// `dir_rel` (a forward-slash workspace-relative prefix). Avoids walking a
+    /// large deleted directory on disk just to invalidate a handful of cached
+    /// `FileId`s.
+    pub fn invalidate_dir_rel(&self, dir_rel: &str) {
+        let trimmed = dir_rel.trim_matches('/');
+        let prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        };
+        let matches = |id: &FileId| {
+            if !matches!(id.root(), VirtualRoot::Project) {
+                return false;
+            }
+            let rel = id.vpath().get_without_slash();
+            prefix.is_empty() || rel == trimmed || rel.starts_with(&prefix)
+        };
+        self.shadow.write().retain(|id, _| !matches(id));
+        self.source_cache.write().retain(|id, _| !matches(id));
+        self.file_cache.write().retain(|id, _| !matches(id));
     }
 
     /// Read a file's raw bytes for the compiler, routing workspace-local files
@@ -499,16 +566,31 @@ impl EditorWorld {
 
     fn track_document_file(&self, id: FileId) -> FileResult<()> {
         if matches!(id.root(), VirtualRoot::Project) {
+            // Fast path: in workspace mode (no document watcher) or when this
+            // `FileId` was already validated and recorded in this session, skip
+            // all canonicalize syscalls and watcher lock acquisitions.
+            if self.tracked_doc_files.read().contains(&id) {
+                return Ok(());
+            }
             if let Some(watcher) = self.document_watcher.read().as_ref() {
                 let path = self.id_to_path(id)?;
-                crate::workspace::path::WorkspacePath::from_absolute_inside(
-                    &self.root(),
-                    path.clone(),
-                )
-                .map_err(|_| FileError::AccessDenied)?;
+                if let Some(canon_root) = self.canonical_root.read().as_ref() {
+                    crate::workspace::path::WorkspacePath::from_absolute_inside_canonical(
+                        canon_root,
+                        path.clone(),
+                    )
+                    .map_err(|_| FileError::AccessDenied)?;
+                } else {
+                    crate::workspace::path::WorkspacePath::from_absolute_inside(
+                        &self.root(),
+                        path.clone(),
+                    )
+                    .map_err(|_| FileError::AccessDenied)?;
+                }
                 // Track before cache/shadow lookups and before disk reads. This
                 // includes restored unsaved sources and failed asset lookups.
                 watcher.record(&path);
+                self.tracked_doc_files.write().insert(id);
             }
         }
         Ok(())
@@ -588,8 +670,8 @@ impl World for EditorWorld {
 
     fn source(&self, id: FileId) -> FileResult<Source> {
         self.track_document_file(id)?;
-        // 1. Check source cache first
-        if let Some(src) = self.source_cache.lock().get(&id) {
+        // 1. Check source cache first (shared read lock — concurrent across Rayon/IDE)
+        if let Some(src) = self.source_cache.read().get(&id) {
             return Ok(src.clone());
         }
 
@@ -603,17 +685,17 @@ impl World for EditorWorld {
         };
 
         let source = Source::new(id, text);
-        self.source_cache.lock().insert(id, source.clone());
+        self.source_cache.write().insert(id, source.clone());
         Ok(source)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         self.track_document_file(id)?;
-        if let Some(bytes) = self.file_cache.lock().get(&id) {
+        if let Some(bytes) = self.file_cache.read().get(&id) {
             return Ok(bytes.clone());
         }
         let bytes = Bytes::new(self.read_file_bytes(id)?);
-        self.file_cache.lock().insert(id, bytes.clone());
+        self.file_cache.write().insert(id, bytes.clone());
         Ok(bytes)
     }
 
@@ -623,6 +705,17 @@ impl World for EditorWorld {
     }
 
     fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
+        if offset.is_none() {
+            let mut cached = self.cached_today.lock();
+            if let Some((at, date)) = *cached {
+                if at.elapsed() < StdDuration::from_secs(30) {
+                    return date;
+                }
+            }
+            let date = today_with_offset(chrono::Utc::now(), None);
+            *cached = Some((Instant::now(), date));
+            return date;
+        }
         today_with_offset(chrono::Utc::now(), offset)
     }
 }
@@ -730,8 +823,8 @@ impl IdeWorld for EditorWorld {
     /// Returns all file IDs currently known to the world (cached or shadowed).
     fn files(&self) -> Vec<FileId> {
         let mut ids = std::collections::HashSet::new();
-        ids.extend(self.source_cache.lock().keys().copied());
-        ids.extend(self.file_cache.lock().keys().copied());
+        ids.extend(self.source_cache.read().keys().copied());
+        ids.extend(self.file_cache.read().keys().copied());
         ids.extend(self.shadow.read().keys().copied());
         ids.into_iter().collect()
     }

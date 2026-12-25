@@ -163,9 +163,11 @@
 
   async function loadRecent() {
     loading = true;
-    const documents = await listRecentDocuments();
+    const [documents, result] = await Promise.all([
+      listRecentDocuments(),
+      getRecentWorkspaces({ includeThumbnails: true }),
+    ]);
     if (documents.isOk()) recentDocuments = documents.value;
-    const result = await getRecentWorkspaces({ includeThumbnails: true });
     result.match(
       (entries) => {
         recentWorkspaces = entries;

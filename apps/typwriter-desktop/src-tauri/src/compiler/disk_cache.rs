@@ -56,11 +56,24 @@ pub struct DiskCache {
     max_bytes: u64,
 }
 
+pub type ParsedManifest = (String, Vec<Option<PageCacheKey>>);
+
 impl DiskCache {
     /// Initialize a cache rooted at `<workspace_root>/.typwriter/cache/previews/`.
     /// Creates the directory if missing and seeds the LRU from any pre-existing
     /// files (oldest mtime first, so they evict first).
+    #[allow(dead_code)]
     pub fn open(workspace_root: &Path, capacity: usize, max_bytes: u64) -> Self {
+        Self::open_with_manifest(workspace_root, capacity, max_bytes).0
+    }
+
+    /// Like [`Self::open`], also returning the already-parsed preview manifest
+    /// so workspace open doesn't read `preview-manifest.json` a second time.
+    pub fn open_with_manifest(
+        workspace_root: &Path,
+        capacity: usize,
+        max_bytes: u64,
+    ) -> (Self, Option<ParsedManifest>) {
         let dir = workspace_root.join(".typwriter").join(SUBDIR);
         if let Err(err) = fs::create_dir_all(&dir) {
             warn!(
@@ -85,15 +98,14 @@ impl DiskCache {
         let mut entries: Vec<(PageCacheKey, SystemTime, u64)> = Vec::new();
         if let Ok(read) = fs::read_dir(&dir) {
             for entry in read.flatten() {
-                let path = entry.path();
-                let Some(stem) = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_string())
-                else {
+                let file_name = entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
                     continue;
                 };
-                let Some(key) = parse_key(&stem) else {
+                if !name_str.ends_with(".png") {
+                    continue;
+                }
+                let Some(key) = parse_key(name_str) else {
                     continue;
                 };
                 let meta = entry.metadata().ok();
@@ -108,8 +120,10 @@ impl DiskCache {
         // Pages of the preview that will be restored count as newest whatever
         // their mtime: a page that hasn't changed in weeks is still on screen,
         // and reads never touch the file's timestamp.
-        let current: std::collections::HashSet<PageCacheKey> = read_manifest(workspace_root)
-            .map(|(_, pages)| pages.into_iter().flatten().collect())
+        let manifest = read_manifest(workspace_root);
+        let current: std::collections::HashSet<PageCacheKey> = manifest
+            .as_ref()
+            .map(|(_, pages)| pages.iter().copied().flatten().collect())
             .unwrap_or_default();
         entries.sort_by_key(|(key, mtime, _)| (current.contains(key), *mtime));
 
@@ -125,19 +139,22 @@ impl DiskCache {
             cache.total_bytes as f64 / (1024.0 * 1024.0)
         );
 
-        cache
+        (cache, manifest)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Record `key` as the most recently used entry with the given size, then
-    /// delete least-recently-used files until both limits hold again. The
-    /// entry just recorded is never evicted, even if it alone is over budget.
-    fn track(&mut self, key: PageCacheKey, len: u64) {
+    /// return the paths of any evicted files so the caller can delete them
+    /// outside any lock.
+    pub fn track_and_collect_evictions(&mut self, key: PageCacheKey, len: u64) -> Vec<PathBuf> {
+        let mut evict = Vec::new();
         if let Some((old_key, old_len)) = self.order.push(key, len) {
             self.total_bytes = self.total_bytes.saturating_sub(old_len);
-            // `push` hands back the previous value when the key was already
-            // present; only a *different* key is an eviction.
             if old_key != key {
-                let _ = fs::remove_file(file_path(&self.dir, old_key));
+                evict.push(file_path(&self.dir, old_key));
             }
         }
         self.total_bytes += len;
@@ -147,38 +164,47 @@ impl DiskCache {
                 break;
             };
             self.total_bytes = self.total_bytes.saturating_sub(old_len);
-            let _ = fs::remove_file(file_path(&self.dir, old_key));
+            evict.push(file_path(&self.dir, old_key));
+        }
+        evict
+    }
+
+    /// Record `key` as the most recently used entry with the given size, then
+    /// delete least-recently-used files until both limits hold again. The
+    /// entry just recorded is never evicted, even if it alone is over budget.
+    fn track(&mut self, key: PageCacheKey, len: u64) {
+        for path in self.track_and_collect_evictions(key, len) {
+            let _ = fs::remove_file(path);
         }
     }
 
-    fn forget(&mut self, key: PageCacheKey) {
+    pub fn forget(&mut self, key: PageCacheKey) {
         if let Some(len) = self.order.pop(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(len);
         }
     }
 
-    /// Return true if `key` exists on disk (without reading it).
+    /// Return true if `key` is tracked as present on disk, promoting LRU
+    /// recency. Trusts the in-memory index instead of issuing an OS `stat`
+    /// syscall per page on every compile; if an external deletion removed the
+    /// file, `path_if_present` + `fs::read` recovers cleanly via `forget()`.
     pub fn contains(&mut self, key: PageCacheKey) -> bool {
-        // Touching the LRU promotes the entry — good, since "checked" implies
-        // "likely about to be served".
-        if self.order.get(&key).is_some() {
-            // Defensive: an external delete could have removed the file. If
-            // the file is gone, drop the LRU entry to stay consistent.
-            if file_path(&self.dir, key).is_file() {
-                return true;
-            }
-            self.forget(key);
-        }
-        false
+        self.order.get(&key).is_some()
+    }
+
+    /// Return the on-disk file path for `key` if tracked in the LRU, promoting
+    /// recency. Callers release the cache mutex BEFORE calling `fs::read` so
+    /// concurrent `previewimg://` fetches read in parallel.
+    pub fn path_if_present(&mut self, key: PageCacheKey) -> Option<PathBuf> {
+        self.order.get(&key)?;
+        Some(file_path(&self.dir, key))
     }
 
     /// Read the PNG bytes for `key`, promoting LRU recency. Returns `None`
     /// if either the LRU does not list the key or the file is missing.
+    #[allow(dead_code)]
     pub fn get(&mut self, key: PageCacheKey) -> Option<Vec<u8>> {
-        if self.order.get(&key).is_none() {
-            return None;
-        }
-        let path = file_path(&self.dir, key);
+        let path = self.path_if_present(key)?;
         match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -193,25 +219,31 @@ impl DiskCache {
     /// overwritten via atomic rename to avoid leaving torn writes if the
     /// process crashes mid-write. Older entries are evicted (and their files
     /// deleted) if this pushes the cache over either limit.
+    #[allow(dead_code)]
     pub fn insert(&mut self, key: PageCacheKey, bytes: &[u8]) {
-        let final_path = file_path(&self.dir, key);
-        let tmp_path = self.dir.join(format!("{}.png.tmp", key_to_path(key)));
-
-        if let Err(err) = fs::write(&tmp_path, bytes) {
-            warn!("DiskCache::insert: write tmp failed path={tmp_path:?} err=\"{err}\"");
-            return;
+        if write_png_atomic(&self.dir, key, bytes) {
+            self.track(key, bytes.len() as u64);
         }
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            warn!(
-                "DiskCache::insert: rename failed tmp={tmp_path:?} final={final_path:?} err=\"{err}\""
-            );
-            // Best-effort cleanup of the orphaned tmp file.
-            let _ = fs::remove_file(&tmp_path);
-            return;
-        }
-
-        self.track(key, bytes.len() as u64);
     }
+}
+
+/// Write a single cached PNG atomically into `dir` without holding any lock.
+pub fn write_png_atomic(dir: &Path, key: PageCacheKey, bytes: &[u8]) -> bool {
+    let final_path = file_path(dir, key);
+    let tmp_path = dir.join(format!("{}.png.tmp", key_to_path(key)));
+
+    if let Err(err) = fs::write(&tmp_path, bytes) {
+        warn!("DiskCache::insert: write tmp failed path={tmp_path:?} err=\"{err}\"");
+        return false;
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        warn!(
+            "DiskCache::insert: rename failed tmp={tmp_path:?} final={final_path:?} err=\"{err}\""
+        );
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
 }
 
 fn file_path(dir: &Path, key: PageCacheKey) -> PathBuf {
@@ -296,8 +328,8 @@ impl Default for DiskCache {
 }
 
 /// Convenience for callers that just want the standard limits.
-pub fn open_default(workspace_root: &Path) -> DiskCache {
-    DiskCache::open(workspace_root, DEFAULT_CAPACITY, DEFAULT_MAX_BYTES)
+pub fn open_default(workspace_root: &Path) -> (DiskCache, Option<ParsedManifest>) {
+    DiskCache::open_with_manifest(workspace_root, DEFAULT_CAPACITY, DEFAULT_MAX_BYTES)
 }
 
 #[cfg(test)]
