@@ -26,12 +26,27 @@ import {
     hasExternalFiles,
     type DroppedFile,
 } from '#lib/services/drop-import.ts';
+import {
+    canMoveAnyToRoot,
+    findRowInPath,
+    isEmptySpacePath,
+    isRootFileRow,
+    normalizeDraggedPaths,
+    stripSlash,
+} from './filetree-root.ts';
 
-export type MenuState = {
-    item: ContextMenuItem;
-    rect: ContextMenuAnchorRect;
-    close: (options?: { restoreFocus?: boolean }) => void;
-};
+export type MenuState =
+    | {
+          kind: 'item';
+          item: ContextMenuItem;
+          rect: ContextMenuAnchorRect;
+          close: (options?: { restoreFocus?: boolean }) => void;
+      }
+    | {
+          kind: 'root';
+          rect: ContextMenuAnchorRect;
+          close: (options?: { restoreFocus?: boolean }) => void;
+      };
 
 export type ContextMenuTriggerMode = 'right-click' | 'both';
 export type ContextMenuButtonVisibility = 'always' | 'when-needed';
@@ -76,10 +91,6 @@ function pathIsDir(path: string): boolean {
     return walk(workspace.tree);
 }
 
-function stripSlash(p: string): string {
-    return p.endsWith('/') ? p.slice(0, -1) : p;
-}
-
 function ancestorDirsOf(path: string): string[] {
     const out: string[] = [];
     const norm = normalize(path);
@@ -122,9 +133,16 @@ export class FiletreeController {
     /** True while files from outside the app hover over the tree — the mount
      *  paints a ring so it's clear the whole panel is a drop target. */
     externalDropActive = $state(false);
+    /** True while an internal tree drag hovers over the root drop area (empty
+     *  space or a root-level file) with at least one nested item being moved. */
+    rootDropActive = $state(false);
     /** True while a dropped batch is being copied in. */
     importingDrop = $state(false);
 
+    /** Paths currently being dragged inside the tree, captured on dragstart
+     *  because Pierre clears its drag session before `drop` bubbles out of
+     *  the shadow root. */
+    private internalDraggedPaths: string[] | null = null;
     /** The row currently marked as the external-drop target, so the marker can
      *  be taken off again when the pointer moves on. */
     private externalDropRow: HTMLElement | null = null;
@@ -175,10 +193,12 @@ export class FiletreeController {
                     triggerMode: this.options.contextMenuTriggerMode,
                     buttonVisibility: this.options.contextMenuButtonVisibility,
                     onOpen: (item, ctx) => {
-                        this.menuState = { item, rect: ctx.anchorRect, close: ctx.close };
+                        this.menuState = { kind: 'item', item, rect: ctx.anchorRect, close: ctx.close };
                     },
                     onClose: () => {
-                        this.menuState = null;
+                        if (this.menuState?.kind === 'item') {
+                            this.menuState = null;
+                        }
                     },
                 },
             },
@@ -222,19 +242,34 @@ export class FiletreeController {
         this.tree.subscribe(() => this.refreshExpandedDirs());
 
         this.treeMount = container;
+        container.addEventListener('contextmenu', this.onEmptySpaceContextMenu);
+        container.addEventListener('dragstart', this.onInternalDragStart);
+        container.addEventListener('dragenter', this.onInternalDragOver);
+        container.addEventListener('dragover', this.onInternalDragOver);
+        container.addEventListener('dragleave', this.onInternalDragLeave);
+        container.addEventListener('drop', this.onInternalDrop);
         container.addEventListener('dragenter', this.onExternalDragOver);
         container.addEventListener('dragover', this.onExternalDragOver);
         container.addEventListener('dragleave', this.onExternalDragLeave);
         container.addEventListener('drop', this.onExternalDrop);
+        window.addEventListener('dragend', this.onWindowDragEnd);
     }
 
     destroy(): void {
         if (this.treeMount) {
+            this.treeMount.removeEventListener('contextmenu', this.onEmptySpaceContextMenu);
+            this.treeMount.removeEventListener('dragstart', this.onInternalDragStart);
+            this.treeMount.removeEventListener('dragenter', this.onInternalDragOver);
+            this.treeMount.removeEventListener('dragover', this.onInternalDragOver);
+            this.treeMount.removeEventListener('dragleave', this.onInternalDragLeave);
+            this.treeMount.removeEventListener('drop', this.onInternalDrop);
             this.treeMount.removeEventListener('dragenter', this.onExternalDragOver);
             this.treeMount.removeEventListener('dragover', this.onExternalDragOver);
             this.treeMount.removeEventListener('dragleave', this.onExternalDragLeave);
             this.treeMount.removeEventListener('drop', this.onExternalDrop);
         }
+        window.removeEventListener('dragend', this.onWindowDragEnd);
+        this.clearInternalDrag();
         this.clearExternalDropTarget();
         this.tree?.cleanUp();
         this.tree = null;
@@ -317,12 +352,22 @@ export class FiletreeController {
     // ─── Drag & drop ─────────────────────────────────────────────────────
 
     private async handleDropComplete(event: FileTreeDropResult): Promise<void> {
+        // Clear internal drag state synchronously so the bubbling `drop`
+        // listener on `treeMount` never double-handles a drop Pierre already
+        // processed.
+        this.clearInternalDrag();
         const { draggedPaths, target } = event;
         if (!draggedPaths.length) return;
 
         const targetDir =
             target.kind === 'root' ? '' : stripSlash(target.directoryPath ?? '');
+        await this.movePathsToDir(draggedPaths, targetDir);
+    }
 
+    private async movePathsToDir(
+        draggedPaths: readonly string[],
+        targetDir: string,
+    ): Promise<void> {
         for (const dragged of draggedPaths) {
             const src = stripSlash(dragged);
             const isDir = pathIsDir(src);
@@ -336,6 +381,115 @@ export class FiletreeController {
         }
     }
 
+    // ─── Empty-space root interactions (context menu + internal drop) ────
+    //
+    // `@pierre/trees` only attaches context-menu handlers to individual item
+    // rows and resolves drop targets via `closest('[data-type="item"]')`, so
+    // empty space below or around the rows produces a `null` target. Treating
+    // that empty space as the workspace root lets users right-click to create
+    // or import at root and drag nested files/folders out to root even when no
+    // root-level file row exists.
+
+    private isEmptySpaceEvent(event: Event): boolean {
+        return isEmptySpacePath(event.composedPath());
+    }
+
+    private containsNode(node: EventTarget | null): boolean {
+        if (!(node instanceof Node) || !this.treeMount) return false;
+        if (this.treeMount.contains(node)) return true;
+        const root = node.getRootNode();
+        return root instanceof ShadowRoot && this.treeMount.contains(root.host);
+    }
+
+    private onEmptySpaceContextMenu = (event: MouseEvent): void => {
+        if (!workspace.rootPath) return;
+        if (!this.isEmptySpaceEvent(event)) return;
+        event.preventDefault();
+        if (this.menuState?.kind === 'item') {
+            this.menuState.close({ restoreFocus: false });
+        }
+        this.openRootContextMenu(event.clientX, event.clientY);
+    };
+
+    openRootContextMenu(x: number, y: number): void {
+        const rect: ContextMenuAnchorRect = {
+            x,
+            y,
+            top: y,
+            left: x,
+            right: x,
+            bottom: y,
+            width: 0,
+            height: 0,
+        };
+        this.menuState = {
+            kind: 'root',
+            rect,
+            close: () => {
+                if (this.menuState?.kind === 'root') {
+                    this.menuState = null;
+                }
+            },
+        };
+    }
+
+    private clearInternalDrag(): void {
+        this.internalDraggedPaths = null;
+        this.rootDropActive = false;
+    }
+
+    private onInternalDragStart = (event: DragEvent): void => {
+        if (event.defaultPrevented || !workspace.rootPath) return;
+        const row = this.rowAt(event);
+        const path = row?.getAttribute('data-item-path');
+        if (!path) return;
+        const selected = this.tree?.getSelectedPaths() ?? [];
+        this.internalDraggedPaths = selected.includes(path)
+            ? normalizeDraggedPaths(selected)
+            : [path];
+        this.rootDropActive = false;
+    };
+
+    private onInternalDragOver = (event: DragEvent): void => {
+        if (hasExternalFiles(event.dataTransfer)) return;
+        if (!this.internalDraggedPaths || !workspace.rootPath) return;
+
+        const path = event.composedPath();
+        const isEmptySpace = isEmptySpacePath(path);
+        const isRootFile = isRootFileRow(findRowInPath(path));
+
+        if ((isEmptySpace || isRootFile) && canMoveAnyToRoot(this.internalDraggedPaths)) {
+            if (isEmptySpace) {
+                event.preventDefault();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            }
+            this.rootDropActive = true;
+        } else {
+            this.rootDropActive = false;
+        }
+    };
+
+    private onInternalDragLeave = (event: DragEvent): void => {
+        if (hasExternalFiles(event.dataTransfer) || !this.internalDraggedPaths) return;
+        if (this.containsNode(event.relatedTarget)) return;
+        this.rootDropActive = false;
+    };
+
+    private onInternalDrop = (event: DragEvent): void => {
+        if (hasExternalFiles(event.dataTransfer)) return;
+        const draggedPaths = this.internalDraggedPaths;
+        this.clearInternalDrag();
+        if (!draggedPaths || draggedPaths.length === 0 || !workspace.rootPath) return;
+        if (!this.isEmptySpaceEvent(event)) return;
+        event.preventDefault();
+        if (!canMoveAnyToRoot(draggedPaths)) return;
+        void this.movePathsToDir(draggedPaths, '');
+    };
+
+    private onWindowDragEnd = (): void => {
+        this.clearInternalDrag();
+    };
+
     // ─── External drag & drop (files from outside the app) ───────────────
     //
     // Pierre owns drags that start inside the tree; these handlers only take
@@ -343,12 +497,8 @@ export class FiletreeController {
     // bail without a drag session). Rows live in a shadow root, so the hovered
     // one is found via `composedPath()` rather than `event.target`.
 
-    private rowAt(event: DragEvent): HTMLElement | null {
-        for (const node of event.composedPath()) {
-            if (!(node instanceof HTMLElement)) continue;
-            if (node.hasAttribute('data-item-path')) return node;
-        }
-        return null;
+    private rowAt(event: Event): HTMLElement | null {
+        return findRowInPath(event.composedPath());
     }
 
     /** Destination directory for a drop over `row`: the folder itself, the
@@ -394,8 +544,7 @@ export class FiletreeController {
         if (!hasExternalFiles(event.dataTransfer)) return;
         // Moving between rows fires dragleave on the one being left; only a
         // pointer that has actually left the panel should clear the state.
-        const next = event.relatedTarget;
-        if (next instanceof Node && this.treeMount?.contains(next)) return;
+        if (this.containsNode(event.relatedTarget)) return;
         this.clearExternalDropTarget();
     };
 
@@ -474,24 +623,28 @@ export class FiletreeController {
 
     // ─── Context menu derived helpers ────────────────────────────────────
 
+    get menuIsRoot(): boolean {
+        return this.menuState?.kind === 'root';
+    }
+
     get menuPath(): string {
-        return this.menuState ? stripSlash(this.menuState.item.path) : '';
+        return this.menuState?.kind === 'item' ? stripSlash(this.menuState.item.path) : '';
     }
 
     get menuIsDir(): boolean {
-        return this.menuState?.item.kind === 'directory';
+        return this.menuState?.kind === 'item' && this.menuState.item.kind === 'directory';
     }
 
     get menuIsMain(): boolean {
         return (
-            this.menuState !== null &&
+            this.menuState?.kind === 'item' &&
             !this.menuIsDir &&
             workspace.mainFile === this.menuPath
         );
     }
 
     get menuIsTyp(): boolean {
-        return !this.menuIsDir && this.menuPath.endsWith('.typ');
+        return this.menuState?.kind === 'item' && !this.menuIsDir && this.menuPath.endsWith('.typ');
     }
 
     closeMenu(restoreFocus = true): void {
@@ -502,7 +655,7 @@ export class FiletreeController {
     // ─── Context menu actions ────────────────────────────────────────────
 
     menuOpen(): void {
-        if (!this.menuState || this.menuIsDir) return;
+        if (this.menuState?.kind !== 'item' || this.menuIsDir) return;
         const path = this.menuPath;
         this.closeMenu();
         workspace
@@ -511,14 +664,14 @@ export class FiletreeController {
     }
 
     menuRename(): void {
-        if (!this.menuState || !this.tree) return;
+        if (this.menuState?.kind !== 'item' || !this.tree) return;
         const path = this.menuState.item.path;
         this.closeMenu(false);
         this.tree.startRenaming(path);
     }
 
     async menuDelete(): Promise<void> {
-        if (!this.menuState) return;
+        if (this.menuState?.kind !== 'item') return;
         const isDir = this.menuIsDir;
         const path = this.menuPath;
         this.closeMenu();
@@ -529,7 +682,7 @@ export class FiletreeController {
     }
 
     async menuSetMain(): Promise<void> {
-        if (!this.menuState || this.menuIsDir) return;
+        if (this.menuState?.kind !== 'item' || this.menuIsDir) return;
         const path = this.menuPath;
         this.closeMenu();
         const result = await workspace.setMainFileAction(path);
@@ -537,7 +690,7 @@ export class FiletreeController {
     }
 
     async menuFormat(): Promise<void> {
-        if (!this.menuState || this.menuIsDir) return;
+        if (this.menuState?.kind !== 'item' || this.menuIsDir) return;
         const path = this.menuPath;
         this.closeMenu();
         if (!path.endsWith('.typ')) return;
@@ -553,7 +706,7 @@ export class FiletreeController {
     }
 
     async menuSave(): Promise<void> {
-        if (!this.menuState || this.menuIsDir) return;
+        if (this.menuState?.kind !== 'item' || this.menuIsDir) return;
         const path = this.menuPath;
         this.closeMenu();
         const openResult = await workspace.openFile(path);
@@ -568,14 +721,14 @@ export class FiletreeController {
     }
 
     menuCreateChild(kind: 'file' | 'folder'): void {
-        if (!this.menuState || !this.menuIsDir || !this.tree) return;
+        if (this.menuState?.kind !== 'item' || !this.menuIsDir || !this.tree) return;
         const dir = this.menuPath;
         this.closeMenu(false);
         this.startCreateInDir(dir, kind);
     }
 
     async menuImport(): Promise<void> {
-        if (!this.menuState || !this.menuIsDir) return;
+        if (!this.menuState || (!this.menuIsDir && !this.menuIsRoot)) return;
         const dir = this.menuPath;
         this.closeMenu();
         try {

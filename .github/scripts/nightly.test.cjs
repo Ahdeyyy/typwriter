@@ -1,10 +1,11 @@
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const {
-  collectDesktop, nightlyAssets, nightlyConfig, nightlyVersion, publishNightly,
+  collectDesktop, isVersionReleased, nightlyAssets, nightlyConfig, nightlyVersion, publishNightly,
 } = require('./nightly.cjs');
 
 const context = { repo: { owner: 'example', repo: 'typwriter' }, sha: 'nightly-commit' };
@@ -17,8 +18,35 @@ function tempDir() {
 test('nightly versions sort between the current stable and the next one', () => {
   assert.equal(nightlyVersion('0.9.3', 12), '0.9.4-nightly.12');
   assert.equal(nightlyVersion('1.0.9', 1), '1.0.10-nightly.1');
+  // Unreleased target versions (e.g. a minor bump like 0.10.0) stay on that
+  // version until `typwriter-v<version>` is tagged, then advance to the next patch.
+  assert.equal(nightlyVersion('0.10.0', 12, { released: false }), '0.10.0-nightly.12');
+  assert.equal(nightlyVersion('0.10.0', 13, { released: true }), '0.10.1-nightly.13');
   assert.throws(() => nightlyVersion('0.9.3-beta.1', 12), /plain x\.y\.z/);
   assert.throws(() => nightlyVersion('0.9.3', Number.NaN), /run number/);
+});
+
+test('isVersionReleased detects tagged releases locally and on a remote', () => {
+  const remoteDir = tempDir();
+  const repoDir = tempDir();
+  const git = (cwd, args) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(remoteDir, ['init', '--bare']);
+  git(repoDir, ['init']);
+  git(repoDir, ['config', 'user.email', 'test@example.com']);
+  git(repoDir, ['config', 'user.name', 'Test']);
+  fs.writeFileSync(path.join(repoDir, 'README.md'), 'hi\n');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'init']);
+  git(repoDir, ['remote', 'add', 'origin', remoteDir]);
+  git(repoDir, ['tag', 'typwriter-v0.9.5']);
+  git(repoDir, ['push', 'origin', 'typwriter-v0.9.5']);
+  git(repoDir, ['tag', '-d', 'typwriter-v0.9.5']);
+
+  assert.equal(isVersionReleased('0.9.5', { cwd: repoDir, strict: true }), true);
+  assert.equal(isVersionReleased('0.10.0', { cwd: repoDir, strict: true }), false);
+
+  git(repoDir, ['tag', 'typwriter-v0.10.0']);
+  assert.equal(isVersionReleased('0.10.0', { cwd: repoDir, remote: '', strict: true }), true);
 });
 
 test('the overlay keeps the app overrides and adds the version and versionCode', () => {
