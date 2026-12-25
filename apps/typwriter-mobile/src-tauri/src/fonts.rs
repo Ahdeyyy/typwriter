@@ -544,7 +544,7 @@ fn collect_saf_fonts(
         std::fs::create_dir_all(&dir).ok()?;
         Some(dir)
     });
-    let mut manifest: HashMap<String, (u64, u64, u32)> = mirror_dir
+    let manifest: HashMap<String, (u64, u64, u32)> = mirror_dir
         .as_ref()
         .and_then(|dir| std::fs::read(dir.join(SAF_MANIFEST)).ok())
         .and_then(|raw| serde_json::from_slice(&raw).ok())
@@ -590,6 +590,7 @@ fn collect_saf_fonts(
                     mime_type,
                     last_modified,
                     len,
+                    ..
                 } => {
                     if !is_font_entry(name.as_deref(), mime_type.as_deref()) {
                         continue;
