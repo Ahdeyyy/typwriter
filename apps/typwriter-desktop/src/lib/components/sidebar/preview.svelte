@@ -143,11 +143,11 @@
   <div
     bind:clientWidth={ctrl.toolbarWidth}
     class={ctrl.isNarrow
-      ? "flex flex-col shrink-0 border-b border-border px-2 py-0.5"
-      : "flex h-9 shrink-0 items-center gap-0.5 border-b border-border px-2"}
+      ? "preview-toolbar flex flex-col shrink-0 border-b border-border/60 bg-background/85 px-2 py-1 backdrop-blur-md"
+      : "preview-toolbar flex h-[2.375rem] shrink-0 items-center gap-1 border-b border-border/60 bg-background/85 px-2.5 backdrop-blur-md"}
   >
     <!-- Zoom controls -->
-    <div class={ctrl.isNarrow ? "flex items-center gap-0.5 w-full" : "flex items-center gap-0.5"}>
+    <div class={ctrl.isNarrow ? "flex items-center gap-0.5 w-full" : "inline-flex items-center gap-0.5 rounded-md bg-muted/50 p-0.5 ring-1 ring-border/50"}>
       <Tooltip.Root>
         <Tooltip.Trigger>
           {#snippet child({ props })}
@@ -156,6 +156,7 @@
               {...props}
               variant="ghost"
               size="icon-sm"
+              class="size-6 rounded"
               onclick={() => ctrl.zoomOut()}
               disabled={preview.zoom <= 0.5}
             >
@@ -166,7 +167,7 @@
         <Tooltip.Content>Zoom out</Tooltip.Content>
       </Tooltip.Root>
 
-      <span class="w-12 text-center text-xs text-muted-foreground tabular-nums">
+      <span class="w-11 text-center text-[0.6875rem] font-medium text-muted-foreground tabular-nums">
         {ctrl.zoomLabel}
       </span>
 
@@ -178,6 +179,7 @@
               {...props}
               variant="ghost"
               size="icon-sm"
+              class="size-6 rounded"
               onclick={() => ctrl.zoomIn()}
               disabled={preview.zoom >= 8.0}
             >
@@ -196,7 +198,8 @@
     <!-- Status + actions -->
     <div class={ctrl.isNarrow ? "flex items-center gap-0.5 w-full" : "flex items-center gap-0.5"}>
       {#if preview.isCompiling}
-        <span class="mr-2 text-[0.6875rem] uppercase tracking-wide text-muted-foreground animate-pulse">
+        <span class="mr-1.5 inline-flex items-center gap-1.5 rounded-full bg-muted/60 px-2 py-0.5 text-[0.6875rem] font-medium text-muted-foreground">
+          <span class="size-1.5 rounded-full bg-primary motion-safe:animate-pulse" aria-hidden="true"></span>
           Compiling
         </span>
       {:else if preview.staleRender && preview.totalPages > 0}
@@ -207,8 +210,9 @@
             {#snippet child({ props })}
               <span
                 {...props}
-                class="mr-2 text-[0.6875rem] uppercase tracking-wide text-destructive"
+                class="mr-1.5 inline-flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[0.6875rem] font-medium text-destructive"
               >
+                <span class="size-1.5 rounded-full bg-destructive" aria-hidden="true"></span>
                 Stale
               </span>
             {/snippet}
@@ -240,7 +244,7 @@
       {/if}
 
       {#if preview.totalPages > 0}
-        <span class="text-xs text-muted-foreground tabular-nums">
+        <span class="rounded-md bg-muted/45 px-2 py-0.5 text-[0.6875rem] font-medium text-muted-foreground tabular-nums">
           {ctrl.visiblePage + 1} / {preview.totalPages}
         </span>
       {/if}
@@ -417,7 +421,7 @@
       {/if}
     </div>
   {:else if preview.paginated}
-    <div class="flex flex-1 flex-col items-center overflow-auto py-4 preview-scroll">
+    <div class="flex flex-1 flex-col items-center overflow-auto bg-muted/35 dark:bg-muted/15 px-4 py-5 preview-scroll">
       {#if preview.totalPages === 0}
         <div class="m-auto select-none text-xs text-muted-foreground">
           {@render emptyStateText()}
@@ -425,7 +429,7 @@
       {:else}
         <div
           id="preview-page-{ctrl.visiblePage}"
-          class="relative max-w-full shrink-0 overflow-hidden rounded shadow-md"
+          class="relative max-w-full shrink-0 overflow-hidden rounded-[3px] shadow-[0_2px_12px_-2px_rgb(0_0_0/0.14),0_0_0_1px_rgb(0_0_0/0.06)] dark:shadow-[0_4px_18px_-2px_rgb(0_0_0/0.45),0_0_0_1px_rgb(255_255_255/0.08)]"
         >
           {#if ctrl.committedPages[ctrl.visiblePage]}
             {@const fp = ctrl.committedPages[ctrl.visiblePage]!}
@@ -464,7 +468,7 @@
     <div
       bind:this={ctrl.scrollEl}
       onwheel={() => (ctrl.restorePending = false)}
-      class="flex flex-1 flex-col items-center gap-4 overflow-y-auto py-4 preview-scroll"
+      class="flex flex-1 flex-col items-center gap-5 overflow-y-auto bg-muted/35 dark:bg-muted/15 px-4 py-5 preview-scroll"
     >
       {#if preview.totalPages === 0}
         <div
@@ -485,7 +489,7 @@
                flex container's definite width, so it bites for both. -->
           <div
             id="preview-page-{i}"
-            class="relative max-w-full shrink-0 overflow-hidden rounded shadow-md"
+            class="relative max-w-full shrink-0 overflow-hidden rounded-[3px] shadow-[0_2px_12px_-2px_rgb(0_0_0/0.14),0_0_0_1px_rgb(0_0_0/0.06)] dark:shadow-[0_4px_18px_-2px_rgb(0_0_0/0.45),0_0_0_1px_rgb(255_255_255/0.08)]"
           >
             {#if ctrl.committedPages[i]}
               {@const fp = ctrl.committedPages[i]!}

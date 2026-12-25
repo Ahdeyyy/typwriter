@@ -181,11 +181,11 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    height: 2.375rem;
+    height: 2.25rem;
     flex-shrink: 0;
     padding: 0 0.5rem;
     background-color: var(--background);
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: thin;
@@ -210,45 +210,49 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 2rem;
-    height: 1.75rem;
-    border-radius: 0.25rem;
+    width: 1.875rem;
+    height: 1.625rem;
+    border-radius: 0.375rem;
     border: none;
     background: transparent;
-    color: color-mix(in srgb, var(--foreground) 70%, transparent);
+    color: color-mix(in srgb, var(--foreground) 68%, transparent);
     cursor: pointer;
     transition:
-      background-color 0.1s ease,
-      color 0.1s ease;
+      background-color 140ms var(--ease-out),
+      color 140ms var(--ease-out),
+      box-shadow 140ms var(--ease-out),
+      transform 110ms var(--ease-out);
   }
 
   :global(.tb-btn:hover) {
-    background-color: color-mix(in srgb, var(--foreground) 8%, transparent);
+    background-color: color-mix(in srgb, var(--foreground) 7%, transparent);
     color: var(--foreground);
   }
 
   :global(.tb-btn:active) {
-    background-color: color-mix(in srgb, var(--foreground) 14%, transparent);
+    background-color: color-mix(in srgb, var(--foreground) 12%, transparent);
+    transform: scale(0.94);
   }
 
-  /* Active (toggled-on) state — Google-Docs style highlight. */
+  /* Active (toggled-on) state — subtle pill highlight. */
   :global(.tb-btn-active),
   :global(.tb-btn-active:active) {
-    background-color: color-mix(in srgb, var(--primary) 18%, transparent);
+    background-color: color-mix(in srgb, var(--primary) 14%, transparent);
     color: var(--primary);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 22%, transparent);
   }
 
   :global(.tb-btn-active:hover) {
-    background-color: color-mix(in srgb, var(--primary) 26%, transparent);
+    background-color: color-mix(in srgb, var(--primary) 22%, transparent);
     color: var(--primary);
   }
 
   /* Heading dropdown trigger */
   :global(.tb-heading) {
-    height: 1.75rem;
+    height: 1.625rem;
     padding: 0 0.5rem;
     gap: 0.25rem;
-    border-radius: 0.25rem;
+    border-radius: 0.375rem;
     color: color-mix(in srgb, var(--foreground) 78%, transparent);
   }
 
@@ -297,8 +301,14 @@
   .separator {
     display: inline-block;
     width: 1px;
-    height: 1.125rem;
-    margin: 0 0.25rem;
-    background-color: var(--border);
+    height: 0.875rem;
+    margin: 0 0.3125rem;
+    background-color: color-mix(in srgb, var(--border) 65%, transparent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :global(.tb-btn:active) {
+      transform: none;
+    }
   }
 </style>

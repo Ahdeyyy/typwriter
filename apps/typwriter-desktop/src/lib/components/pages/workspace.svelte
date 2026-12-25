@@ -357,19 +357,21 @@
     {/if}
 
     <h1 class="sr-only">{workspaceName}</h1>
-    <div inert={workspace.hydrating} class="flex min-h-0 w-full flex-1">
+    <div inert={workspace.hydrating} class="flex min-h-0 w-full flex-1 bg-sidebar">
       <AppSidebar />
-      <main id="main-content" tabindex="-1" class="relative flex h-full min-w-0 flex-1 overflow-hidden">
+      <main id="main-content" tabindex="-1" class="relative flex h-full min-w-0 flex-1 overflow-hidden p-1.5 pt-0">
         <Resizable.PaneGroup direction="horizontal" class="h-full w-full">
           <Resizable.Pane defaultSize={paneVisible ? 60 : 100} minSize={30}>
-            <EditorPane />
+            <div class="h-full w-full overflow-hidden rounded-[10px] border border-border/75 bg-background shadow-[0_1px_3px_0_rgb(0_0_0/0.06)]">
+              <EditorPane />
+            </div>
           </Resizable.Pane>
 
           {#if paneVisible}
-            <Resizable.Handle />
+            <Resizable.Handle class="mx-0.5 w-1.5 bg-transparent" withHandle />
 
             <Resizable.Pane defaultSize={40} minSize={30} maxSize={60}>
-              <div class="h-full border-l border-border bg-background">
+              <div class="h-full w-full overflow-hidden rounded-[10px] border border-border/75 bg-background shadow-[0_1px_3px_0_rgb(0_0_0/0.06)]">
                 <Preview onPresentationMode={openPresentationMode} />
               </div>
             </Resizable.Pane>

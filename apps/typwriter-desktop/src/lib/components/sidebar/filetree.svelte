@@ -93,7 +93,7 @@
 <!-- ─── Toolbar ────────────────────────────────────────────────────── -->
 <h2 class="sr-only">Files</h2>
 <div
-  class="flex h-9 shrink-0 items-center justify-between border-b border-sidebar-border px-2 mb-1.5"
+  class="flex h-9 shrink-0 items-center justify-between border-b border-sidebar-border/60 px-2 mb-1"
 >
   <div class="flex items-center gap-0.5 shrink-0">
     <Tooltip.Root>

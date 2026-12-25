@@ -11,7 +11,7 @@
   description="Typwriter records restore points automatically so you can roll back. Manual restore points from the timeline always work regardless of these toggles."
   keywords={["versions", "snapshots", "backup", "undo", "timeline", "vcs", "revisions"]}
 >
-  <div class="flex flex-col gap-3">
+  <div class="settings-card flex flex-col">
     <SettingRow
       label
       title="Snapshot on save"

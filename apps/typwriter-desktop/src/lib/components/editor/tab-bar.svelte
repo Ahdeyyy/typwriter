@@ -127,22 +127,24 @@
   /* ── Strip ───────────────────────────────────────────────────── */
   .tab-strip {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     height: 2.375rem;
     flex-shrink: 0;
-    background-color: var(--muted);
-    padding: 0 0.25rem;
-    padding-top: 0.375rem;
+    background-color: color-mix(in srgb, var(--sidebar) 45%, var(--background));
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    padding: 0 0.375rem;
     position: relative;
   }
 
   .tab-list {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
+    gap: 0.25rem;
     min-width: 0;
     flex: 1;
     overflow-x: auto;
     scrollbar-width: none;
+    padding: 0.125rem 0;
   }
   .tab-list::-webkit-scrollbar { display: none; }
 
@@ -151,24 +153,31 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 0.375rem;
+    gap: 0.25rem;
     height: 1.75rem;
-    min-width: 5rem;
+    min-width: 5.25rem;
     max-width: 13.75rem;
     padding: 0;
-    border-radius: 0.5rem 0.5rem 0 0;
+    border-radius: 0.4375rem;
     font-size: 0.75rem;
     cursor: pointer;
     user-select: none;
     flex-shrink: 1;
     outline: none;
     border: none;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition:
+      background-color 150ms var(--ease-out),
+      color 150ms var(--ease-out),
+      box-shadow 150ms var(--ease-out),
+      transform 120ms var(--ease-out);
 
-    /* Inactive: transparent, text only — like real Chrome */
     background-color: transparent;
-    color: color-mix(in srgb, var(--foreground) 55%, transparent);
+    color: color-mix(in srgb, var(--foreground) 58%, transparent);
     z-index: 1;
+  }
+
+  .chrome-tab:active {
+    transform: scale(0.985);
   }
 
   .tab-activate {
@@ -178,7 +187,7 @@
     flex: 1;
     min-width: 0;
     height: 100%;
-    padding-left: 0.75rem;
+    padding-left: 0.625rem;
     text-align: left;
     cursor: pointer;
   }
@@ -186,23 +195,23 @@
   .tab-activate:focus-visible, .close-btn:focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 1px;
-    border-radius: 3px;
+    border-radius: 4px;
   }
 
   .chrome-tab:hover {
-    background-color: color-mix(in srgb, var(--background) 50%, transparent);
+    background-color: color-mix(in srgb, var(--foreground) 6%, transparent);
     color: var(--foreground);
     z-index: 5;
   }
 
-  /* ── Active tab ──────────────────────────────────────────────── */
+  /* ── Active tab (floating pill) ──────────────────────────────── */
   .chrome-tab.active {
     background-color: var(--background);
     color: var(--foreground);
-    height: 2rem;
-    /* Extend below the strip border to visually merge with content */
-    margin-bottom: -1px;
-    padding-bottom: 1px;
+    font-weight: 500;
+    box-shadow:
+      0 1px 2px 0 rgb(0 0 0 / 0.08),
+      0 0 0 1px color-mix(in srgb, var(--border) 80%, transparent);
     z-index: 10;
   }
 
@@ -250,10 +259,13 @@
     justify-content: center;
     width: 1.125rem;
     height: 1.125rem;
-    margin-right: 0.75rem;
-    border-radius: 50%;
+    margin-right: 0.375rem;
+    border-radius: 0.3125rem;
     opacity: 0;
-    transition: opacity 0.1s ease, background-color 0.1s ease;
+    transition:
+      opacity 120ms var(--ease-out),
+      background-color 120ms var(--ease-out),
+      transform 100ms var(--ease-out);
   }
 
   .chrome-tab:hover .close-btn,
@@ -264,18 +276,29 @@
 
   .close-btn:hover {
     opacity: 1 !important;
-    background-color: color-mix(in srgb, var(--foreground) 15%, transparent);
+    background-color: color-mix(in srgb, var(--foreground) 12%, transparent);
+  }
+
+  .close-btn:active {
+    transform: scale(0.9);
   }
 
   /* ── Separator ───────────────────────────────────────────────── */
   .tab-separator {
     position: absolute;
-    right: 0;
+    right: -0.15625rem;
     top: 50%;
     transform: translateY(-50%);
     width: 1px;
-    height: 0.875rem;
-    background-color: var(--border);
+    height: 0.75rem;
+    background-color: color-mix(in srgb, var(--border) 75%, transparent);
     pointer-events: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .chrome-tab:active,
+    .close-btn:active {
+      transform: none;
+    }
   }
 </style>

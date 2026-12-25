@@ -11,7 +11,7 @@
   description="Defaults applied each time you open a workspace."
   keywords={["render", "rendered document", "pdf view", "pane"]}
 >
-  <div class="flex flex-col gap-3">
+  <div class="settings-card flex flex-col">
     <SettingRow
       label
       title="Show preview pane on open"

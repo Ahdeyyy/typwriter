@@ -44,16 +44,20 @@
      heading clear of the top edge when it lands. -->
 <section
   id="settings-group-{groupId}"
-  class={cn("flex scroll-mt-4 flex-col", !visible && "hidden")}
+  class={cn("flex scroll-mt-5 flex-col", !visible && "hidden")}
 >
   <div class="mb-1 flex items-center justify-between gap-2">
-    <h2 class="text-base font-semibold"><Highlight text={title} /></h2>
+    <h2 class="text-[0.9375rem] font-semibold tracking-[-0.015em] text-foreground">
+      <Highlight text={title} />
+    </h2>
     {@render aside?.()}
   </div>
   {#if description}
-    <p class="mb-5 text-sm text-muted-foreground"><Highlight text={description} /></p>
+    <p class="mb-4 text-[0.8125rem] leading-relaxed text-muted-foreground">
+      <Highlight text={description} />
+    </p>
   {:else}
-    <div class="mb-5"></div>
+    <div class="mb-4"></div>
   {/if}
 
   {@render children()}

@@ -23,6 +23,8 @@
     Folder01Icon,
     FolderOpenIcon,
     FolderAddIcon,
+    File01Icon,
+    ArrowDown01Icon,
     Delete01Icon,
     Cancel01Icon,
     Settings01Icon,
@@ -32,6 +34,7 @@
   import { toast } from "svelte-sonner";
   import { logError } from "#lib/logger.ts";
   import * as Dialog from "#lib/components/ui/dialog/index.ts";
+  import * as DropdownMenu from "#lib/components/ui/dropdown-menu/index.ts";
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { Input } from "#lib/components/ui/input/index.ts";
   import Titlebar from "#lib/components/titlebar/titlebar.svelte";
@@ -336,248 +339,311 @@
 </script>
 
 <Tooltip.Provider>
-<div class="flex h-full w-full flex-col">
+<div class="flex h-full w-full flex-col bg-background text-foreground">
   <Titlebar variant="minimal" title="Typwriter" />
-  <main id="main-content" tabindex="-1" class="relative flex min-h-0 flex-1 flex-col">
-    <h1 class="sr-only">Typwriter</h1>
-    <!-- Everything that used to be a footer link (docs, tutorial, updates,
-         logs) now lives in the settings window, so this is the one entry point
-         left on the home screen — it can't move there too. -->
-    <div class="absolute right-3 top-3 z-10">
-      <Tooltip.Root>
-        <Tooltip.Trigger>
-          {#snippet child({ props })}
-            <Button
-              {...props}
-              variant="ghost"
-              size="icon"
-              class="size-8"
-              aria-label="Settings"
-              onclick={() => openSettingsWindow()}
-            >
-              <HugeiconsIcon icon={Settings01Icon} class="size-4" />
-            </Button>
-          {/snippet}
-        </Tooltip.Trigger>
-        <Tooltip.Content side="left">Settings</Tooltip.Content>
-      </Tooltip.Root>
-    </div>
-  <!-- Fill the viewport exactly (no page-level scroll) so the whole screen —
-       header and action buttons — always stays visible on short laptops; only
-       the recents list shrinks-and-scrolls internally. -->
-    <div class="flex h-full min-h-0 w-full flex-col items-center justify-center gap-5 p-4">
-      {@render homeContent()}
-    </div>
-  </main>
-</div>
-</Tooltip.Provider>
 
-{#snippet homeContent()}
-  <section class="flex min-h-0 w-full max-w-3xl flex-col">
-    {#if recentDocuments.length > 0}
-      <h2 class="mb-2 text-sm font-medium text-muted-foreground">Recent Documents</h2>
-      <ul class="mb-4 max-h-36 shrink-0 overflow-y-auto rounded-md border border-border">
-        {#each recentDocuments.slice(0, 6) as path (path)}
-          <li class="flex items-center gap-2 px-3 py-1">
-            <button
-              class="min-w-0 flex-1 cursor-pointer py-1 text-left disabled:opacity-50"
-              disabled={workspace.opening}
-              title={path}
-              onclick={() => void openDocumentPath(path)}
-            >
-              <p class="truncate text-sm">{basename(path)}</p>
-              <p class="truncate text-xs text-muted-foreground">{path}</p>
-            </button>
-            <Button variant="ghost" size="icon" aria-label="Remove {basename(path)} from recents"
-              disabled={workspace.opening} onclick={() => void forgetDocument(path)}>
-              <HugeiconsIcon icon={Cancel01Icon} class="size-3.5" />
-            </Button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-    <div class="mb-4 flex shrink-0 items-center justify-between gap-3">
-      <h2 class="text-sm font-medium text-muted-foreground">
-        Recent Workspaces
-      </h2>
-      <div class="flex items-center gap-2">
-        {#if recentWorkspaces.length > RECENT_CARD_LIMIT}
-          <Button
-            variant="ghost"
-            size="sm"
-            onclick={() => (allRecentOpen = true)}
-            disabled={workspace.opening}
-          >
-            View all ({recentWorkspaces.length})
-          </Button>
-        {/if}
-        {#if recentWorkspaces.length > 0}
-          <Button
-            variant="ghost"
-            size="sm"
-            onclick={handleClearRecent}
-            disabled={workspace.opening}
-            class="gap-2 text-destructive hover:text-destructive"
-          >
-            <HugeiconsIcon icon={Delete01Icon} class="size-4" />
-            Clear All
-          </Button>
-        {/if}
-      </div>
-    </div>
+  <main
+    id="main-content"
+    tabindex="-1"
+    class="relative flex min-h-0 flex-1 flex-col items-center overflow-hidden"
+  >
+    <div class="flex h-full min-h-0 w-full max-w-5xl flex-col gap-5 px-8 py-6">
+      <h1 class="sr-only">Typwriter</h1>
 
-    <!-- The recents list is the only flexible region — it takes the leftover
-         height and scrolls internally, so the page itself never grows past the
-         viewport. -->
-    <div class="min-h-0 flex-1 overflow-y-auto">
-    {#if loading}
-      <div class="flex items-center justify-center py-8">
-        <span class="text-sm text-muted-foreground">Loading…</span>
-      </div>
-    {:else if recentWorkspaces.length === 0}
-      <div
-        class="flex items-center justify-center rounded-md border border-dashed border-border py-12"
-      >
-        <p class="text-sm text-muted-foreground">
-          Open a Typst document or a folder to get started.
-        </p>
-      </div>
-    {:else}
-      <ul class="grid grid-cols-2 gap-2">
-        {#each recentWorkspaces.slice(0, RECENT_CARD_LIMIT) as entry (entry.path)}
-            <li class="group relative">
-                       <button
-                         class="group/card flex w-full flex-col overflow-hidden rounded-md border border-border bg-card text-left transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none cursor-pointer disabled:opacity-50"
-                         disabled={workspace.opening}
-                         onclick={() => handleOpenRecent(entry.path)}
-                       >
-                         <div class="flex h-28 w-full items-center justify-center overflow-hidden bg-muted">
-                           {#if entry.thumbnail}
-                             <img
-                               src="data:image/png;base64,{entry.thumbnail}"
-                               alt="{entry.name} preview"
-                               class="h-full w-full object-cover object-top"
-                             />
-                           {:else}
-                             <HugeiconsIcon icon={Folder01Icon} class="h-8 w-8 text-muted-foreground" />
-                           {/if}
-                         </div>
+      <!-- ── Top action bar: primary actions on the left, Settings on the right ── -->
+      <header class="flex shrink-0 items-center justify-between gap-3">
+        <div class="flex items-center gap-2">
+          <Dialog.Root bind:open={newWorkspaceOpen}>
+            <Dialog.Trigger>
+              {#snippet child({ props })}
+                <Button
+                  {...props}
+                  variant="default"
+                  size="sm"
+                  class="h-8 gap-1.5 rounded-lg px-3 text-xs"
+                  disabled={workspace.opening}
+                >
+                  <HugeiconsIcon icon={FolderAddIcon} class="size-3.5" />
+                  New Workspace
+                </Button>
+              {/snippet}
+            </Dialog.Trigger>
+            {@render newWorkspaceDialogContent()}
+          </Dialog.Root>
 
-                         <div class="min-w-0 px-3 py-2">
-                           <p class="truncate text-sm font-medium text-foreground group-hover/card:text-accent-foreground">
-                             {entry.name}
-                           </p>
-                           <p class="truncate text-xs text-muted-foreground group-hover/card:text-accent-foreground/70" title={entry.path}>
-                             {workspaceLocation(entry.path, platform.homePath)}
-                           </p>
-                         </div>
-                       </button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger>
+              {#snippet child({ props })}
+                <Button
+                  {...props}
+                  variant="outline"
+                  size="sm"
+                  class="group/open h-8 gap-1.5 rounded-lg px-3 text-xs"
+                  disabled={workspace.opening}
+                >
+                  <HugeiconsIcon icon={FolderOpenIcon} class="size-3.5" />
+                  Open
+                  <HugeiconsIcon
+                    icon={ArrowDown01Icon}
+                    class="size-3 opacity-60 transition-transform duration-150 ease-(--ease-out) group-data-[state=open]/open:rotate-180"
+                  />
+                </Button>
+              {/snippet}
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content align="start" class="w-56">
+              <DropdownMenu.Item class="gap-2.5 py-2" onclick={handleOpenNew}>
+                <HugeiconsIcon icon={FolderOpenIcon} class="size-4 shrink-0 text-muted-foreground" />
+                <div class="flex min-w-0 flex-col">
+                  <span class="text-xs font-medium">Open Folder…</span>
+                  <span class="text-[0.6875rem] text-muted-foreground">Open a project workspace</span>
+                </div>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item class="gap-2.5 py-2" onclick={() => void chooseDocument()}>
+                <HugeiconsIcon icon={File01Icon} class="size-4 shrink-0 text-muted-foreground" />
+                <div class="flex min-w-0 flex-col">
+                  <span class="text-xs font-medium">Open File…</span>
+                  <span class="text-[0.6875rem] text-muted-foreground">Edit a standalone .typ file</span>
+                </div>
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
+        </div>
 
-                       <Tooltip.Root>
-                         <Tooltip.Trigger>
-                           {#snippet child({ props })}
-                              <button
-                                {...props}
-                                class="absolute right-1.5 top-1.5 flex h-6 w-6 rounded-lg items-center justify-center bg-background text-muted-foreground opacity-0 transition-opacity hover:bg-destructive hover:text-destructive-foreground focus:opacity-100 group-hover:opacity-100 "
-                                disabled={workspace.opening}
-                                onclick={(e) => handleRemoveRecent(e, entry.path)}
-                                aria-label="Remove {entry.name} from recents"
-                              >
-                               <HugeiconsIcon icon={Cancel01Icon} class="size-3.5" />
-                             </button>
-                           {/snippet}
-                         </Tooltip.Trigger>
-                         <Tooltip.Content>Remove from recents</Tooltip.Content>
-                       </Tooltip.Root>
-                     </li>
-        {/each}
-      </ul>
-    {/if}
-    </div>
-  </section>
+        <Tooltip.Root>
+          <Tooltip.Trigger>
+            {#snippet child({ props })}
+              <Button
+                {...props}
+                variant="ghost"
+                size="icon"
+                class="size-8 rounded-lg text-muted-foreground hover:text-foreground"
+                aria-label="Settings"
+                onclick={() => openSettingsWindow()}
+              >
+                <HugeiconsIcon icon={Settings01Icon} class="size-4" />
+              </Button>
+            {/snippet}
+          </Tooltip.Trigger>
+          <Tooltip.Content side="bottom">Settings</Tooltip.Content>
+        </Tooltip.Root>
+      </header>
 
-  <Dialog.Root bind:open={allRecentOpen}>
-    <Dialog.Content class="sm:max-w-lg">
-      <Dialog.Header>
-        <Dialog.Title>Recent Workspaces</Dialog.Title>
-        <Dialog.Description>Pick a workspace to open.</Dialog.Description>
-      </Dialog.Header>
-
-      <div class="relative flex items-center">
-        <HugeiconsIcon icon={Search01Icon} class="absolute left-2.5 size-3.5 text-muted-foreground" />
-        <Input
-          placeholder="Search by name or location…"
-          aria-label="Search recent workspaces"
-          bind:value={recentQuery}
-          onkeydown={handleRecentSearchKeydown}
-          class="pl-8"
-          disabled={workspace.opening}
-        />
-      </div>
-
-      <div class="max-h-[min(24rem,60vh)] min-h-24 overflow-y-auto rounded-md border border-border bg-card p-1">
-        {#if recentMatches.length === 0}
-          <p class="py-6 text-center text-xs text-muted-foreground">No workspaces match</p>
-        {:else}
-          <ul class="flex flex-col gap-0.5">
-            {#each recentMatches as entry (entry.path)}
-              <li class="group relative">
+      <!-- ── Recent standalone documents (compact borderless strip) ──────── -->
+      {#if recentDocuments.length > 0}
+        <section class="flex shrink-0 flex-col gap-2">
+          <h2 class="text-xs font-medium tracking-[0.01em] text-muted-foreground">
+            Recent Files
+          </h2>
+          <ul class="flex items-center gap-1.5 overflow-x-auto pb-1">
+            {#each recentDocuments.slice(0, 6) as path (path)}
+              <li class="group flex shrink-0 items-center rounded-lg bg-muted/50 pl-2.5 pr-1 transition-colors hover:bg-muted">
                 <button
                   type="button"
-                  class="flex w-full cursor-pointer items-center gap-3 rounded px-2 py-1.5 pr-9 text-left transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+                  class="flex max-w-56 cursor-pointer items-center gap-1.5 py-1.5 text-left disabled:opacity-50"
                   disabled={workspace.opening}
-                  title={entry.path}
-                  onclick={() => handleOpenRecent(entry.path)}
+                  title={path}
+                  onclick={() => void openDocumentPath(path)}
                 >
-                  <div class="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded bg-muted">
-                    {#if entry.thumbnail}
-                      <img
-                        src="data:image/png;base64,{entry.thumbnail}"
-                        alt=""
-                        class="h-full w-full object-cover object-top"
-                      />
-                    {:else}
-                      <HugeiconsIcon icon={Folder01Icon} class="size-5 text-muted-foreground" />
-                    {/if}
-                  </div>
-                  <div class="min-w-0 flex-1">
-                    <p class="truncate text-sm font-medium">{entry.name}</p>
-                    <p class="truncate text-xs text-muted-foreground">
-                      {workspaceLocation(entry.path, platform.homePath)}
-                    </p>
-                  </div>
+                  <HugeiconsIcon icon={File01Icon} class="size-3.5 shrink-0 text-muted-foreground" />
+                  <span class="truncate text-xs font-medium text-foreground">{basename(path)}</span>
                 </button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  class="absolute right-1 top-1/2 size-7 -translate-y-1/2 opacity-0 transition-opacity hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
-                  aria-label="Remove {entry.name} from recents"
+                <button
+                  type="button"
+                  class="ml-0.5 flex size-5 items-center justify-center rounded text-muted-foreground/60 transition-colors hover:bg-destructive/15 hover:text-destructive"
+                  aria-label="Remove {basename(path)} from recents"
                   disabled={workspace.opening}
-                  onclick={(e: MouseEvent) => handleRemoveRecent(e, entry.path)}
+                  onclick={() => void forgetDocument(path)}
                 >
-                  <HugeiconsIcon icon={Cancel01Icon} class="size-3.5" />
-                </Button>
+                  <HugeiconsIcon icon={Cancel01Icon} class="size-3" />
+                </button>
               </li>
             {/each}
           </ul>
-        {/if}
-      </div>
-    </Dialog.Content>
-  </Dialog.Root>
+        </section>
+      {/if}
 
-  <div class="flex gap-2">
-    <Button class="gap-2" disabled={workspace.opening} onclick={() => void chooseDocument()}>
-      Open File
-    </Button>
-    <Dialog.Root bind:open={newWorkspaceOpen}>
-      <Dialog.Trigger>
-        {#snippet child({ props })}
-          <Button {...props} variant="outline" class="gap-2" disabled={workspace.opening}>
-            <HugeiconsIcon icon={FolderAddIcon} class="size-4" />
-            New Workspace
-          </Button>
-        {/snippet}
-      </Dialog.Trigger>
+      <!-- ── Recent Workspaces (wide, legible borderless preview grid) ───── -->
+      <section class="flex min-h-0 flex-1 flex-col">
+        <div class="mb-3 flex shrink-0 items-center justify-between gap-3">
+          <h2 class="text-xs font-medium tracking-[0.01em] text-muted-foreground">
+            Recent Workspaces
+          </h2>
+          <div class="flex items-center gap-1">
+            {#if recentWorkspaces.length > RECENT_CARD_LIMIT}
+              <Button
+                variant="ghost"
+                size="sm"
+                class="h-7 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground"
+                onclick={() => (allRecentOpen = true)}
+                disabled={workspace.opening}
+              >
+                View all ({recentWorkspaces.length})
+              </Button>
+            {/if}
+            {#if recentWorkspaces.length > 0}
+              <Button
+                variant="ghost"
+                size="sm"
+                onclick={handleClearRecent}
+                disabled={workspace.opening}
+                class="h-7 gap-1.5 rounded-md px-2 text-xs text-muted-foreground hover:text-destructive"
+              >
+                <HugeiconsIcon icon={Delete01Icon} class="size-3.5" />
+                Clear all
+              </Button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="min-h-0 flex-1 overflow-y-auto pr-1">
+          {#if loading}
+            <div class="flex items-center justify-center py-12">
+              <span class="text-xs text-muted-foreground">Loading…</span>
+            </div>
+          {:else if recentWorkspaces.length === 0}
+            <div
+              class="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-border/75 py-16 text-center"
+            >
+              <HugeiconsIcon icon={Folder01Icon} class="size-7 text-muted-foreground/45" />
+              <p class="text-sm font-medium text-foreground/80">No recent workspaces</p>
+              <p class="text-xs text-muted-foreground">
+                Create a workspace, open a folder, or open a standalone Typst file to get started.
+              </p>
+            </div>
+          {:else}
+            <ul class="grid grid-cols-2 gap-x-6 gap-y-6 pb-2 sm:grid-cols-3">
+              {#each recentWorkspaces.slice(0, RECENT_CARD_LIMIT) as entry (entry.path)}
+                <li class="group relative">
+                  <button
+                    type="button"
+                    class="group/item flex w-full cursor-pointer flex-col text-left focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+                    disabled={workspace.opening}
+                    onclick={() => handleOpenRecent(entry.path)}
+                  >
+                    <div
+                      class="relative aspect-[16/11] w-full overflow-hidden rounded-lg bg-muted/45 shadow-[0_2px_10px_-2px_rgb(0_0_0/0.12),0_0_0_1px_rgb(0_0_0/0.07)] transition-[transform,box-shadow] duration-200 ease-(--ease-spring) group-hover/item:-translate-y-0.5 group-hover/item:shadow-[0_8px_20px_-6px_rgb(0_0_0/0.18),0_0_0_1px_rgb(0_0_0/0.12)] group-active/item:scale-[0.985] group-focus-visible/item:ring-2 group-focus-visible/item:ring-ring dark:bg-muted/25 dark:shadow-[0_4px_14px_-4px_rgb(0_0_0/0.5),0_0_0_1px_rgb(255_255_255/0.08)] dark:group-hover/item:shadow-[0_10px_24px_-6px_rgb(0_0_0/0.7),0_0_0_1px_rgb(255_255_255/0.15)]"
+                    >
+                      {#if entry.thumbnail}
+                        <img
+                          src="data:image/png;base64,{entry.thumbnail}"
+                          alt="{entry.name} preview"
+                          class="h-full w-full bg-white object-cover object-top"
+                        />
+                      {:else}
+                        <div class="flex h-full w-full items-center justify-center">
+                          <HugeiconsIcon icon={Folder01Icon} class="size-8 text-muted-foreground/45" />
+                        </div>
+                      {/if}
+                    </div>
+
+                    <div class="min-w-0 px-0.5 pt-2">
+                      <p class="truncate text-[0.8125rem] font-medium tracking-[-0.01em] text-foreground">
+                        {entry.name}
+                      </p>
+                      <p class="mt-0.5 truncate text-[0.6875rem] text-muted-foreground" title={entry.path}>
+                        {workspaceLocation(entry.path, platform.homePath)}
+                      </p>
+                    </div>
+                  </button>
+
+                  <Tooltip.Root>
+                    <Tooltip.Trigger>
+                      {#snippet child({ props })}
+                        <button
+                          {...props}
+                          type="button"
+                          class="absolute right-2 top-2 flex size-6 items-center justify-center rounded-md bg-background/85 text-muted-foreground opacity-0 ring-1 ring-border/75 backdrop-blur-sm transition-[opacity,background-color,color,transform] duration-150 ease-(--ease-out) hover:bg-destructive hover:text-destructive-foreground hover:ring-destructive active:scale-95 focus:opacity-100 group-hover:opacity-100"
+                          disabled={workspace.opening}
+                          onclick={(e) => handleRemoveRecent(e, entry.path)}
+                          aria-label="Remove {entry.name} from recents"
+                        >
+                          <HugeiconsIcon icon={Cancel01Icon} class="size-3.5" />
+                        </button>
+                      {/snippet}
+                    </Tooltip.Trigger>
+                    <Tooltip.Content>Remove from recents</Tooltip.Content>
+                  </Tooltip.Root>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<Dialog.Root bind:open={allRecentOpen}>
+  <Dialog.Content class="sm:max-w-lg">
+    <Dialog.Header>
+      <Dialog.Title>Recent Workspaces</Dialog.Title>
+      <Dialog.Description>Pick a workspace to open.</Dialog.Description>
+    </Dialog.Header>
+
+    <div class="relative flex items-center">
+      <HugeiconsIcon icon={Search01Icon} class="absolute left-2.5 size-3.5 text-muted-foreground" />
+      <Input
+        placeholder="Search by name or location…"
+        aria-label="Search recent workspaces"
+        bind:value={recentQuery}
+        onkeydown={handleRecentSearchKeydown}
+        class="pl-8"
+        disabled={workspace.opening}
+      />
+    </div>
+
+    <div class="max-h-[min(24rem,60vh)] min-h-24 overflow-y-auto rounded-xl border border-border/80 bg-card/60 p-1">
+      {#if recentMatches.length === 0}
+        <p class="py-6 text-center text-xs text-muted-foreground">No workspaces match</p>
+      {:else}
+        <ul class="flex flex-col gap-0.5">
+          {#each recentMatches as entry (entry.path)}
+            <li class="group relative">
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2 py-1.5 pr-9 text-left transition-colors hover:bg-muted/60 disabled:pointer-events-none disabled:opacity-50"
+                disabled={workspace.opening}
+                title={entry.path}
+                onclick={() => handleOpenRecent(entry.path)}
+              >
+                <div class="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted ring-1 ring-border/60">
+                  {#if entry.thumbnail}
+                    <img
+                      src="data:image/png;base64,{entry.thumbnail}"
+                      alt=""
+                      class="h-full w-full object-cover object-top"
+                    />
+                  {:else}
+                    <HugeiconsIcon icon={Folder01Icon} class="size-5 text-muted-foreground" />
+                  {/if}
+                </div>
+                <div class="min-w-0 flex-1">
+                  <p class="truncate text-sm font-medium">{entry.name}</p>
+                  <p class="truncate text-xs text-muted-foreground">
+                    {workspaceLocation(entry.path, platform.homePath)}
+                  </p>
+                </div>
+              </button>
+              <Button
+                variant="ghost"
+                size="icon"
+                class="absolute right-1 top-1/2 size-7 -translate-y-1/2 opacity-0 transition-opacity hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
+                aria-label="Remove {entry.name} from recents"
+                disabled={workspace.opening}
+                onclick={(e: MouseEvent) => handleRemoveRecent(e, entry.path)}
+              >
+                <HugeiconsIcon icon={Cancel01Icon} class="size-3.5" />
+              </Button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  </Dialog.Content>
+</Dialog.Root>
+</Tooltip.Provider>
+
+{#snippet newWorkspaceDialogContent()}
       <Dialog.Content class="sm:max-w-lg">
         <Dialog.Header>
           <Dialog.Title>New Workspace</Dialog.Title>
@@ -756,12 +822,4 @@
           </Button>
         </Dialog.Footer>
       </Dialog.Content>
-    </Dialog.Root>
-
-    <Button onclick={handleOpenNew} disabled={workspace.opening} class="gap-2">
-      <HugeiconsIcon icon={FolderOpenIcon} class="size-4" />
-      Open Folder
-    </Button>
-  </div>
-
 {/snippet}

@@ -27,7 +27,7 @@
     : ''}."
   keywords={["autosave", "auto save", "write to disk", "persist"]}
 >
-  <div class="flex flex-col gap-3">
+  <div class="settings-card flex flex-col">
     <SettingRow
       label
       title="Auto-save when idle"

@@ -104,10 +104,10 @@
   }
 </script>
 
-<Sidebar.Root collapsible="icon" role="navigation" aria-label="Workspace">
+<Sidebar.Root collapsible="icon" role="navigation" aria-label="Workspace" class="border-e-0!">
 
   <!-- ─── Header: recent projects dropdown ──────────────────────────────────── -->
-  <Sidebar.Header class="border-b border-sidebar-border">
+  <Sidebar.Header class="border-b border-sidebar-border/60 pb-2">
     <Sidebar.Menu>
       <Sidebar.MenuItem>
         <DropdownMenu.Root>
@@ -191,8 +191,8 @@
   </Sidebar.Content>
 
   <!-- ─── Footer: section toggles + settings (horizontal) ─────────────────── -->
-  <Sidebar.Footer class="border-t border-sidebar-border">
-    <div class="flex items-center group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center gap-0.5 p-1">
+  <Sidebar.Footer class="border-t border-sidebar-border/60 p-1.5">
+    <div class="flex items-center justify-between rounded-lg bg-background/45 p-0.5 ring-1 ring-sidebar-border/60 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:bg-transparent group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:ring-0 gap-0.5">
 
       <!-- File explorer toggle -->
       <Tooltip.Root>
@@ -201,7 +201,7 @@
             <Button
               {...props}
               variant="ghost"
-              class="relative size-8 shrink-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'files' ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-sidebar-foreground/70'}"
+              class="relative size-7 shrink-0 rounded-md hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'files' ? 'bg-background text-foreground shadow-xs ring-1 ring-border/60' : 'text-sidebar-foreground/65'}"
               aria-label="Files"
               aria-expanded={sidebarCtx.open && activeSection === 'files'}
               onclick={() => toggleSection("files")}
@@ -221,7 +221,7 @@
             <Button
               {...props}
               variant="ghost"
-              class="relative size-8 shrink-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'search' ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-sidebar-foreground/70'}"
+              class="relative size-7 shrink-0 rounded-md hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'search' ? 'bg-background text-foreground shadow-xs ring-1 ring-border/60' : 'text-sidebar-foreground/65'}"
               aria-label="Search"
               aria-expanded={sidebarCtx.open && activeSection === 'search'}
               onclick={() => toggleSection("search")}
@@ -241,7 +241,7 @@
             <Button
               {...props}
               variant="ghost"
-              class="relative size-8 shrink-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'outline' ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-sidebar-foreground/70'}"
+              class="relative size-7 shrink-0 rounded-md hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'outline' ? 'bg-background text-foreground shadow-xs ring-1 ring-border/60' : 'text-sidebar-foreground/65'}"
               aria-label="Outline"
               aria-expanded={sidebarCtx.open && activeSection === 'outline'}
               onclick={() => toggleSection("outline")}
@@ -260,7 +260,7 @@
             <Button
               {...props}
               variant="ghost"
-              class="relative size-8 shrink-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'diagnostics' ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-sidebar-foreground/70'}"
+              class="relative size-7 shrink-0 rounded-md hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'diagnostics' ? 'bg-background text-foreground shadow-xs ring-1 ring-border/60' : 'text-sidebar-foreground/65'}"
               aria-label="Problems"
               aria-expanded={sidebarCtx.open && activeSection === 'diagnostics'}
               onclick={() => toggleSection("diagnostics")}
@@ -275,7 +275,7 @@
               />
               {#if diagCount > 0}
                 <span
-                  class="pointer-events-none absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5
+                  class="pointer-events-none absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 px-0.5
                          items-center justify-center rounded-full bg-destructive
                          text-[0.5625rem] font-bold leading-none text-destructive-foreground"
                 >
@@ -295,7 +295,7 @@
             <Button
               {...props}
               variant="ghost"
-              class="relative size-8 shrink-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'grammar' ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-sidebar-foreground/70'}"
+              class="relative size-7 shrink-0 rounded-md hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'grammar' ? 'bg-background text-foreground shadow-xs ring-1 ring-border/60' : 'text-sidebar-foreground/65'}"
               aria-label="Grammar"
               aria-expanded={sidebarCtx.open && activeSection === 'grammar'}
               onclick={() => toggleSection("grammar")}
@@ -303,7 +303,7 @@
               <HugeiconsIcon icon={TextCheckIcon} class="size-4" />
               {#if grammarCount > 0}
                 <span
-                  class="pointer-events-none absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5
+                  class="pointer-events-none absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 px-0.5
                          items-center justify-center rounded-full bg-muted-foreground
                          text-[0.5625rem] font-bold leading-none text-background"
                 >
@@ -324,7 +324,7 @@
             <Button
               {...props}
               variant="ghost"
-              class="relative size-8 shrink-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'history' ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-sidebar-foreground/70'}"
+              class="relative size-7 shrink-0 rounded-md hover:bg-sidebar-accent hover:text-sidebar-accent-foreground {sidebarCtx.open && activeSection === 'history' ? 'bg-background text-foreground shadow-xs ring-1 ring-border/60' : 'text-sidebar-foreground/65'}"
               aria-label="History"
               aria-expanded={sidebarCtx.open && activeSection === 'history'}
               onclick={() => toggleSection("history")}
@@ -344,7 +344,7 @@
             <Button
               {...props}
               variant="ghost"
-              class="size-8 shrink-0 text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+              class="size-7 shrink-0 rounded-md text-sidebar-foreground/65 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
               aria-label="Settings"
               onclick={() => openSettingsWindow()}
             >

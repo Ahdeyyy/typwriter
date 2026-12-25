@@ -123,8 +123,8 @@
   let notesOpen = $state(false);
 </script>
 
-<div class="relative overflow-hidden rounded-md border border-border">
-  <div class="flex items-center justify-between gap-4 px-4 py-3">
+<div data-slot="update-card" class="relative overflow-hidden rounded-xl border border-border/80 bg-card/55">
+  <div class="flex items-center justify-between gap-6 px-4 py-3.5">
     <div class="min-w-0">
       <p class="flex items-center gap-1.5 text-sm font-medium tabular-nums">
         Typwriter
