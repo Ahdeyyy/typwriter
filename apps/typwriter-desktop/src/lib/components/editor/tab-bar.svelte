@@ -16,10 +16,10 @@
 <div class="tab-strip">
   <div class="tab-list" role="group" aria-label="Open documents" bind:this={ctrl.tabListEl}>
     {#each editor.tabs as tab, i (tab.id)}
-      {@const isActive = editor.activeTabId === tab.id}
-      {@const isDragging = ctrl.dragTabId === tab.id}
-      {@const isDropTarget = ctrl.dropTargetId === tab.id}
-      {@const diverged = tab.externalContent !== null || tab.externallyRemoved}
+      {const isActive = $derived(editor.activeTabId === tab.id)}
+      {const isDragging = $derived(ctrl.dragTabId === tab.id)}
+      {const isDropTarget = $derived(ctrl.dropTargetId === tab.id)}
+      {const diverged = $derived(tab.externalContent !== null || tab.externallyRemoved)}
       <ContextMenu.Root>
         <ContextMenu.Trigger>
           <Tooltip.Root>

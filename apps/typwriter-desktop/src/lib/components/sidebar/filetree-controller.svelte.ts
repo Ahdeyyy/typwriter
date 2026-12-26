@@ -171,6 +171,7 @@ export class FiletreeController {
             search: true,
             initialSelectedPaths: workspace.activeFilePath ? [workspace.activeFilePath] : [],
             initialExpandedPaths: initialExpandedFromTabs(),
+            onExpandedChange: () => this.refreshExpandedDirs(),
             renderRowDecoration: ({ item }) => {
                 if (item.kind === 'directory') return null;
                 if (workspace.mainFile === stripSlash(item.path)) {
@@ -203,16 +204,6 @@ export class FiletreeController {
                 },
             },
             unsafeCSS: `
-                /* The truncation "…" marker masks the cut-off character beneath
-                   it. On translucent surfaces (glass theme) the package default
-                   (--trees-bg) lets that character bleed through, so glass
-                   supplies an opaque --trees-marker-bg; other themes fall back
-                   to --trees-bg. Set on the container so the marker and its
-                   fade edges (which derive from --truncate-marker-background-color)
-                   both pick it up. */
-                [data-truncate-container] {
-                    --truncate-marker-background-color: var(--trees-marker-bg, var(--trees-bg));
-                }
                 [data-item-section="decoration"] span {
                     display: inline-flex;
                     align-items: center;
@@ -239,7 +230,7 @@ export class FiletreeController {
         });
 
         this.tree.render({ containerWrapper: container });
-        this.tree.subscribe(() => this.refreshExpandedDirs());
+        this.refreshExpandedDirs();
 
         this.treeMount = container;
         container.addEventListener('contextmenu', this.onEmptySpaceContextMenu);
@@ -284,7 +275,7 @@ export class FiletreeController {
         if (!this.tree) return;
         const newPaths = flattenPaths(workspace.tree);
         if (pathsEqual(newPaths, this.currentPaths)) return;
-        const expanded = this.captureExpandedFromTree();
+        const expanded = [...this.tree.getExpandedPaths()];
         this.currentPaths = newPaths;
         this.tree.resetPaths(newPaths, { initialExpandedPaths: expanded });
         if (workspace.activeFilePath) {
@@ -337,16 +328,14 @@ export class FiletreeController {
 
     expandAll(): void {
         if (!this.tree) return;
-        for (const p of dirPaths(this.currentPaths)) {
-            asDir(this.tree.getItem(p))?.expand();
-        }
+        this.tree.setExpandedPaths(dirPaths(this.currentPaths));
+        this.refreshExpandedDirs();
     }
 
     collapseAll(): void {
         if (!this.tree) return;
-        for (const p of dirPaths(this.currentPaths)) {
-            asDir(this.tree.getItem(p))?.collapse();
-        }
+        this.tree.setExpandedPaths([]);
+        this.refreshExpandedDirs();
     }
 
     // ─── Drag & drop ─────────────────────────────────────────────────────
@@ -829,24 +818,9 @@ export class FiletreeController {
 
     // ─── Internals ───────────────────────────────────────────────────────
 
-    private captureExpandedFromTree(): string[] {
-        if (!this.tree) return [];
-        const result: string[] = [];
-        for (const p of dirPaths(this.currentPaths)) {
-            const dir = asDir(this.tree.getItem(p));
-            if (dir?.isExpanded()) result.push(p);
-        }
-        return result;
-    }
-
     private refreshExpandedDirs(): void {
         if (!this.tree) return;
-        const set = new Set<string>();
-        for (const p of dirPaths(this.currentPaths)) {
-            const dir = asDir(this.tree.getItem(p));
-            if (dir?.isExpanded()) set.add(p);
-        }
-        this.expandedDirs = set;
+        this.expandedDirs = new Set(this.tree.getExpandedPaths());
     }
 }
 

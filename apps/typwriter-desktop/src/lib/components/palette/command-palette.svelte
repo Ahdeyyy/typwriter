@@ -252,9 +252,9 @@
           </div>
         {:else}
           {#each rows as row, index (index)}
-            {@const enabled = rowEnabled(row)}
-            {@const group = groupOf(row)}
-            {@const newGroup = showGroups && group !== groupOf(rows[index - 1] ?? row)}
+            {const enabled = $derived(rowEnabled(row))}
+            {const group = $derived(groupOf(row))}
+            {const newGroup = $derived(showGroups && group !== groupOf(rows[index - 1] ?? row))}
 
             {#if showGroups && (index === 0 || newGroup)}
               <div
@@ -318,7 +318,7 @@
                   {/each}
                 </span>
                 {#if row.command.shortcut}
-                  {@const label = shortcutLabel(row.command.shortcut)}
+                  {const label = $derived(shortcutLabel(row.command.shortcut))}
                   {#if label}
                     <kbd
                       class="bg-muted text-muted-foreground ml-auto shrink-0 rounded px-1.5

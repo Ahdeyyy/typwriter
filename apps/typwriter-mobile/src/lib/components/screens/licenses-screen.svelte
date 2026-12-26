@@ -66,7 +66,7 @@
     {:else}
       <div class="flex flex-col gap-2">
         {#each visible as pkg (`${pkg.ecosystem}/${pkg.name}/${pkg.version}`)}
-          {@const id = `${pkg.ecosystem}/${pkg.name}/${pkg.version}`}
+          {const id = $derived(`${pkg.ecosystem}/${pkg.name}/${pkg.version}`)}
           <details class="rounded-lg border" open={expanded[id] ?? false}
             ontoggle={(event) => { expanded[id] = event.currentTarget.open; }}>
             <summary class="cursor-pointer rounded-lg p-3 focus-visible:outline-ring">

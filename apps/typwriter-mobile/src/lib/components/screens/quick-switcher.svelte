@@ -78,7 +78,7 @@
         <p class="text-muted-foreground p-8 text-center text-sm">No matching notes.</p>
       {:else}
         {#each results as entry, i (entry.relPath)}
-          {@const dir = parentDir(entry.relPath)}
+          {const dir = $derived(parentDir(entry.relPath))}
           <!-- The top hit (what Enter opens) gets a neutral state layer, not
                an inverted fill: it is a hint, not a selection. -->
           <button

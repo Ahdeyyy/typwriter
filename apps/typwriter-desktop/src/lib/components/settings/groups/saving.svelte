@@ -78,7 +78,7 @@
           aria-label="Update links when files move"
         >
           {#each LINK_MODES as option (option.id)}
-            {@const selected = settings.linkUpdateMode === option.id}
+            {const selected = $derived(settings.linkUpdateMode === option.id)}
             <button
               type="button"
               role="radio"

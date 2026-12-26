@@ -174,10 +174,10 @@
           </div>
 
           {#each bucket.entries as entry (entry.id)}
-            {@const sel = selectionStateOf(entry.id)}
-            {@const swatch = vcs.colorForCommit(entry.id)}
-            {@const isCurrent = vcs.currentId === entry.id}
-            {@const hint = `${entry.message} · ${triggerLabel[entry.trigger]} · ${entry.changed_files.length} file${entry.changed_files.length === 1 ? "" : "s"}`}
+            {const sel = $derived(selectionStateOf(entry.id))}
+            {const swatch = $derived(vcs.colorForCommit(entry.id))}
+            {const isCurrent = $derived(vcs.currentId === entry.id)}
+            {const hint = $derived(`${entry.message} · ${triggerLabel[entry.trigger]} · ${entry.changed_files.length} file${entry.changed_files.length === 1 ? "" : "s"}`)}
             <div
               class={[
                 "group relative flex h-7 w-full items-center gap-1.5 pl-2.5 pr-1.5",

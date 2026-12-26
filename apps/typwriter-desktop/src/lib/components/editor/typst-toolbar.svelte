@@ -102,8 +102,8 @@
 </script>
 
 {#snippet toolButton(action: Action)}
-  {@const isActive = action.active?.() ?? false}
-  {@const shortcut = action.command ? shortcutLabel(action.command) : undefined}
+  {const isActive = $derived(action.active?.() ?? false)}
+  {const shortcut = $derived(action.command ? shortcutLabel(action.command) : undefined)}
   <Tooltip.Root>
     <Tooltip.Trigger>
       {#snippet child({ props })}

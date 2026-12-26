@@ -121,7 +121,7 @@
      {#key} restarts the fade when the same page is re-highlighted. -->
 {#snippet highlightOverlay(pageIndex: number)}
   {#if preview.highlight && preview.highlight.page === pageIndex}
-    {@const hl = preview.highlight}
+    {const hl = $derived(preview.highlight)}
     {#key hl.nonce}
       <div class="pointer-events-none absolute inset-0 z-10">
         {#each hl.rects as r, i (i)}
@@ -399,8 +399,7 @@
   {#if preview.presentationMode}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="flex flex-1 items-center justify-center overflow-hidden bg-black"
-      class:cursor-none={ctrl.pointerHidden}
+      class={["flex flex-1 items-center justify-center overflow-hidden bg-black", ctrl.pointerHidden && "cursor-none"]}
       onmousemove={() => ctrl.notePointerActivity()}
     >
       {#if !preview.blackout && ctrl.committedPages[ctrl.visiblePage]}
@@ -432,8 +431,8 @@
           class="relative max-w-full shrink-0 overflow-hidden rounded-[3px] shadow-[0_2px_12px_-2px_rgb(0_0_0/0.14),0_0_0_1px_rgb(0_0_0/0.06)] dark:shadow-[0_4px_18px_-2px_rgb(0_0_0/0.45),0_0_0_1px_rgb(255_255_255/0.08)]"
         >
           {#if ctrl.committedPages[ctrl.visiblePage]}
-            {@const fp = ctrl.committedPages[ctrl.visiblePage]!}
-            {@const dims = ctrl.dimsFor(fp)}
+            {const fp = $derived(ctrl.committedPages[ctrl.visiblePage]!)}
+            {const dims = $derived(ctrl.dimsFor(fp))}
             <button
               type="button"
               class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
@@ -451,7 +450,7 @@
               />
             </button>
           {:else}
-            {@const sk = ctrl.skeletonDims(ctrl.visiblePage)}
+            {const sk = $derived(ctrl.skeletonDims(ctrl.visiblePage))}
             <div
               class="block h-auto max-w-full animate-pulse bg-muted"
               style="width:{sk.w}px; aspect-ratio:{sk.w} / {sk.h};"
@@ -492,8 +491,8 @@
             class="relative max-w-full shrink-0 overflow-hidden rounded-[3px] shadow-[0_2px_12px_-2px_rgb(0_0_0/0.14),0_0_0_1px_rgb(0_0_0/0.06)] dark:shadow-[0_4px_18px_-2px_rgb(0_0_0/0.45),0_0_0_1px_rgb(255_255_255/0.08)]"
           >
             {#if ctrl.committedPages[i]}
-              {@const fp = ctrl.committedPages[i]!}
-              {@const dims = ctrl.dimsFor(fp)}
+              {const fp = $derived(ctrl.committedPages[i]!)}
+              {const dims = $derived(ctrl.dimsFor(fp))}
               <button
                 type="button"
                 class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
@@ -518,7 +517,7 @@
                    between the two never changes the page's height, which is
                    what keeps the scroll position stable as pages are decoded
                    and released around the viewport. -->
-              {@const sk = ctrl.skeletonDims(i)}
+              {const sk = $derived(ctrl.skeletonDims(i))}
               <div
                 class="block h-auto max-w-full animate-pulse bg-muted"
                 style="width:{sk.w}px; aspect-ratio:{sk.w} / {sk.h};"

@@ -24,8 +24,7 @@
   <!-- The palette scope lives on this element: light values by default, dark
        values with the `dark` class (see theme-preview.css). -->
   <div
-    class="theme-preview flex h-full w-full overflow-hidden"
-    class:dark
+    class={["theme-preview flex h-full w-full overflow-hidden", dark && "dark"]}
     data-theme={dark ? settings.darkTheme : settings.lightTheme}
     style="background: var(--tp-underlay, transparent)"
     aria-hidden="true"
@@ -76,7 +75,7 @@
 
 <div class="grid grid-cols-3 gap-3" role="radiogroup" aria-label="Color scheme">
   {#each OPTIONS as option (option.id)}
-    {@const selected = userPrefersMode.current === option.id}
+    {const selected = $derived(userPrefersMode.current === option.id)}
     <button
       type="button"
       role="radio"

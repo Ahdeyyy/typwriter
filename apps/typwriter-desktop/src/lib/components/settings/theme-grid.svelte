@@ -8,8 +8,8 @@
 </script>
 
 {#snippet circle(dark: boolean, themeId: ThemeId, label: string)}
-  {@const selected = (dark ? settings.darkTheme : settings.lightTheme) === themeId}
-  {@const mode = dark ? "dark" : "light"}
+  {const selected = $derived((dark ? settings.darkTheme : settings.lightTheme) === themeId)}
+  {const mode = $derived(dark ? "dark" : "light")}
   <button
     type="button"
     aria-label={`${label} for ${mode} mode`}
@@ -47,8 +47,8 @@
 </p>
 <div class="grid grid-cols-2 gap-3 sm:grid-cols-3" role="group" aria-label="Themes">
   {#each THEMES as theme (theme.id)}
-    {@const selected = settings.lightTheme === theme.id && settings.darkTheme === theme.id}
-    {@const partiallySelected = settings.lightTheme === theme.id || settings.darkTheme === theme.id}
+    {const selected = $derived(settings.lightTheme === theme.id && settings.darkTheme === theme.id)}
+    {const partiallySelected = $derived(settings.lightTheme === theme.id || settings.darkTheme === theme.id)}
     <div
       role="group"
       aria-label={theme.label}

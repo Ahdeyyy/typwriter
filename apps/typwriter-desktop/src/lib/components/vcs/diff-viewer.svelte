@@ -11,7 +11,7 @@
   its FileDiff instance.
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import type { Attachment } from "svelte/attachments";
   import { FileDiff } from "@pierre/diffs";
   // Note: @pierre/diffs ships a `<diffs-container>` custom element whose
   // shadow root owns the core layout stylesheet. We don't need to import
@@ -29,96 +29,53 @@
     layout?: "split" | "unified";
   } = $props();
 
-  /** Host wrapper that owns scrolling + borders. The actual diff goes into a
-   *  `<diffs-container>` custom element nested inside, since pierre/diffs
-   *  uses that element's shadow DOM to scope its core CSS. */
-  let host: HTMLDivElement | undefined = $state();
-  let container: HTMLElement | undefined;
-  let instance: FileDiff | undefined;
-  let lastLayout: "split" | "unified" | undefined;
+  // Mount and tear down the `<diffs-container>` + `FileDiff` instance via a
+  // Svelte attachment. Keying the attachment factory on `layout` guarantees a
+  // full instance rebuild when toggling split ↔ unified (because `setOptions`
+  // doesn't reliably tear down the previous layout's DOM), while content edits
+  // re-render into the existing instance via the inner `$effect`.
+  function diffHost(currentLayout: "split" | "unified"): Attachment<HTMLDivElement> {
+    return (host) => {
+      const container = document.createElement("diffs-container");
+      container.style.display = "block";
+      host.appendChild(container);
 
-  function teardown() {
-    try {
-      instance?.cleanUp();
-    } catch {
-      // cleanUp() can throw if no render ever happened — ignore.
-    }
-    instance = undefined;
-    container?.remove();
-    container = undefined;
+      const instance = new FileDiff({
+        diffStyle: currentLayout,
+        // Dual theme: pierre/diffs picks the active one based on the host
+        // color-scheme media query. .typ has no Shiki grammar bundled, so the
+        // renderer falls back to plain text — exactly what we want for a
+        // content diff without breaking the layout.
+        theme: { light: "github-light", dark: "github-dark" },
+        disableFileHeader: true,
+        // Long lines wrap instead of producing a horizontal scrollbar.
+        overflow: "wrap",
+      });
+
+      $effect(() => {
+        instance.render({
+          oldFile: {
+            name: entry.path,
+            contents: entry.before ?? "",
+          },
+          newFile: {
+            name: entry.path,
+            contents: entry.after ?? "",
+          },
+          fileContainer: container,
+        });
+      });
+
+      return () => {
+        try {
+          instance.cleanUp();
+        } catch {
+          // cleanUp() can throw if no render ever happened — ignore.
+        }
+        container.remove();
+      };
+    };
   }
-
-  function buildInstance() {
-    if (!host) return;
-    teardown();
-    // Create the custom element pierre/diffs expects as fileContainer. Its
-    // constructor attaches a shadow root + adopts the bundled stylesheet,
-    // which is what makes the rendered diff actually look like a diff.
-    container = document.createElement("diffs-container");
-    container.style.display = "block";
-    host.appendChild(container);
-
-    instance = new FileDiff({
-      diffStyle: layout,
-      // Dual theme: pierre/diffs picks the active one based on the host
-      // color-scheme media query. .typ has no Shiki grammar bundled, so the
-      // renderer falls back to plain text — exactly what we want for a
-      // content diff without breaking the layout.
-      theme: { light: "github-light", dark: "github-dark" },
-      disableFileHeader: true,
-      // Long lines wrap instead of producing a horizontal scrollbar.
-      overflow: "wrap",
-    });
-    lastLayout = layout;
-    render();
-  }
-
-  function render() {
-    if (!instance || !container) return;
-    instance.render({
-      oldFile: {
-        name: entry.path,
-        contents: entry.before ?? "",
-      },
-      newFile: {
-        name: entry.path,
-        contents: entry.after ?? "",
-      },
-      fileContainer: container,
-    });
-  }
-
-  function mountHost(node: HTMLDivElement) {
-    host = node;
-    buildInstance();
-  }
-
-  // Re-render when the entry or layout changes. Layout toggles require a
-  // full instance rebuild because `setOptions` doesn't reliably tear down
-  // the previous layout's DOM (split's two-column markup leaks into unified
-  // and vice versa, leaving the toggle effectively one-way).
-  let mounted = $state(false);
-  onMount(() => {
-    mounted = true;
-  });
-  $effect(() => {
-    if (!mounted) return;
-    // Read reactive deps so Svelte re-runs this on any change.
-    void entry.path;
-    void entry.before;
-    void entry.after;
-    const currentLayout = layout;
-    if (!instance) return;
-    if (currentLayout !== lastLayout) {
-      buildInstance();
-    } else {
-      render();
-    }
-  });
-
-  onDestroy(() => {
-    teardown();
-  });
 </script>
 
 {#if entry.binary}
@@ -127,7 +84,7 @@
     ({entry.before_bytes.toLocaleString()} → {entry.after_bytes.toLocaleString()} bytes)
   </div>
 {:else}
-  <div class="pierre-diff-host" use:mountHost></div>
+  <div class="pierre-diff-host" {@attach diffHost(layout)}></div>
 {/if}
 
 <style>

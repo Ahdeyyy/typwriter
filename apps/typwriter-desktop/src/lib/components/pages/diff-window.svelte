@@ -228,7 +228,7 @@
     <!-- Split / unified toggle. A real <ToggleGroup> would be overkill for two
          mutually-exclusive states; two buttons with `aria-pressed` is cleaner
          and avoids pulling in an extra shadcn component. -->
-    <div class="flex items-center rounded border border-border bg-background" class:hidden={view !== "files"}>
+    <div class={["flex items-center rounded border border-border bg-background", view !== "files" && "hidden"]}>
       <Tooltip.Root>
         <Tooltip.Trigger>
           {#snippet child({ props })}
@@ -283,15 +283,12 @@
           <section class="space-y-2">
             <header class="flex items-center gap-2 text-[0.6875rem]">
               <span
-                class="rounded px-1.5 py-0.5 font-mono uppercase"
-                class:bg-emerald-500-15={entry.status === "added"}
-                class:text-emerald-600={entry.status === "added"}
-                class:dark:text-emerald-400={entry.status === "added"}
-                class:bg-red-500-15={entry.status === "removed"}
-                class:text-red-600={entry.status === "removed"}
-                class:dark:text-red-400={entry.status === "removed"}
-                class:bg-muted={entry.status === "modified"}
-                class:text-muted-foreground={entry.status === "modified"}
+                class={[
+                  "rounded px-1.5 py-0.5 font-mono uppercase",
+                  entry.status === "added" && "bg-emerald-500-15 text-emerald-600 dark:text-emerald-400",
+                  entry.status === "removed" && "bg-red-500-15 text-red-600 dark:text-red-400",
+                  entry.status === "modified" && "bg-muted text-muted-foreground",
+                ]}
               >
                 {entry.status}
               </span>

@@ -88,7 +88,7 @@
     <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 tablet:p-8">
       <div class="grid grid-cols-2 gap-4 tablet:mx-auto tablet:max-w-5xl tablet:grid-cols-4 tablet:gap-6 wide:grid-cols-5">
         {#each editor.tabs as rel (rel)}
-          {@const active = editor.isActiveTab(rel)}
+          {const active = $derived(editor.isActiveTab(rel))}
           <!-- A closed card shrinks away and its neighbours slide into the
                gap, so the grid never jumps under the finger. -->
           <div
@@ -103,12 +103,12 @@
                   : 'border-border'}"
                 onclick={() => pick(rel)}
                 onpointerdown={() => (longpressed = false)}
-                use:longpress={{
+                {@attach longpress({
                   onLongpress: () => {
                     longpressed = true;
                     actionTarget = rel;
                   },
-                }}
+                })}
               >
                 <Icon icon={iconFor(rel)} class="text-muted-foreground size-10" />
               </button>
@@ -179,7 +179,7 @@
 <Drawer.Root open={actionTarget !== null} onOpenChange={(o) => { if (!o) actionTarget = null; }}>
   <Drawer.Content>
     {#if actionTarget}
-      {@const target = actionTarget}
+      {const target = $derived(actionTarget)}
       <div class="px-4 pb-2 pt-1">
         <Drawer.Title class="truncate text-base font-semibold">{basename(target)}</Drawer.Title>
         <Drawer.Description class="text-muted-foreground truncate text-xs">

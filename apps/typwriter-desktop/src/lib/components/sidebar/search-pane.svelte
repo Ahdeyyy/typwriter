@@ -292,7 +292,7 @@
     <ScrollArea class="min-h-0 flex-1">
       <div class="px-1 pb-2">
         {#each groups as group (group.path)}
-          {@const isCollapsed = collapsed.has(group.path)}
+          {const isCollapsed = $derived(collapsed.has(group.path))}
           <button
             type="button"
             class="hover:bg-sidebar-accent flex w-full items-center gap-1 rounded px-1.5 py-1

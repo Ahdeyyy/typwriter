@@ -69,12 +69,12 @@
     class="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[15px]"
     onpointerdown={onPointerDown}
     onpointerup={onPointerUp}
-    use:longpress={{
+    {@attach longpress({
       onLongpress: () => {
         longpressed = true;
         onLongpress(node);
       },
-    }}
+    })}
   >
     {#if node.isDir}
       <Icon

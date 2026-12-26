@@ -141,7 +141,7 @@
               <DropdownMenu.Item disabled>No recent projects</DropdownMenu.Item>
             {:else}
               {#each shownRecents as recent (recent.path)}
-                {@const isCurrent = isCurrentWorkspace(recent.path)}
+                {const isCurrent = $derived(isCurrentWorkspace(recent.path))}
                 <DropdownMenu.Item
                   class="py-2"
                   aria-current={isCurrent ? "true" : undefined}

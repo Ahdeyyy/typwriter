@@ -49,10 +49,10 @@ ureq = { version = "2", default-features = false, features = ["native-tls", "gzi
 native-tls = "0.2"
 env_proxy = "0.4"
 png = "0.18"
-zip = { version = "=9.8.1", default-features = false, features = ["deflate"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 base64 = "0.23"
 # `custom_file_provider`: content URIs for handing exports to the share sheet.
-tauri-plugin-android-fs = { version = "=30.2.0", features = ["legacy_storage_permission", "custom_file_provider"] }
+tauri-plugin-android-fs = { version = "=31.0.1", features = ["legacy_storage_permission", "custom_file_provider"] }
 # Local: status bar hide/show, bar icon style and real window insets for the
 # edge-to-edge, immersive editor and preview.
 tauri-plugin-system-bars = { path = "plugins/system-bars" }

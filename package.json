@@ -9,8 +9,8 @@
     "check-types": "turbo run check-types"
   },
   "devDependencies": {
-    "prettier": "^3.10.1",
-    "turbo": "^2.11.13",
+    "prettier": "^3.10.3",
+    "turbo": "^2.11.17",
     "typescript": "6.0.3"
   },
   "engines": {
@@ -22,15 +22,15 @@
     "packages/*"
   ],
   "dependencies": {
-    "@fontsource/iosevka": "^5.3.0",
+    "@fontsource/iosevka": "^6.0.0",
     "mode-watcher": "^1.1.0"
   },
   "overrides": {
     "@codemirror/state": "6.7.6",
-    "@codemirror/view": "6.43.15",
+    "@codemirror/view": "6.44.5",
     "@codemirror/lint": "6.9.8",
     "@codemirror/language": "6.13.1",
-    "@lezer/common": "1.5.6",
+    "@lezer/common": "1.5.7",
     "@lezer/highlight": "1.2.5"
   }
 }

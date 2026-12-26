@@ -128,8 +128,10 @@
       <!-- Search row -->
       <div class="flex items-center gap-1">
         <div
-          class="input-wrap flex h-8 items-center rounded border border-input bg-background focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50"
-          class:!border-destructive={editorSearch.regexError || noResults}
+          class={[
+            "input-wrap flex h-8 items-center rounded border border-input bg-background focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50",
+            (editorSearch.regexError || noResults) && "!border-destructive",
+          ]}
         >
           <input
             bind:this={searchInput}

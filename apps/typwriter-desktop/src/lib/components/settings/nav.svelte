@@ -97,7 +97,7 @@
   <ScrollArea.Root class="min-h-0 flex-1">
     <div class="flex flex-col px-2.5 pb-4 pt-1">
       {#each SETTINGS_SECTIONS as section, sIndex (section.id)}
-        {@const sectionGroups = SETTINGS_GROUPS.filter((g) => g.section === section.id)}
+        {const sectionGroups = $derived(SETTINGS_GROUPS.filter((g) => g.section === section.id))}
         {#if section.label}
           <p
             class="px-2.5 pb-1.5 text-[0.6875rem] font-medium tracking-[0.01em] text-muted-foreground/70 {sIndex === 0 ? 'pt-1' : 'pt-4'}"
@@ -107,9 +107,9 @@
         {/if}
         <ul class="flex flex-col gap-0.5">
           {#each sectionGroups as group (group.id)}
-            {@const hits = search.hitCount(group.id)}
-            {@const hasResults = search.groupVisible(group.id)}
-            {@const current = !search.active && active === group.id}
+            {const hits = $derived(search.hitCount(group.id))}
+            {const hasResults = $derived(search.groupVisible(group.id))}
+            {const current = $derived(!search.active && active === group.id)}
             <li>
               <button
                 type="button"

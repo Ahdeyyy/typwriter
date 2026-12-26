@@ -112,7 +112,7 @@
       onscroll={measureOverflow}
     >
       {#each editor.tabs as rel (rel)}
-        {@const active = editor.isActiveTab(rel)}
+        {const active = $derived(editor.isActiveTab(rel))}
         <div
           class="{tabClass} {active
             ? 'bg-background text-foreground shadow-sm'
