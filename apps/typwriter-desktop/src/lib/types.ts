@@ -177,6 +177,173 @@ export type CompileReason =
     | 'main_file'
     | 'zoom';
 
+export type PreviewRenderer = 'png' | 'svg';
+
+export interface PageSvgResponse {
+    page: number;
+    fingerprint: string;
+    svg: string;
+    width_pt: number;
+    height_pt: number;
+}
+
+// ─── Extensions ───────────────────────────────────────────────────────────────
+
+export type ExtensionScope = 'builtin' | 'user' | 'workspace';
+
+export interface ExtensionCommandDef {
+    id: string;
+    title: string;
+    description?: string | null;
+    keywords: string[];
+    default_shortcut?: string | null;
+    when: 'typst-editor' | 'text-editor' | 'always' | string;
+    handler: string;
+}
+
+export interface ExtensionHooksDef {
+    on_paste?: string | null;
+    slide_plan?: string | null;
+    transition?: string | null;
+    animate_element?: string | null;
+}
+
+export interface ExtensionSettingOption {
+    value: string;
+    label: string;
+}
+
+export interface ExtensionSettingDef {
+    key: string;
+    title: string;
+    description?: string | null;
+    type: 'bool' | 'string' | 'number' | 'select';
+    default: unknown;
+    options: ExtensionSettingOption[];
+    min?: number | null;
+    max?: number | null;
+    step?: number | null;
+}
+
+export interface ExtensionInfo {
+    id: string;
+    name: string;
+    version: string;
+    description: string;
+    author: string;
+    scope: ExtensionScope;
+    valid: boolean;
+    enabled: boolean;
+    trusted: boolean;
+    content_hash: string | null;
+    quarantined: boolean;
+    last_error: string | null;
+    permissions: string[];
+    requires_renderer: PreviewRenderer | null;
+    commands: ExtensionCommandDef[];
+    hooks: ExtensionHooksDef;
+    settings_schema: ExtensionSettingDef[];
+    settings_values: Record<string, unknown>;
+    dir_path: string | null;
+}
+
+export interface ExtensionScaffoldResult {
+    id: string;
+    dir_path: string;
+    entry_path: string;
+    manifest_path: string;
+}
+
+export interface ExtensionSourcePreview {
+    id: string;
+    name: string;
+    manifest: string;
+    entry_name: string;
+    entry_source: string;
+}
+
+export interface ExtensionInstallResult {
+    id: string;
+    name: string;
+    version: string;
+    scope: string;
+    dir_path: string;
+    entry_path: string;
+    manifest_path: string;
+    file_count: number;
+    replaced: boolean;
+}
+
+export interface TextEditEffect {
+    from: number;
+    to: number;
+    insert: string;
+}
+
+export interface ToastEffect {
+    level: 'info' | 'success' | 'warning' | 'error';
+    message: string;
+}
+
+export interface EditorEffectPayload {
+    edits: TextEditEffect[];
+    cursor: number | null;
+    toast: ToastEffect | null;
+    handled: boolean;
+}
+
+export interface ValidatedKeyframe {
+    offset?: number;
+    [prop: string]: string | number | undefined;
+}
+
+export interface AnimationTrack {
+    keyframes: ValidatedKeyframe[];
+    duration_ms: number;
+    delay_ms: number;
+    easing: string;
+    fill: FillMode;
+}
+
+export interface SlideTransitionSpec {
+    outgoing: AnimationTrack | null;
+    incoming: AnimationTrack | null;
+    morph_labels: string[];
+    morph_duration_ms: number;
+    morph_easing: string;
+}
+
+export type AnimationMode = 'enter' | 'emphasis' | 'exit';
+
+export interface ElementAnimationSpec {
+    target: string;
+    mode: AnimationMode;
+    track: AnimationTrack;
+}
+
+export interface SlideStepTarget {
+    target: string;
+    step: number;
+    mode: AnimationMode;
+}
+
+export interface SlidePlanEntry {
+    page: number;
+    notes: string | null;
+    steps: number;
+    hidden_initially: string[];
+    step_targets: SlideStepTarget[];
+    has_enter_animations: boolean;
+    transition_hint: string | null;
+}
+
+export interface PresentationPlan {
+    extension_id: string | null;
+    requires_svg: boolean;
+    slides: SlidePlanEntry[];
+    warnings?: string[];
+}
+
 // ─── Export configs ───────────────────────────────────────────────────────────
 
 export interface PdfExportConfig {

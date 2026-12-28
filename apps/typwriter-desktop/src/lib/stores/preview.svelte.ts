@@ -19,6 +19,7 @@ import type {
     CompileReason,
     DisplayInfo,
     PreviewHighlightRect,
+    PreviewRenderer,
     PreviewScrollTarget,
 } from '#lib/types.ts';
 import { logError, logPreview } from '#lib/logger.ts';
@@ -100,11 +101,16 @@ class PreviewStore {
     // layout: the main window must keep its normal pane while projecting.
     private _presenting = crossWindowState<boolean>('preview:presenting', false);
     private _blackout = crossWindowState<boolean>('preview:blackout', false);
+    private _rendererOverride = crossWindowState<PreviewRenderer | null>('preview:rendererOverride', null);
     rehearsalMode = $state(false);
     get presenting(): boolean { return this._presenting.value; }
     set presenting(v: boolean) { this._presenting.set(v); }
     get blackout(): boolean { return this._blackout.value; }
     set blackout(v: boolean) { this._blackout.set(v); }
+    get rendererOverride(): PreviewRenderer | null { return this._rendererOverride.value; }
+    set rendererOverride(v: PreviewRenderer | null) { this._rendererOverride.set(v); }
+    /** Active renderer: extension/presentation override takes precedence over user setting. */
+    effectiveRenderer = $derived<PreviewRenderer>(this._rendererOverride.value ?? settings.previewRenderer);
     get visiblePage(): number { return this._visiblePage.value; }
     set visiblePage(v: number) { this._visiblePage.set(v); }
     get totalPages(): number { return this._totalPages.value; }
@@ -335,6 +341,7 @@ class PreviewStore {
             this.rehearsalMode = false;
             this.presenting = false;
             this.blackout = false;
+            this.rendererOverride = null;
             this.paginated = this._paginatedBeforePresentation;
             this._restoreZoomAfterPresentation();
             return;
@@ -344,6 +351,7 @@ class PreviewStore {
         } else if (this.presenting) {
             this.presenting = false;
             this.blackout = false;
+            this.rendererOverride = null;
         }
     }
 
@@ -365,6 +373,7 @@ class PreviewStore {
             this.presenting = false;
             this.rehearsalMode = false;
             this.blackout = false;
+            this.rendererOverride = null;
             this.presentationDisplay = null;
             this.paginated = this._paginatedBeforePresentation;
             this._restoreZoomAfterPresentation();
@@ -397,6 +406,12 @@ class PreviewStore {
      *  `_zoomBeforePresentation` puts it back on exit. */
     applyPresentationScale(renderedWidthPx: number): void {
         if (!this.presentationMode || this._presentationScaleApplied) return;
+        // SVG is resolution-independent, so presentation mode stays sharp at
+        // any projector size without re-rasterizing bitmaps.
+        if (this.effectiveRenderer === 'svg') {
+            this._presentationScaleApplied = true;
+            return;
+        }
         const display = this.presentationDisplay;
         if (!display || renderedWidthPx <= 0 || this.zoom <= 0) return;
 
@@ -547,6 +562,8 @@ class PreviewStore {
             logError('preview: setZoom failed:', result.error);
             return;
         }
+        // SVG pages scale purely in CSS — no need to trigger a backend re-render.
+        if (this.effectiveRenderer === 'svg') return;
         triggerPreview('zoom').mapErr((err) =>
             logError('preview: triggerPreview after zoom failed:', err)
         );

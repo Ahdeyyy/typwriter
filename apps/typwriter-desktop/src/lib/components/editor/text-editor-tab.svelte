@@ -61,6 +61,8 @@
   } from "#lib/codemirror/focus-mode.ts";
   import { snippetCompletionSource } from "#lib/codemirror/snippet-completion.ts";
   import { snippets } from "#lib/stores/snippets.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
+  import { normalizeChord } from "#lib/keybindings/keys.ts";
   import {
     diagnosticsMatch,
     type DiagnosticMark,
@@ -420,7 +422,55 @@
     const bindings = Object.entries(commands).flatMap(([id, run]) =>
       keysFor(id).map((key) => ({ key, run })),
     );
+
+    // Extension default shortcuts — strictly non-hijacking: any chord already
+    // claimed by a built-in command or user override is skipped.
+    const claimed: Record<string, true> = {};
+    for (const b of bindings) {
+      if (b.key) claimed[b.key.toLowerCase()] = true;
+    }
+    for (const { ext, cmd } of extensions.commands) {
+      if (!cmd.default_shortcut) continue;
+      if (cmd.when === "typst-editor" && !isTypst) continue;
+      const chord = normalizeChord(cmd.default_shortcut);
+      if (!chord || claimed[chord.toLowerCase()]) continue;
+      claimed[chord.toLowerCase()] = true;
+      bindings.push({
+        key: chord,
+        run: (view) => {
+          void extensions.runCommand(ext.id, cmd.id, view);
+          return true;
+        },
+      });
+    }
+
     return keymap.of(bindings);
+  }
+
+  /** Intercept plain-text paste in `.typ` tabs when an active extension
+   *  declares `on_paste` (e.g. LaTeX math -> Typst auto-conversion). Falls
+   *  back to ordinary text insertion whenever no extension handles the paste. */
+  function extensionPasteHandler() {
+    return EditorView.domEventHandlers({
+      paste(event, view) {
+        if (!extensions.hasPasteHook) return false;
+        const dt = event.clipboardData;
+        if (!dt) return false;
+        if (dt.files && dt.files.length > 0) return false;
+        const plain = dt.getData("text/plain");
+        if (!plain) return false;
+        event.preventDefault();
+        void extensions.tryTransformPaste(view, plain).then((outcome) => {
+          if (outcome === "unhandled" && view.dom.isConnected) {
+            view.dispatch(
+              view.state.replaceSelection(plain),
+              { userEvent: "input.paste" },
+            );
+          }
+        });
+        return true;
+      },
+    });
   }
 
   function makeExtensions(tabId: string) {
@@ -473,7 +523,7 @@
       ...(isTypst ? [typstCommentDecorations, keymap.of(typstListKeymap)] : []),
       // Dropping an image imports it and writes `#image(…)` — Typst-only,
       // since that call means nothing in the other file types we open.
-      ...(isTypst ? [imageDrop()] : []),
+      ...(isTypst ? [imageDrop(), extensionPasteHandler()] : []),
       indentMarkersCompartment.of(indentMarkersExt()),
       // Custom Svelte search panel — provide an empty CM panel so the
       // search extension's state is initialized but its UI is suppressed.
@@ -1041,7 +1091,10 @@
       // Rebinding in the settings window broadcasts on `settings:changed`, so
       // this fires there too and the editor picks up new keys without a restart.
       compartment: keybindingsCompartment,
-      track: () => void settings.keybindings,
+      track: () => {
+        void settings.keybindings;
+        void extensions.commands;
+      },
       build: (tabId) => configurableKeymap(tabId),
     },
   ];

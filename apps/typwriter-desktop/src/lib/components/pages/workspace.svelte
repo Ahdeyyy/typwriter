@@ -13,6 +13,7 @@
   import { grammar } from "#lib/stores/grammar.svelte.ts";
   import { editor } from "#lib/stores/editor.svelte.ts";
   import { preview } from "#lib/stores/preview.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { vcs } from "#lib/stores/vcs.svelte.ts";
   import { workspace, basename } from "#lib/stores/workspace.svelte.ts";
@@ -133,11 +134,19 @@
       preview.poppedOut = false;
     });
 
+    attachPopoutCloseListener(popout);
+  }
+
+  function attachPopoutCloseListener(win: WebviewWindow) {
     popoutCloseUnlisten?.();
-    popout
+    win
       .onCloseRequested(() => {
         preview.poppedOut = false;
+        // The window that owned the presentation is going away; clear the
+        // shared flags or this window stays stuck presenting / in SVG mode.
         preview.presenting = false;
+        preview.blackout = false;
+        extensions.clearPresentationOverride();
         showPresenterView = false;
         popoutCloseUnlisten?.();
         popoutCloseUnlisten = null;
@@ -277,21 +286,7 @@
       .then((existing) => {
         if (!existing) return;
         preview.poppedOut = true;
-        existing
-          .onCloseRequested(() => {
-            preview.poppedOut = false;
-            // The window that owned the presentation is going away; clear the
-            // shared flag or this window's Present button stays stuck on
-            // "exit" with nothing left to exit.
-            preview.presenting = false;
-            showPresenterView = false;
-            popoutCloseUnlisten?.();
-            popoutCloseUnlisten = null;
-          })
-          .then((unlisten) => {
-            popoutCloseUnlisten = unlisten;
-          })
-          .catch((err) => logError("preview popout close listener failed:", err));
+        attachPopoutCloseListener(existing);
       })
       .catch((err) => logError("preview popout lookup failed:", err));
   });

@@ -16,10 +16,12 @@
     onAppModeChanged,
     onShowTutorialRequest,
     onSnippetsChanged,
+    onExtensionsChanged,
   } from "#lib/ipc/events.ts";
   import { ListenerScope } from "#lib/ipc/listener-scope.ts";
   import { grammar } from "#lib/stores/grammar.svelte.ts";
   import { snippets } from "#lib/stores/snippets.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { page } from "#lib/stores/page.svelte.ts";
   import { workspace } from "#lib/stores/workspace.svelte.ts";
   import { editor } from "#lib/stores/editor.svelte.ts";
@@ -187,6 +189,11 @@
     listeners.listen(onSnippetsChanged, (scope) => {
       void snippets.reloadScope(scope);
     }, (err) => logError("snippets sync listener failed:", err));
+
+    void extensions.refresh();
+    listeners.listen<void>(onExtensionsChanged, () => {
+      void extensions.refresh();
+    }, (err) => logError("extensions sync listener failed:", err));
 
     // Light/dark lives in mode-watcher, not the settings store, so it needs its
     // own replay. Apply locally only — re-emitting would ping-pong.

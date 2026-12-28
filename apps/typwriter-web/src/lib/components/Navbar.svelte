@@ -26,6 +26,12 @@
 				Features
 			</a>
 			<a
+				href={resolve('/docs/extensions')}
+				class="px-2 transition-colors duration-150 ease-[ease] hover:text-foreground"
+			>
+				Docs
+			</a>
+			<a
 				href={resolve('download')}
 				class="px-2 transition-colors duration-150 ease-[ease] hover:text-foreground">Download</a
 			>

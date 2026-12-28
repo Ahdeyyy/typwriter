@@ -6,6 +6,7 @@ pub mod bibliography;
 pub mod click;
 pub mod editor;
 pub mod export;
+pub mod extensions;
 pub mod format;
 pub mod grammar;
 pub mod init;

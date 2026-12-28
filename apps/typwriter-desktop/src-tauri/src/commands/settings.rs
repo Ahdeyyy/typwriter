@@ -64,6 +64,9 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     pub default_preview_zoom: f64,
     pub default_preview_visible: bool,
+    /// Preview rendering backend: `"png"` (rasterized bitmap) or `"svg"`
+    /// (resolution-independent vector, also used for presentation animations).
+    pub preview_renderer: String,
     /// Display to project onto in presentation mode, as an OS display id
     /// (`\\.\DISPLAY2`). `None` means auto — pick whichever display the main
     /// editor window isn't on. A pinned display that is no longer connected
@@ -132,6 +135,7 @@ impl Default for AppSettings {
             auto_check_updates: true,
             default_preview_zoom: 2.0,
             default_preview_visible: true,
+            preview_renderer: "png".to_string(),
             presentation_display: None,
             show_line_numbers: false,
             show_indentation_markers: true,

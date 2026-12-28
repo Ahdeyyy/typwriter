@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "svelte-sonner";
 
 import { preview } from "#lib/stores/preview.svelte.ts";
+import { extensions } from "#lib/stores/extensions.svelte.ts";
 import { editor } from "#lib/stores/editor.svelte.ts";
 import { settings } from "#lib/stores/settings.svelte.ts";
 import { workspace } from "#lib/stores/workspace.svelte.ts";
@@ -15,7 +16,7 @@ import {
   syncPreview,
   triggerPreview,
 } from "#lib/ipc/commands.ts";
-import type { DisplayInfo, PreviewScrollTarget } from "#lib/types.ts";
+import type { DisplayInfo, PreviewRenderer, PreviewScrollTarget } from "#lib/types.ts";
 import { emitPreviewSourceJump } from "#lib/ipc/events.ts";
 import { matchesCommand } from "#lib/keybindings/index.ts";
 import { logError, logPreview } from "#lib/logger.ts";
@@ -109,6 +110,8 @@ export class PreviewController {
 
   private pending = new Map<number, string>();
   private decodeAttempts = new Map<number, number>();
+  private lastRenderer: PreviewRenderer = preview.effectiveRenderer;
+  private lastDimsZoom = preview.zoom;
   private startupRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private startupRecoveryAttempts = 0;
 
@@ -279,10 +282,35 @@ export class PreviewController {
     }
   }
 
-  /** Natural dimensions for a committed fingerprint, if its decode
-   *  recorded them. Reactive via SvelteMap. */
+  /** Natural dimensions for a committed fingerprint under the active renderer,
+   *  if its decode recorded them. Reactive via SvelteMap. */
   dimsFor(fingerprint: string | null | undefined): { w: number; h: number } | undefined {
-    return fingerprint ? this.pageDims.get(fingerprint) : undefined;
+    if (!fingerprint) return undefined;
+    return this.pageDims.get(`${preview.effectiveRenderer}:${fingerprint}`);
+  }
+
+  /** Convert intrinsic SVG pixel dimensions (96 DPI = 4/3 px/pt) to CSS
+   *  display pixels matching PNG's `zoom` px/pt scale. */
+  private scaleSvgDims(dims: { w: number; h: number }): { w: number; h: number } {
+    const scale = 0.75 * preview.zoom;
+    return { w: Math.round(dims.w * scale), h: Math.round(dims.h * scale) };
+  }
+
+  /** Display box in CSS pixels for a committed fingerprint. PNG renders at
+   *  `zoom` px/pt directly; SVG's intrinsic `width="Wpt"` decodes at 96/72 px
+   *  per pt (`4/3`), so multiplying by `0.75 * preview.zoom` matches PNG size
+   *  pixel-for-pixel while scaling instantaneously with zero backend render.
+   *  Falls back to the alternate renderer's cached dimensions during a live
+   *  PNG <-> SVG switch so there is no layout flash before decode lands. */
+  displayDims(fingerprint: string | null | undefined): { w: number; h: number } | undefined {
+    if (!fingerprint) return undefined;
+    const active = preview.effectiveRenderer;
+    const exact = this.pageDims.get(`${active}:${fingerprint}`);
+    if (exact) return active === "svg" ? this.scaleSvgDims(exact) : exact;
+    const alt: PreviewRenderer = active === "svg" ? "png" : "svg";
+    const fallback = this.pageDims.get(`${alt}:${fingerprint}`);
+    if (!fallback) return undefined;
+    return alt === "svg" ? this.scaleSvgDims(fallback) : fallback;
   }
 
   /** Box to reserve for page `i` while it has no decoded image. Templates must
@@ -290,7 +318,19 @@ export class PreviewController {
    *  `max-w-full`, `h-auto`) so swapping between them never changes the page's
    *  height. */
   skeletonDims(i: number): { w: number; h: number } {
-    return this.dimsFor(preview.pages[i]) ?? this.lastDims ?? DEFAULT_PAGE_DIMS;
+    const exact = this.displayDims(preview.pages[i]);
+    if (exact) return exact;
+    if (this.lastDims) {
+      if (preview.effectiveRenderer === "svg" && this.lastDimsZoom > 0) {
+        const ratio = preview.zoom / this.lastDimsZoom;
+        return {
+          w: Math.round(this.lastDims.w * ratio),
+          h: Math.round(this.lastDims.h * ratio),
+        };
+      }
+      return this.lastDims;
+    }
+    return DEFAULT_PAGE_DIMS;
   }
 
   /** Whether page `i` is within `span` pages of the one on screen. Documents
@@ -367,9 +407,19 @@ export class PreviewController {
   /** Sync committed page buffer with `preview.pages` and decode incoming data. */
   syncPagesEffect() {
     const incoming = preview.pages;
+    const renderer = preview.effectiveRenderer;
     // Read unconditionally so scrolling re-runs the effect and slides the
     // windows along; the checks below only read it for long documents.
     void preview.visiblePage;
+
+    const rendererChanged = renderer !== this.lastRenderer;
+    if (rendererChanged) {
+      this.lastRenderer = renderer;
+      this.pending.clear();
+      this.decodeAttempts.clear();
+      this.renderedFingerprints.clear();
+      this.stuckTicks.clear();
+    }
 
     if (incoming.length === 0) {
       // Workspace cleared/switched: release accumulated fingerprint dimensions
@@ -413,29 +463,35 @@ export class PreviewController {
         if (untrack(() => this.committedPages[i]) !== fingerprint) this.releaseSlot(i);
         continue;
       }
-      if (fingerprint === untrack(() => this.committedPages[i])) continue;
+      if (!rendererChanged && fingerprint === untrack(() => this.committedPages[i])) continue;
       if (this.pending.get(i) === fingerprint) continue;
 
       this.decodeAttempts.delete(i);
-      this.attemptDecode(i, fingerprint, 0);
+      this.attemptDecode(i, fingerprint, 0, renderer);
     }
   }
 
-  private attemptDecode(idx: number, fingerprint: string, attempt: number) {
+  private attemptDecode(
+    idx: number,
+    fingerprint: string,
+    attempt: number,
+    renderer: PreviewRenderer = preview.effectiveRenderer,
+  ) {
     this.pending.set(idx, fingerprint);
     this.decodeAttempts.set(idx, attempt);
 
     const img = new Image();
-    img.src = buildPreviewUrl(fingerprint);
+    img.src = buildPreviewUrl(fingerprint, renderer);
     img
       .decode()
       .then(() => {
-        // Dimensions are keyed by fingerprint, so they're valid to record
-        // even if this decode lost the race for the slot.
+        // Dimensions are keyed by renderer + fingerprint, so they're valid to
+        // record even if this decode lost the race for the slot.
         const dims = { w: img.naturalWidth, h: img.naturalHeight };
-        this.pageDims.set(fingerprint, dims);
-        this.lastDims = dims;
-        if (this.pending.get(idx) !== fingerprint) return;
+        this.pageDims.set(`${renderer}:${fingerprint}`, dims);
+        this.lastDimsZoom = preview.zoom;
+        this.lastDims = renderer === "svg" ? this.scaleSvgDims(dims) : dims;
+        if (this.pending.get(idx) !== fingerprint || renderer !== preview.effectiveRenderer) return;
         this.pending.delete(idx);
         this.decodeAttempts.delete(idx);
         if (preview.pages[idx] === fingerprint) {
@@ -443,22 +499,22 @@ export class PreviewController {
           // showing the fixed-size skeleton placeholder, swapping in the real
           // image changes its height — shifting everything below it.
           const wasSkeleton = this.committedPages[idx] == null;
-          logPreview("decode:commit", { idx, wasSkeleton, attempt });
+          logPreview("decode:commit", { idx, wasSkeleton, attempt, renderer });
           this.committedPages[idx] = fingerprint;
         }
       })
       .catch((err) => {
-        if (this.pending.get(idx) !== fingerprint) return;
+        if (this.pending.get(idx) !== fingerprint || renderer !== preview.effectiveRenderer) return;
         const next = attempt + 1;
         if (next < DECODE_MAX_ATTEMPTS) {
           const delay = DECODE_RETRY_BASE_MS * Math.pow(2, attempt);
           console.warn(`preview: decode page ${idx} failed (attempt ${attempt + 1}), retrying in ${delay}ms`, err);
           setTimeout(() => {
-            if (preview.pages[idx] !== fingerprint) {
+            if (preview.pages[idx] !== fingerprint || renderer !== preview.effectiveRenderer) {
               this.pending.delete(idx);
               return;
             }
-            this.attemptDecode(idx, fingerprint, next);
+            this.attemptDecode(idx, fingerprint, next, renderer);
           }, delay);
           return;
         }
@@ -523,11 +579,14 @@ export class PreviewController {
       // landing y is right regardless of zoom or pane width; fall back to the
       // raw `zoom` only while the page is still a fixed-size skeleton.
       const img = pageEl.querySelector("img");
-      const naturalPx = target.y * preview.zoom;
+      const naturalPx =
+        preview.effectiveRenderer === "svg"
+          ? target.y * (4 / 3)
+          : target.y * preview.zoom;
       const yPx =
         img && img.naturalHeight > 0
           ? naturalPx * (img.clientHeight / img.naturalHeight)
-          : naturalPx;
+          : target.y * preview.zoom;
       const yAbs = pageEl.offsetTop + yPx;
 
       // Skip the scroll if the target is already comfortably on screen —
@@ -742,7 +801,7 @@ export class PreviewController {
     preview.togglePaginated();
   }
 
-  goToPage(idx: number) {
+  goToPage(idx: number, initialStep = 0) {
     if (preview.totalPages === 0) return;
     const clamped = Math.max(0, Math.min(preview.totalPages - 1, idx));
     // Stage 9: explicit user navigation (toolbar arrows / keyboard). Lets you
@@ -753,6 +812,11 @@ export class PreviewController {
     // explicit paging is the only signal for which way to lean.
     if (clamped !== this.visiblePage) {
       this.scrollDir = clamped > this.visiblePage ? 1 : -1;
+      // Publish the target `(page, step)` pair BEFORE updating `visiblePage`
+      // so PresentationStage in both windows ignores the step until `pageIndex`
+      // switches to `clamped`, then mounts directly at `initialStep` with zero
+      // flicker or spurious animations on the departing slide.
+      extensions.setSlidePosition(clamped, initialStep);
     }
     this.visiblePage = clamped;
     setVisiblePage(clamped);
@@ -767,11 +831,37 @@ export class PreviewController {
   }
 
   nextPage() {
-    this.goToPage(this.visiblePage + 1);
+    if (preview.presentationMode || preview.presenting) {
+      const entry = extensions.slideEntry(this.visiblePage);
+      const step = extensions.stepForPage(this.visiblePage);
+      if (entry && step < entry.steps) {
+        extensions.setSlidePosition(this.visiblePage, step + 1);
+        return;
+      }
+    }
+    this.goToPage(this.visiblePage + 1, 0);
   }
 
   prevPage() {
-    this.goToPage(this.visiblePage - 1);
+    if (preview.presentationMode || preview.presenting) {
+      const step = extensions.stepForPage(this.visiblePage);
+      if (step > 0) {
+        extensions.setSlidePosition(this.visiblePage, step - 1);
+        return;
+      }
+      const prevIdx = Math.max(0, this.visiblePage - 1);
+      if (prevIdx !== this.visiblePage) {
+        const prevEntry = extensions.slideEntry(prevIdx);
+        this.goToPage(prevIdx, prevEntry?.steps ?? 0);
+        return;
+      }
+    }
+    this.goToPage(this.visiblePage - 1, 0);
+  }
+
+  toggleRenderer() {
+    const next: PreviewRenderer = settings.previewRenderer === "svg" ? "png" : "svg";
+    settings.setPreviewRenderer(next);
   }
 
   openExport() {
@@ -937,14 +1027,21 @@ export class PreviewController {
     // Re-scale against the clicked image's own zoom bucket when it differs
     // from the active `preview.zoom` (e.g. clicking mid-zoom while old frames
     // are still on screen) so the backend's `x / pipeline.zoom` lands on the
-    // exact typst point.
-    const fp = this.committedPages[pageIndex];
-    const dash = fp ? fp.lastIndexOf("-") : -1;
-    const imgZoom = dash >= 0 ? Number(fp!.slice(dash + 1)) / 1000 : 0;
-    const zoomScale =
-      imgZoom > 0 && preview.zoom > 0 ? preview.zoom / imgZoom : 1;
-    const px = u * img.naturalWidth * zoomScale;
-    const py = v * img.naturalHeight * zoomScale;
+    // exact typst point. In SVG mode `naturalWidth` is `w_pt * 4/3`.
+    let px: number;
+    let py: number;
+    if (preview.effectiveRenderer === "svg") {
+      px = u * (img.naturalWidth * 0.75) * preview.zoom;
+      py = v * (img.naturalHeight * 0.75) * preview.zoom;
+    } else {
+      const fp = this.committedPages[pageIndex];
+      const dash = fp ? fp.lastIndexOf("-") : -1;
+      const imgZoom = dash >= 0 ? Number(fp!.slice(dash + 1)) / 1000 : 0;
+      const zoomScale =
+        imgZoom > 0 && preview.zoom > 0 ? preview.zoom / imgZoom : 1;
+      px = u * img.naturalWidth * zoomScale;
+      py = v * img.naturalHeight * zoomScale;
+    }
 
     const result = await jumpFromClick(pageIndex, px, py);
     if (result.isErr() || !result.value) return;
