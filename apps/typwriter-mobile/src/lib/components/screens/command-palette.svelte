@@ -15,14 +15,16 @@
   const results = $derived.by(() => {
     const q = query.trim().toLowerCase();
     const list = extensions.applicableCommands;
-    if (!q) return list;
+    if (!q) return list.slice(0, 60);
     const terms = q.split(/\s+/).filter(Boolean);
-    return list.filter(({ ext, cmd }) => {
-      const hay = [cmd.title, cmd.description ?? "", ext.name, ...cmd.keywords]
-        .join(" ")
-        .toLowerCase();
-      return terms.every((t) => hay.includes(t));
-    });
+    return list
+      .filter(({ ext, cmd }) => {
+        const hay = [cmd.title, cmd.description ?? "", ext.name, ...cmd.keywords]
+          .join(" ")
+          .toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      })
+      .slice(0, 60);
   });
 
   $effect(() => {

@@ -34,7 +34,8 @@ use self::world::{ExtensionSource, MAX_EXTENSION_FILE_BYTES};
 const STORE_FILE: &str = "app_data.json";
 const KEY_EXTENSION_PREFS: &str = "extensions.prefs";
 
-const TIMEOUT_PASSIVE_MS: u64 = 500;
+const TIMEOUT_PASSIVE_MS: u64 = 400;
+const PASTE_TOTAL_BUDGET_MS: u64 = 450;
 const TIMEOUT_COMMAND_MS: u64 = 2_500;
 const QUARANTINE_THRESHOLD: u32 = 3;
 
@@ -175,8 +176,38 @@ impl ExtensionManager {
             .name("ext-init".into())
             .spawn(move || {
                 let prefs = load_prefs(&mgr.app_handle);
+                let has_prefs = !prefs.enabled.is_empty()
+                    || !prefs.trusted_workspace_hashes.is_empty()
+                    || !prefs.settings.is_empty();
                 *mgr.prefs.write() = prefs;
-                mgr.reload_inner(true);
+
+                let user_exts = mgr
+                    .user_extensions_dir()
+                    .ok()
+                    .filter(|d| d.is_dir())
+                    .map(|d| scan_directory(&d, ExtensionScope::User, None))
+                    .unwrap_or_default();
+
+                if !user_exts.is_empty() {
+                    let mut exts = mgr.extensions.write();
+                    let user_ids: std::collections::HashSet<&str> =
+                        user_exts.iter().map(|e| e.manifest.id.as_str()).collect();
+                    exts.retain(|e| {
+                        e.scope != ExtensionScope::User
+                            && !(e.scope == ExtensionScope::Builtin
+                                && user_ids.contains(e.manifest.id.as_str()))
+                    });
+                    exts.extend(user_exts);
+                    exts.sort_by(|a, b| {
+                        scope_rank(a.scope)
+                            .cmp(&scope_rank(b.scope))
+                            .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+                    });
+                    drop(exts);
+                    let _ = mgr.app_handle.emit("extensions:changed", ());
+                } else if has_prefs {
+                    let _ = mgr.app_handle.emit("extensions:changed", ());
+                }
             })
             .ok();
     }
@@ -192,12 +223,50 @@ impl ExtensionManager {
     }
 
     /// Update the active workspace root (pass `None` for standalone or closed
-    /// sessions) and rescan extensions while preserving quarantine state on
-    /// built-in and user extensions.
+    /// sessions) and rescan only workspace extensions, preserving already-loaded
+    /// built-in and user extensions (along with their cached modules and
+    /// quarantine state).
     pub fn set_workspace_root(&self, root: Option<PathBuf>) {
         let canon = root.map(|r| dunce::canonicalize(&r).unwrap_or(r));
-        *self.workspace_root.write() = canon;
-        self.reload_inner(false);
+        *self.workspace_root.write() = canon.clone();
+
+        let ws_exts = match canon {
+            Some(ref r) => {
+                let ws_dir = r.join(".typwriter").join("extensions");
+                if ws_dir.is_dir() {
+                    let ws_tag = normalize_workspace_tag(r);
+                    scan_directory(&ws_dir, ExtensionScope::Workspace, Some(&ws_tag))
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+
+        {
+            let mut exts = self.extensions.write();
+            let had_ws = exts.iter().any(|e| e.scope == ExtensionScope::Workspace);
+            if !had_ws && ws_exts.is_empty() {
+                return;
+            }
+            exts.retain(|e| e.scope != ExtensionScope::Workspace);
+            if !ws_exts.is_empty() {
+                let ws_ids: std::collections::HashSet<&str> =
+                    ws_exts.iter().map(|e| e.manifest.id.as_str()).collect();
+                exts.retain(|e| !ws_ids.contains(e.manifest.id.as_str()));
+                exts.extend(ws_exts);
+            } else {
+                drop(exts);
+                self.reload_inner(false);
+                return;
+            }
+            exts.sort_by(|a, b| {
+                scope_rank(a.scope)
+                    .cmp(&scope_rank(b.scope))
+                    .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+            });
+        }
+        let _ = self.app_handle.emit("extensions:changed", ());
     }
 
     /// Explicit user reload: rescan `builtin`, `user`, and `workspace`
@@ -642,9 +711,15 @@ impl ExtensionManager {
         };
 
         let sel_range = extract_selection_range(&ctx);
+        let started = std::time::Instant::now();
         let mut ctx = Some(ctx);
         let mut iter = candidates.into_iter().peekable();
         while let Some(cand) = iter.next() {
+            let remaining =
+                PASTE_TOTAL_BUDGET_MS.saturating_sub(started.elapsed().as_millis() as u64);
+            if remaining < 25 {
+                break;
+            }
             let mut arg = if iter.peek().is_some() {
                 ctx.as_ref().cloned().unwrap_or(JsonValue::Null)
             } else {
@@ -657,7 +732,7 @@ impl ExtensionManager {
                 cand.entry,
                 cand.handler,
                 vec![arg],
-                TIMEOUT_PASSIVE_MS,
+                TIMEOUT_PASSIVE_MS.min(remaining),
             ) {
                 Ok(raw) => match validate_editor_effect_with_selection(&raw, sel_range) {
                     Ok(eff) if eff.handled && !eff.edits.is_empty() => return Ok(eff),
@@ -873,7 +948,7 @@ fn scan_directory(
                 ),
             },
             ExtensionScope::User | ExtensionScope::Builtin => {
-                (ExtensionSource::Directory(ext_dir.clone()), None, None)
+                (ExtensionSource::from_directory(ext_dir.clone()), None, None)
             }
         };
 

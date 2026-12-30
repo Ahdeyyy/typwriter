@@ -155,15 +155,26 @@ fn load_or_eval_module(
     source: ExtensionSource,
     entry: &str,
 ) -> Result<(Arc<ExtensionWorld>, Module), RuntimeError> {
-    if let ExtensionSource::Memory(ref bundle) = source {
-        if let Some(cached) = bundle.cached_module(entry) {
-            return Ok(cached);
+    match &source {
+        ExtensionSource::Memory(bundle) => {
+            if let Some(cached) = bundle.cached_module(entry) {
+                return Ok(cached);
+            }
+        }
+        ExtensionSource::Directory(bundle) => {
+            if let Some(cached) = bundle.cached_module(entry) {
+                return Ok(cached);
+            }
         }
     }
 
-    let bundle_ref = match &source {
+    let mem_ref = match &source {
         ExtensionSource::Memory(b) => Some(Arc::clone(b)),
         ExtensionSource::Directory(_) => None,
+    };
+    let dir_ref = match &source {
+        ExtensionSource::Directory(b) => Some(Arc::clone(b)),
+        ExtensionSource::Memory(_) => None,
     };
 
     let world = Arc::new(ExtensionWorld::new(source, entry).map_err(RuntimeError::World)?);
@@ -185,8 +196,11 @@ fn load_or_eval_module(
     )
     .map_err(|diags| RuntimeError::Eval(format_diagnostics(&world, &diags)))?;
 
-    if let Some(bundle) = bundle_ref {
+    if let Some(bundle) = mem_ref {
         bundle.store_module(entry.to_string(), Arc::clone(&world), module.clone());
+    } else if let Some(bundle) = dir_ref {
+        let stamps = world.read_stamps();
+        bundle.store_module(entry.to_string(), Arc::clone(&world), module.clone(), stamps);
     }
 
     Ok((world, module))

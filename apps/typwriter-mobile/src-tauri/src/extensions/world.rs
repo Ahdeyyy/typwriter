@@ -11,9 +11,10 @@
 //! - **Zero font scanning:** Shares a single static empty `FontStore` so
 //!   evaluation never waits on system font discovery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::SystemTime;
 
 use chrono::Datelike;
 use parking_lot::Mutex;
@@ -84,6 +85,15 @@ fn strip_binding_from_module(module: &Module, forbidden: &str) -> Module {
     out
 }
 
+/// Maximum number of user-installed (`Directory`) extension modules kept in RAM
+/// simultaneously so installing many extensions never grows memory unboundedly.
+const MAX_CACHED_DIR_MODULES: usize = 8;
+
+/// Tracks the most recently cached directory bundles so we can evict the oldest
+/// cached `Module` when `MAX_CACHED_DIR_MODULES` is exceeded.
+static DIR_CACHE_RING: LazyLock<Mutex<VecDeque<Weak<DirectoryBundle>>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
 /// Backing storage for an extension's files.
 #[derive(Clone, Debug)]
 pub enum ExtensionSource {
@@ -92,9 +102,79 @@ pub enum ExtensionSource {
     /// prevent post-trust TOCTOU disk mutation). Caches its evaluated Typst
     /// module lazily across invocations.
     Memory(Arc<MemoryBundle>),
-    /// Canonicalized directory on disk (user-installed extensions). Re-read on
-    /// each call so edits to user scripts take effect without reloading.
-    Directory(PathBuf),
+    /// Directory on disk (user-installed extensions). Caches its evaluated
+    /// Typst module keyed by `(path, mtime, len)` of every read file, bounded
+    /// globally to `MAX_CACHED_DIR_MODULES`, so edits take effect immediately
+    /// while warm calls stay sub-millisecond.
+    Directory(Arc<DirectoryBundle>),
+}
+
+#[derive(Debug)]
+struct CachedDirModule {
+    entry: String,
+    world: Arc<ExtensionWorld>,
+    module: Module,
+    stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
+}
+
+#[derive(Debug)]
+pub struct DirectoryBundle {
+    dir: PathBuf,
+    cached_module: Mutex<Option<CachedDirModule>>,
+}
+
+impl DirectoryBundle {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn cached_module(&self, entry: &str) -> Option<(Arc<ExtensionWorld>, Module)> {
+        let mut guard = self.cached_module.lock();
+        let cached = guard.as_ref()?;
+        if cached.entry != entry {
+            return None;
+        }
+        let fresh = !cached.stamps.is_empty()
+            && cached.stamps.iter().all(|(path, mtime, len)| {
+                std::fs::metadata(path)
+                    .ok()
+                    .is_some_and(|m| m.modified().ok() == *mtime && m.len() == *len)
+            });
+        if fresh {
+            Some((Arc::clone(&cached.world), cached.module.clone()))
+        } else {
+            *guard = None;
+            None
+        }
+    }
+
+    pub(crate) fn store_module(
+        self: &Arc<Self>,
+        entry: String,
+        world: Arc<ExtensionWorld>,
+        module: Module,
+        stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    ) {
+        if stamps.is_empty() {
+            return;
+        }
+        *self.cached_module.lock() = Some(CachedDirModule {
+            entry,
+            world,
+            module,
+            stamps,
+        });
+
+        let mut ring = DIR_CACHE_RING.lock();
+        // Drop dead or duplicate entries for this bundle before pushing to back.
+        ring.retain(|w| w.upgrade().is_some_and(|b| !Arc::ptr_eq(&b, self)));
+        ring.push_back(Arc::downgrade(self));
+        while ring.len() > MAX_CACHED_DIR_MODULES {
+            if let Some(oldest) = ring.pop_front().and_then(|w| w.upgrade()) {
+                *oldest.cached_module.lock() = None;
+            }
+        }
+    }
 }
 
 /// Immutable in-memory extension bundle with a lazy evaluated-module cache.
@@ -150,6 +230,13 @@ impl ExtensionSource {
             cached_module: Mutex::new(None),
         }))
     }
+
+    pub fn from_directory(dir: PathBuf) -> Self {
+        Self::Directory(Arc::new(DirectoryBundle {
+            dir,
+            cached_module: Mutex::new(None),
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -164,6 +251,7 @@ pub struct ExtensionWorld {
     main_id: FileId,
     sources: Mutex<HashMap<FileId, Source>>,
     files: Mutex<HashMap<FileId, Bytes>>,
+    read_stamps: Mutex<Vec<(PathBuf, Option<SystemTime>, u64)>>,
 }
 
 fn map_io_err(path: PathBuf, err: std::io::Error) -> FileError {
@@ -185,8 +273,9 @@ impl ExtensionWorld {
         // below cannot be defeated by symlinks or `..` segments.
         let world_store = match source_store {
             ExtensionSource::Memory(bundle) => WorldStore::Memory(Arc::clone(bundle.files())),
-            ExtensionSource::Directory(dir) => {
-                let canon = dunce::canonicalize(&dir).map_err(|e| {
+            ExtensionSource::Directory(bundle) => {
+                let dir = bundle.dir();
+                let canon = dunce::canonicalize(dir).map_err(|e| {
                     format!("failed to canonicalize extension dir {dir:?}: {e}")
                 })?;
                 WorldStore::Directory(canon)
@@ -198,7 +287,12 @@ impl ExtensionWorld {
             main_id,
             sources: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
+            read_stamps: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn read_stamps(&self) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
+        self.read_stamps.lock().clone()
     }
 
     pub fn main_source(&self) -> FileResult<Source> {
@@ -245,7 +339,10 @@ impl ExtensionWorld {
                 if !meta.is_file() || meta.len() > MAX_EXTENSION_FILE_BYTES as u64 {
                     return Err(FileError::AccessDenied);
                 }
-                let raw = std::fs::read(&canon).map_err(|e| map_io_err(canon, e))?;
+                let raw = std::fs::read(&canon).map_err(|e| map_io_err(canon.clone(), e))?;
+                self.read_stamps
+                    .lock()
+                    .push((canon, meta.modified().ok(), meta.len()));
                 Bytes::new(raw)
             }
         };
@@ -407,5 +504,35 @@ mod tests {
             1_000,
         )
         .is_err());
+    }
+
+    #[test]
+    fn directory_module_cache_hits_and_invalidates_on_edit() {
+        let tmp = std::env::temp_dir().join(format!(
+            "typwriter-ext-dircache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("main.typ");
+        std::fs::write(&entry, "#let run() = \"v1\"").unwrap();
+
+        let src = ExtensionSource::from_directory(tmp.clone());
+        let r1 = invoke_typst_function(src.clone(), "main.typ".into(), "run".into(), vec![], 1_000)
+            .expect("first eval");
+        assert_eq!(r1, serde_json::json!("v1"));
+
+        // Second call uses cached module
+        let r2 = invoke_typst_function(src.clone(), "main.typ".into(), "run".into(), vec![], 1_000)
+            .expect("cached eval");
+        assert_eq!(r2, serde_json::json!("v1"));
+
+        // Editing the file changes length (and mtime), invalidating cache immediately
+        std::fs::write(&entry, "#let run() = \"v2-updated\"").unwrap();
+        let r3 = invoke_typst_function(src, "main.typ".into(), "run".into(), vec![], 1_000)
+            .expect("re-eval after edit");
+        assert_eq!(r3, serde_json::json!("v2-updated"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

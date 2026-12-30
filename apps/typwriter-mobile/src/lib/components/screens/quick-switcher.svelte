@@ -21,14 +21,16 @@
   const commandResults = $derived.by(() => {
     if (!commandMode) return [];
     const list = extensions.applicableCommands;
-    if (!commandQuery) return list;
+    if (!commandQuery) return list.slice(0, 60);
     const terms = commandQuery.split(/\s+/).filter(Boolean);
-    return list.filter(({ ext, cmd }) => {
-      const hay = [cmd.title, cmd.description ?? "", ext.name, ...cmd.keywords]
-        .join(" ")
-        .toLowerCase();
-      return terms.every((t) => hay.includes(t));
-    });
+    return list
+      .filter(({ ext, cmd }) => {
+        const hay = [cmd.title, cmd.description ?? "", ext.name, ...cmd.keywords]
+          .join(" ")
+          .toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      })
+      .slice(0, 60);
   });
 
   const entries = $derived(flattenFiles(workspace.tree));
