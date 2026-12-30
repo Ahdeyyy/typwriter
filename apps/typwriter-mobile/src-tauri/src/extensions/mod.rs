@@ -365,8 +365,7 @@ impl ExtensionManager {
         let exts = self.extensions.read();
         exts.iter()
             .map(|e| {
-                let enabled = e.valid
-                    && prefs.enabled.get(&e.manifest.id).copied().unwrap_or(true);
+                let enabled = is_enabled(e, &prefs);
                 let trusted = is_trusted(e, &prefs);
                 let settings_values = e
                     .manifest
@@ -829,12 +828,24 @@ fn is_trusted(ext: &LoadedExtension, prefs: &PersistedExtensionPrefs) -> bool {
     }
 }
 
+/// Built-in extensions start disabled so upgrading users opt in explicitly;
+/// user-installed and workspace extensions default to enabled (workspace
+/// extensions remain gated on explicit Trust).
+fn default_enabled(scope: ExtensionScope) -> bool {
+    scope != ExtensionScope::Builtin
+}
+
+fn is_enabled(ext: &LoadedExtension, prefs: &PersistedExtensionPrefs) -> bool {
+    ext.valid
+        && prefs
+            .enabled
+            .get(&ext.manifest.id)
+            .copied()
+            .unwrap_or_else(|| default_enabled(ext.scope))
+}
+
 fn is_active(ext: &LoadedExtension, prefs: &PersistedExtensionPrefs) -> bool {
-    if !ext.valid {
-        return false;
-    }
-    let enabled = prefs.enabled.get(&ext.manifest.id).copied().unwrap_or(true);
-    enabled && is_trusted(ext, prefs) && !ext.quarantined
+    is_enabled(ext, prefs) && is_trusted(ext, prefs) && !ext.quarantined
 }
 
 fn inject_settings(target: &mut JsonValue, settings: &HashMap<String, JsonValue>) {
