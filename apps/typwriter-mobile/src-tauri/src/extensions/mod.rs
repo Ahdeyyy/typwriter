@@ -1,0 +1,990 @@
+//! Typst-scripted document extension manager for mobile (discovery, Workspace
+//! Trust, enablement, settings, circuit-breaker quarantine, GitHub install,
+//! uninstall, and command/paste hook dispatch).
+
+pub mod builtins;
+pub mod effects;
+pub mod github;
+pub mod manifest;
+pub mod runtime;
+pub mod world;
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use log::{info, warn};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_store::StoreExt;
+
+use self::builtins::{builtin_extensions, builtin_raw_source};
+use self::effects::{validate_editor_effect_with_selection, EditorEffectPayload};
+use self::github::{install_from_github as download_and_install_github, ExtensionInstallResult};
+use self::manifest::{
+    ExtensionCommandDef, ExtensionHooksDef, ExtensionManifest, ExtensionSettingDef,
+};
+use self::runtime::{invoke_typst_function, RuntimeError};
+use self::world::{ExtensionSource, MAX_EXTENSION_FILE_BYTES};
+
+const STORE_FILE: &str = "app_data.json";
+const KEY_EXTENSION_PREFS: &str = "extensions.prefs";
+
+const TIMEOUT_PASSIVE_MS: u64 = 500;
+const TIMEOUT_COMMAND_MS: u64 = 2_500;
+const QUARANTINE_THRESHOLD: u32 = 3;
+
+/// Caps for snapshotting and hashing workspace extensions so an untrusted
+/// repository cannot hang workspace open or exhaust memory.
+const MAX_SNAPSHOT_FILES: usize = 256;
+const MAX_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SCAN_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionScope {
+    Builtin,
+    User,
+    Workspace,
+}
+
+fn scope_rank(scope: ExtensionScope) -> u8 {
+    match scope {
+        ExtensionScope::Builtin => 0,
+        ExtensionScope::User => 1,
+        ExtensionScope::Workspace => 2,
+    }
+}
+
+/// Public DTO returned to the frontend for every discovered extension
+/// (including folders with invalid `extension.toml` manifests so authors get
+/// immediate diagnostics in Settings instead of silent omission).
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtensionInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    pub scope: ExtensionScope,
+    pub valid: bool,
+    pub enabled: bool,
+    /// Always `true` for `builtin` and `user` extensions; workspace extensions
+    /// require explicit user trust at their current SHA-256 content hash.
+    pub trusted: bool,
+    pub content_hash: Option<String>,
+    pub quarantined: bool,
+    pub last_error: Option<String>,
+    pub permissions: Vec<String>,
+    pub requires_renderer: Option<String>,
+    pub commands: Vec<ExtensionCommandDef>,
+    pub hooks: ExtensionHooksDef,
+    pub settings_schema: Vec<ExtensionSettingDef>,
+    pub settings_values: HashMap<String, JsonValue>,
+    pub dir_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtensionSourcePreview {
+    pub id: String,
+    pub name: String,
+    pub manifest: String,
+    pub entry_name: String,
+    pub entry_source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedExtensionPrefs {
+    /// Explicit enable/disable overrides keyed by extension id.
+    #[serde(default)]
+    enabled: HashMap<String, bool>,
+    /// Trusted workspace extension hashes keyed by `"<canonical_workspace>::<ext_id>"`.
+    #[serde(default)]
+    trusted_workspace_hashes: HashMap<String, String>,
+    /// Per-extension setting overrides keyed by `ext_id -> (setting_key -> value)`.
+    #[serde(default)]
+    settings: HashMap<String, HashMap<String, JsonValue>>,
+}
+
+struct LoadedExtension {
+    manifest: ExtensionManifest,
+    scope: ExtensionScope,
+    valid: bool,
+    source: ExtensionSource,
+    dir_path: Option<PathBuf>,
+    content_hash: Option<String>,
+    workspace_key: Option<String>,
+    consecutive_timeouts: u32,
+    quarantined: bool,
+    last_error: Option<String>,
+}
+
+struct PasteCandidate {
+    id: String,
+    source: ExtensionSource,
+    entry: String,
+    handler: String,
+    settings: HashMap<String, JsonValue>,
+}
+
+pub struct ExtensionManager {
+    app_handle: AppHandle,
+    workspace_root: RwLock<Option<PathBuf>>,
+    extensions: RwLock<Vec<LoadedExtension>>,
+    prefs: RwLock<PersistedExtensionPrefs>,
+}
+
+impl ExtensionManager {
+    /// Construct the manager with built-in extensions loaded immediately in
+    /// memory (zero filesystem IO on the main thread). Call
+    /// [`Self::load_in_background`] during Tauri setup to load persisted prefs
+    /// and scan user-installed extensions off the main thread.
+    pub fn new(app_handle: AppHandle) -> Self {
+        let builtins = builtin_extensions()
+            .into_iter()
+            .map(|b| LoadedExtension {
+                manifest: b.manifest,
+                scope: ExtensionScope::Builtin,
+                valid: true,
+                source: b.source,
+                dir_path: None,
+                content_hash: None,
+                workspace_key: None,
+                consecutive_timeouts: 0,
+                quarantined: false,
+                last_error: None,
+            })
+            .collect();
+        Self {
+            app_handle,
+            workspace_root: RwLock::new(None),
+            extensions: RwLock::new(builtins),
+            prefs: RwLock::new(PersistedExtensionPrefs::default()),
+        }
+    }
+
+    /// Hydrate persisted extension preferences and scan user-installed
+    /// extensions on a background thread so Android startup never stalls.
+    pub fn load_in_background(self: &Arc<Self>) {
+        let mgr = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("ext-init".into())
+            .spawn(move || {
+                let prefs = load_prefs(&mgr.app_handle);
+                *mgr.prefs.write() = prefs;
+                mgr.reload_inner(true);
+            })
+            .ok();
+    }
+
+    pub fn user_extensions_dir(&self) -> Result<PathBuf, String> {
+        let dir = self
+            .app_handle
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("cannot resolve app data dir: {e}"))?
+            .join("extensions");
+        Ok(dir)
+    }
+
+    /// Update the active workspace root (pass `None` for standalone or closed
+    /// sessions) and rescan extensions while preserving quarantine state on
+    /// built-in and user extensions.
+    pub fn set_workspace_root(&self, root: Option<PathBuf>) {
+        let canon = root.map(|r| dunce::canonicalize(&r).unwrap_or(r));
+        *self.workspace_root.write() = canon;
+        self.reload_inner(false);
+    }
+
+    /// Explicit user reload: rescan `builtin`, `user`, and `workspace`
+    /// extensions and clear quarantine so the user can retry fixed extensions.
+    pub fn reload(&self) {
+        self.reload_inner(true);
+    }
+
+    fn reload_inner(&self, clear_quarantine: bool) {
+        let prev_quarantine: HashMap<(ExtensionScope, String), (u32, bool, Option<String>)> =
+            if clear_quarantine {
+                HashMap::new()
+            } else {
+                self.extensions
+                    .read()
+                    .iter()
+                    .filter(|e| e.scope != ExtensionScope::Workspace && e.quarantined)
+                    .map(|e| {
+                        (
+                            (e.scope, e.manifest.id.clone()),
+                            (e.consecutive_timeouts, e.quarantined, e.last_error.clone()),
+                        )
+                    })
+                    .collect()
+            };
+
+        let mut by_id: HashMap<String, LoadedExtension> = HashMap::new();
+
+        // 1. Built-in Typst extensions.
+        for b in builtin_extensions() {
+            let id = b.manifest.id.clone();
+            by_id.insert(
+                id,
+                LoadedExtension {
+                    manifest: b.manifest,
+                    scope: ExtensionScope::Builtin,
+                    valid: true,
+                    source: b.source,
+                    dir_path: None,
+                    content_hash: None,
+                    workspace_key: None,
+                    consecutive_timeouts: 0,
+                    quarantined: false,
+                    last_error: None,
+                },
+            );
+        }
+
+        // 2. User-installed extensions (`<app_data_dir>/extensions/<id>/`).
+        if let Ok(user_dir) = self.user_extensions_dir() {
+            for ext in scan_directory(&user_dir, ExtensionScope::User, None) {
+                by_id.insert(ext.manifest.id.clone(), ext);
+            }
+        }
+
+        // 3. Workspace extensions (`<workspace>/.typwriter/extensions/<id>/`).
+        if let Some(root) = self.workspace_root.read().clone() {
+            let ws_dir = root.join(".typwriter").join("extensions");
+            let ws_tag = normalize_workspace_tag(&root);
+            for ext in scan_directory(&ws_dir, ExtensionScope::Workspace, Some(&ws_tag)) {
+                by_id.insert(ext.manifest.id.clone(), ext);
+            }
+        }
+
+        let mut loaded: Vec<LoadedExtension> = by_id.into_values().collect();
+        if !prev_quarantine.is_empty() {
+            for ext in &mut loaded {
+                if ext.scope == ExtensionScope::Workspace {
+                    continue;
+                }
+                if let Some((timeouts, quarantined, last_err)) =
+                    prev_quarantine.get(&(ext.scope, ext.manifest.id.clone()))
+                {
+                    ext.consecutive_timeouts = *timeouts;
+                    ext.quarantined = *quarantined;
+                    if ext.last_error.is_none() {
+                        ext.last_error = last_err.clone();
+                    }
+                }
+            }
+        }
+
+        loaded.sort_by(|a, b| {
+            scope_rank(a.scope)
+                .cmp(&scope_rank(b.scope))
+                .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+        });
+
+        info!("extensions: loaded {} extension(s)", loaded.len());
+        *self.extensions.write() = loaded;
+        let _ = self.app_handle.emit("extensions:changed", ());
+    }
+
+    pub fn list(&self) -> Vec<ExtensionInfo> {
+        let prefs = self.prefs.read();
+        let exts = self.extensions.read();
+        exts.iter()
+            .map(|e| {
+                let enabled = e.valid
+                    && prefs.enabled.get(&e.manifest.id).copied().unwrap_or(true);
+                let trusted = is_trusted(e, &prefs);
+                let settings_values = e
+                    .manifest
+                    .resolve_settings(prefs.settings.get(&e.manifest.id));
+                ExtensionInfo {
+                    id: e.manifest.id.clone(),
+                    name: e.manifest.name.clone(),
+                    version: e.manifest.version.clone(),
+                    description: e.manifest.description.clone(),
+                    author: e.manifest.author.clone(),
+                    scope: e.scope,
+                    valid: e.valid,
+                    enabled,
+                    trusted,
+                    content_hash: e.content_hash.clone(),
+                    quarantined: e.quarantined,
+                    last_error: e.last_error.clone(),
+                    permissions: e.manifest.permissions.clone(),
+                    requires_renderer: e.manifest.requires_renderer.clone(),
+                    commands: e.manifest.commands.clone(),
+                    hooks: e.manifest.hooks.clone(),
+                    settings_schema: e.manifest.settings.clone(),
+                    settings_values,
+                    dir_path: e.dir_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                }
+            })
+            .collect()
+    }
+
+    pub fn set_setting(&self, id: &str, key: &str, value: JsonValue) -> Result<(), String> {
+        let validated = {
+            let exts = self.extensions.read();
+            let ext = exts
+                .iter()
+                .find(|e| e.manifest.id == id && e.valid)
+                .ok_or_else(|| format!("extension {id:?} not found"))?;
+            ext.manifest.validate_setting(key, &value)?
+        };
+        {
+            let mut prefs = self.prefs.write();
+            prefs
+                .settings
+                .entry(id.to_string())
+                .or_default()
+                .insert(key.to_string(), validated);
+            save_prefs(&self.app_handle, &prefs);
+        }
+        let _ = self.app_handle.emit("extensions:changed", ());
+        Ok(())
+    }
+
+    pub fn reset_settings(&self, id: &str) -> Result<(), String> {
+        {
+            let exts = self.extensions.read();
+            if !exts.iter().any(|e| e.manifest.id == id && e.valid) {
+                return Err(format!("extension {id:?} not found"));
+            }
+        }
+        {
+            let mut prefs = self.prefs.write();
+            prefs.settings.remove(id);
+            save_prefs(&self.app_handle, &prefs);
+        }
+        let _ = self.app_handle.emit("extensions:changed", ());
+        Ok(())
+    }
+
+    /// Download, validate, and install an extension from a GitHub URL into the
+    /// user (global) or active workspace extensions directory, then reload.
+    pub fn install_from_github(
+        &self,
+        url: &str,
+        scope: &str,
+        replace: bool,
+    ) -> Result<ExtensionInstallResult, String> {
+        let normalized_scope = if scope == "workspace" {
+            "workspace"
+        } else {
+            "user"
+        };
+        let base_dir = match normalized_scope {
+            "workspace" => {
+                let root = self
+                    .workspace_root
+                    .read()
+                    .clone()
+                    .ok_or_else(|| "no workspace is open".to_string())?;
+                root.join(".typwriter").join("extensions")
+            }
+            _ => self.user_extensions_dir()?,
+        };
+        let result = download_and_install_github(url, &base_dir, normalized_scope, replace)?;
+        self.reload();
+        Ok(result)
+    }
+
+    /// Remove an installed user or workspace extension from disk and reload.
+    pub fn uninstall(&self, id: &str) -> Result<(), String> {
+        let (scope, dir_path) = {
+            let exts = self.extensions.read();
+            let ext = exts
+                .iter()
+                .find(|e| e.manifest.id == id)
+                .ok_or_else(|| format!("extension {id:?} not found"))?;
+            if ext.scope == ExtensionScope::Builtin {
+                return Err("built-in extensions cannot be uninstalled; disable them instead".into());
+            }
+            let dir = ext
+                .dir_path
+                .clone()
+                .ok_or_else(|| "extension has no directory on disk".to_string())?;
+            (ext.scope, dir)
+        };
+
+        // Safety check: ensure `dir_path` is strictly inside the expected base dir.
+        let allowed_base = match scope {
+            ExtensionScope::User => self.user_extensions_dir()?,
+            ExtensionScope::Workspace => self
+                .workspace_root
+                .read()
+                .clone()
+                .ok_or_else(|| "no workspace is open".to_string())?
+                .join(".typwriter")
+                .join("extensions"),
+            ExtensionScope::Builtin => unreachable!(),
+        };
+        let canon_base = dunce::canonicalize(&allowed_base)
+            .map_err(|e| format!("failed to resolve extensions folder: {e}"))?;
+        let canon_target = dunce::canonicalize(&dir_path)
+            .map_err(|e| format!("failed to resolve extension folder: {e}"))?;
+        if !canon_target.starts_with(&canon_base) || canon_target == canon_base {
+            return Err("refusing to remove path outside extensions directory".into());
+        }
+
+        std::fs::remove_dir_all(&canon_target)
+            .map_err(|e| format!("failed to remove extension folder: {e}"))?;
+
+        self.reload();
+        Ok(())
+    }
+
+    /// Return the raw `extension.toml` and entry Typst source for any extension.
+    pub fn get_source(&self, id: &str) -> Result<ExtensionSourcePreview, String> {
+        if let Some((manifest, entry_name, entry_source)) = builtin_raw_source(id) {
+            let exts = self.extensions.read();
+            let is_builtin_active = exts
+                .iter()
+                .find(|e| e.manifest.id == id)
+                .is_none_or(|e| e.scope == ExtensionScope::Builtin);
+            if is_builtin_active {
+                let name = exts
+                    .iter()
+                    .find(|e| e.manifest.id == id)
+                    .map(|e| e.manifest.name.clone())
+                    .unwrap_or_else(|| id.to_string());
+                return Ok(ExtensionSourcePreview {
+                    id: id.to_string(),
+                    name,
+                    manifest: manifest.trim().to_string(),
+                    entry_name: entry_name.to_string(),
+                    entry_source: entry_source.to_string(),
+                });
+            }
+        }
+        let (name, dir_path, entry_name) = {
+            let exts = self.extensions.read();
+            let ext = exts
+                .iter()
+                .find(|e| e.manifest.id == id)
+                .ok_or_else(|| format!("extension {id:?} not found"))?;
+            let dir = ext
+                .dir_path
+                .clone()
+                .ok_or_else(|| "extension has no directory on disk".to_string())?;
+            (ext.manifest.name.clone(), dir, ext.manifest.entry.clone())
+        };
+        let manifest = std::fs::read_to_string(dir_path.join("extension.toml"))
+            .map_err(|e| format!("failed to read extension.toml: {e}"))?;
+        let entry_source = std::fs::read_to_string(dir_path.join(&entry_name))
+            .unwrap_or_else(|e| format!("// Could not read {entry_name}: {e}"));
+        Ok(ExtensionSourcePreview {
+            id: id.to_string(),
+            name,
+            manifest,
+            entry_name,
+            entry_source,
+        })
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        {
+            let exts = self.extensions.read();
+            if !exts.iter().any(|e| e.manifest.id == id) {
+                return Err(format!("extension {id:?} not found"));
+            }
+        }
+        {
+            let mut prefs = self.prefs.write();
+            prefs.enabled.insert(id.to_string(), enabled);
+            save_prefs(&self.app_handle, &prefs);
+        }
+        if enabled {
+            let mut exts = self.extensions.write();
+            if let Some(ext) = exts.iter_mut().find(|e| e.manifest.id == id) {
+                ext.quarantined = false;
+                ext.consecutive_timeouts = 0;
+                ext.last_error = None;
+            }
+        }
+        let _ = self.app_handle.emit("extensions:changed", ());
+        Ok(())
+    }
+
+    /// Re-verify the workspace extension's directory on disk against
+    /// `expected_hash`, snapshot its verified bytes into memory, and persist trust.
+    pub fn trust_workspace_extension(&self, id: &str, expected_hash: &str) -> Result<(), String> {
+        let (dir_path, key) = {
+            let exts = self.extensions.read();
+            let ext = exts
+                .iter()
+                .find(|e| e.manifest.id == id && e.scope == ExtensionScope::Workspace)
+                .ok_or_else(|| format!("workspace extension {id:?} not found"))?;
+            let dir = ext
+                .dir_path
+                .clone()
+                .ok_or_else(|| "missing workspace extension directory".to_string())?;
+            let key = ext
+                .workspace_key
+                .clone()
+                .ok_or_else(|| "missing workspace trust key".to_string())?;
+            (dir, key)
+        };
+
+        let (fresh_hash, snapshot) = snapshot_and_hash_dir(&dir_path)?;
+        if fresh_hash != expected_hash {
+            return Err("extension files changed since inspection; reload and review again".into());
+        }
+
+        {
+            let mut exts = self.extensions.write();
+            if let Some(ext) = exts
+                .iter_mut()
+                .find(|e| e.manifest.id == id && e.scope == ExtensionScope::Workspace)
+            {
+                ext.content_hash = Some(fresh_hash.clone());
+                ext.source = ExtensionSource::from_bytes(snapshot);
+                ext.last_error = None;
+            }
+        }
+        {
+            let mut prefs = self.prefs.write();
+            prefs.trusted_workspace_hashes.insert(key, fresh_hash);
+            save_prefs(&self.app_handle, &prefs);
+        }
+        let _ = self.app_handle.emit("extensions:changed", ());
+        Ok(())
+    }
+
+    /// Invoke a declared command handler on `ext_id`.
+    pub fn run_command(
+        &self,
+        ext_id: &str,
+        command_id: &str,
+        mut ctx: JsonValue,
+    ) -> Result<EditorEffectPayload, String> {
+        let (source, entry, handler, can_edit, settings_map) = {
+            let prefs = self.prefs.read();
+            let exts = self.extensions.read();
+            let ext = exts
+                .iter()
+                .find(|e| e.manifest.id == ext_id)
+                .ok_or_else(|| format!("extension {ext_id:?} not found"))?;
+            if !is_active(ext, &prefs) {
+                return Err(format!(
+                    "extension {ext_id:?} is disabled, untrusted, or quarantined"
+                ));
+            }
+            let cmd = ext
+                .manifest
+                .commands
+                .iter()
+                .find(|c| c.id == command_id)
+                .ok_or_else(|| format!("command {command_id:?} not found in {ext_id:?}"))?;
+            (
+                ext.source.clone(),
+                ext.manifest.entry.clone(),
+                cmd.handler.clone(),
+                ext.manifest.has_permission("editor.edit"),
+                ext.manifest
+                    .resolve_settings(prefs.settings.get(&ext.manifest.id)),
+            )
+        };
+
+        let sel_range = extract_selection_range(&ctx);
+        inject_settings(&mut ctx, &settings_map);
+
+        let raw = self.call_with_accounting(
+            ext_id,
+            source,
+            entry,
+            handler,
+            vec![ctx],
+            TIMEOUT_COMMAND_MS,
+        )?;
+        let mut eff = validate_editor_effect_with_selection(&raw, sel_range)?;
+        if !can_edit && !eff.edits.is_empty() {
+            eff.edits.clear();
+            return Err(format!(
+                "extension {ext_id:?} returned edits without `editor.edit` permission"
+            ));
+        }
+        Ok(eff)
+    }
+
+    /// Run active `on_paste` hooks (higher scope priority first) until one
+    /// handles the pasted content.
+    pub fn run_paste(&self, ctx: JsonValue) -> Result<EditorEffectPayload, String> {
+        let candidates: Vec<PasteCandidate> = {
+            let prefs = self.prefs.read();
+            let exts = self.extensions.read();
+            exts.iter()
+                .rev()
+                .filter_map(|e| {
+                    if !is_active(e, &prefs)
+                        || !e.manifest.has_permission("paste.transform")
+                        || !e.manifest.has_permission("editor.edit")
+                    {
+                        return None;
+                    }
+                    let handler = e.manifest.hooks.on_paste.clone()?;
+                    Some(PasteCandidate {
+                        id: e.manifest.id.clone(),
+                        source: e.source.clone(),
+                        entry: e.manifest.entry.clone(),
+                        handler,
+                        settings: e
+                            .manifest
+                            .resolve_settings(prefs.settings.get(&e.manifest.id)),
+                    })
+                })
+                .collect()
+        };
+
+        let sel_range = extract_selection_range(&ctx);
+        let mut ctx = Some(ctx);
+        let mut iter = candidates.into_iter().peekable();
+        while let Some(cand) = iter.next() {
+            let mut arg = if iter.peek().is_some() {
+                ctx.as_ref().cloned().unwrap_or(JsonValue::Null)
+            } else {
+                ctx.take().unwrap_or(JsonValue::Null)
+            };
+            inject_settings(&mut arg, &cand.settings);
+            match self.call_with_accounting(
+                &cand.id,
+                cand.source,
+                cand.entry,
+                cand.handler,
+                vec![arg],
+                TIMEOUT_PASSIVE_MS,
+            ) {
+                Ok(raw) => match validate_editor_effect_with_selection(&raw, sel_range) {
+                    Ok(eff) if eff.handled && !eff.edits.is_empty() => return Ok(eff),
+                    Ok(_) => continue,
+                    Err(err) => {
+                        self.record_error(&cand.id, err, false);
+                    }
+                },
+                Err(_) => continue,
+            }
+        }
+        Ok(EditorEffectPayload::default())
+    }
+
+    fn call_with_accounting(
+        &self,
+        ext_id: &str,
+        source: ExtensionSource,
+        entry: String,
+        handler: String,
+        args: Vec<JsonValue>,
+        timeout_ms: u64,
+    ) -> Result<JsonValue, String> {
+        match invoke_typst_function(source, entry, handler, args, timeout_ms) {
+            Ok(val) => {
+                let needs_reset = self.extensions.read().iter().any(|e| {
+                    e.manifest.id == ext_id
+                        && (e.consecutive_timeouts > 0 || e.last_error.is_some())
+                });
+                if needs_reset {
+                    let mut exts = self.extensions.write();
+                    if let Some(ext) = exts.iter_mut().find(|e| e.manifest.id == ext_id) {
+                        ext.consecutive_timeouts = 0;
+                        ext.last_error = None;
+                    }
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                let is_timeout = matches!(err, RuntimeError::Timeout(_));
+                let msg = err.to_string();
+                self.record_error(ext_id, msg.clone(), is_timeout);
+                Err(msg)
+            }
+        }
+    }
+
+    fn record_error(&self, ext_id: &str, message: String, is_timeout: bool) {
+        let mut changed = false;
+        {
+            let mut exts = self.extensions.write();
+            if let Some(ext) = exts.iter_mut().find(|e| e.manifest.id == ext_id) {
+                ext.last_error = Some(message.clone());
+                if is_timeout {
+                    ext.consecutive_timeouts += 1;
+                    if ext.consecutive_timeouts >= QUARANTINE_THRESHOLD {
+                        ext.quarantined = true;
+                        warn!("extensions: quarantined {ext_id:?} after repeated timeouts");
+                    }
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.app_handle.emit("extensions:changed", ());
+        }
+    }
+}
+
+fn normalize_workspace_tag(canon_root: &Path) -> String {
+    let s = canon_root.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+fn is_trusted(ext: &LoadedExtension, prefs: &PersistedExtensionPrefs) -> bool {
+    match ext.scope {
+        ExtensionScope::Builtin | ExtensionScope::User => true,
+        ExtensionScope::Workspace => {
+            let Some(key) = &ext.workspace_key else {
+                return false;
+            };
+            let Some(hash) = &ext.content_hash else {
+                return false;
+            };
+            prefs.trusted_workspace_hashes.get(key) == Some(hash)
+        }
+    }
+}
+
+fn is_active(ext: &LoadedExtension, prefs: &PersistedExtensionPrefs) -> bool {
+    if !ext.valid {
+        return false;
+    }
+    let enabled = prefs.enabled.get(&ext.manifest.id).copied().unwrap_or(true);
+    enabled && is_trusted(ext, prefs) && !ext.quarantined
+}
+
+fn inject_settings(target: &mut JsonValue, settings: &HashMap<String, JsonValue>) {
+    if let Some(obj) = target.as_object_mut() {
+        let map: serde_json::Map<String, JsonValue> = settings
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        obj.insert("settings".to_string(), JsonValue::Object(map));
+    }
+}
+
+fn extract_selection_range(ctx: &JsonValue) -> Option<(usize, usize)> {
+    let sel = ctx.get("selection")?.as_object()?;
+    let from = usize::try_from(sel.get("from")?.as_u64()?).ok()?;
+    let to = usize::try_from(sel.get("to")?.as_u64()?).ok()?;
+    Some((from, to.max(from)))
+}
+
+fn invalid_manifest_stub(ext_dir: &Path, scope: ExtensionScope, error: String) -> LoadedExtension {
+    let folder = ext_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    LoadedExtension {
+        manifest: ExtensionManifest {
+            id: format!("invalid:{folder}"),
+            name: folder.to_string(),
+            version: "0.0.0".to_string(),
+            api_version: manifest::EXTENSION_API_VERSION,
+            description: "Manifest failed to load — fix extension.toml and reload.".to_string(),
+            author: String::new(),
+            entry: "main.typ".to_string(),
+            permissions: Vec::new(),
+            requires_renderer: None,
+            commands: Vec::new(),
+            hooks: ExtensionHooksDef::default(),
+            presentation: manifest::ExtensionPresentationDef::default(),
+            settings: Vec::new(),
+        },
+        scope,
+        valid: false,
+        source: ExtensionSource::from_bytes(HashMap::new()),
+        dir_path: Some(ext_dir.to_path_buf()),
+        content_hash: None,
+        workspace_key: None,
+        consecutive_timeouts: 0,
+        quarantined: false,
+        last_error: Some(error),
+    }
+}
+
+fn scan_directory(
+    dir: &Path,
+    scope: ExtensionScope,
+    workspace_tag: Option<&str>,
+) -> Vec<LoadedExtension> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dir_paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    dir_paths.sort();
+
+    let mut seen_ids: HashMap<String, PathBuf> = HashMap::new();
+    let mut found = Vec::new();
+    for ext_dir in dir_paths {
+        let manifest_path = ext_dir.join("extension.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let raw = match std::fs::read_to_string(&manifest_path) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!("extensions: failed to read {manifest_path:?}: {err}");
+                found.push(invalid_manifest_stub(
+                    &ext_dir,
+                    scope,
+                    format!("failed to read extension.toml: {err}"),
+                ));
+                continue;
+            }
+        };
+        let manifest = match ExtensionManifest::parse_str(&raw) {
+            Ok(m) => m,
+            Err(err) => {
+                warn!("extensions: invalid manifest at {manifest_path:?}: {err}");
+                found.push(invalid_manifest_stub(&ext_dir, scope, err.to_string()));
+                continue;
+            }
+        };
+        if let Some(prev) = seen_ids.insert(manifest.id.clone(), ext_dir.clone()) {
+            warn!(
+                "extensions: duplicate extension id {:?} in {:?} (ignoring; already loaded from {:?})",
+                manifest.id, ext_dir, prev
+            );
+            continue;
+        }
+
+        let workspace_key = workspace_tag.map(|tag| format!("{tag}::{}", manifest.id));
+        let (source, content_hash, last_error) = match scope {
+            ExtensionScope::Workspace => match snapshot_and_hash_dir(&ext_dir) {
+                Ok((hash, snapshot)) => (ExtensionSource::from_bytes(snapshot), Some(hash), None),
+                Err(err) => (
+                    ExtensionSource::from_bytes(HashMap::new()),
+                    None,
+                    Some(format!("cannot verify workspace extension: {err}")),
+                ),
+            },
+            ExtensionScope::User | ExtensionScope::Builtin => {
+                (ExtensionSource::Directory(ext_dir.clone()), None, None)
+            }
+        };
+
+        found.push(LoadedExtension {
+            manifest,
+            scope,
+            valid: true,
+            source,
+            dir_path: Some(ext_dir),
+            content_hash,
+            workspace_key,
+            consecutive_timeouts: 0,
+            quarantined: false,
+            last_error,
+        });
+    }
+    found.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    found
+}
+
+fn snapshot_and_hash_dir(dir: &Path) -> Result<(String, HashMap<String, Vec<u8>>), String> {
+    let mut files = Vec::new();
+    collect_files(dir, 0, &mut files)?;
+    files.sort();
+
+    let mut hasher = Sha256::new();
+    let mut snapshot = HashMap::with_capacity(files.len());
+    let mut total_bytes = 0usize;
+
+    for path in files {
+        let rel = path
+            .strip_prefix(dir)
+            .map_err(|e| format!("failed to compute relative path: {e}"))?;
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        let meta =
+            std::fs::metadata(&path).map_err(|e| format!("failed to stat {norm}: {e}"))?;
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_EXTENSION_FILE_BYTES as u64 {
+            return Err(format!(
+                "file {norm:?} ({} bytes) exceeds {MAX_EXTENSION_FILE_BYTES}-byte limit",
+                meta.len()
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("failed to read {norm}: {e}"))?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_SNAPSHOT_TOTAL_BYTES {
+            return Err(format!(
+                "extension bundle exceeds {MAX_SNAPSHOT_TOTAL_BYTES}-byte limit"
+            ));
+        }
+        hasher.update(norm.as_bytes());
+        hasher.update([0]);
+        hasher.update(&bytes);
+        hasher.update([0]);
+        snapshot.insert(norm, bytes);
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok((hex, snapshot))
+}
+
+fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if depth > MAX_SCAN_DEPTH {
+        return Err(format!(
+            "extension directory exceeds maximum depth ({MAX_SCAN_DEPTH})"
+        ));
+    }
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("failed to read directory {dir:?}: {e}"))?;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_files(&path, depth + 1, out)?;
+        } else if ft.is_file() {
+            if out.len() >= MAX_SNAPSHOT_FILES {
+                return Err(format!(
+                    "extension directory exceeds maximum file count ({MAX_SNAPSHOT_FILES})"
+                ));
+            }
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn load_prefs(app_handle: &AppHandle) -> PersistedExtensionPrefs {
+    let Ok(store) = app_handle.store(STORE_FILE) else {
+        return PersistedExtensionPrefs::default();
+    };
+    let Some(val) = store.get(KEY_EXTENSION_PREFS) else {
+        return PersistedExtensionPrefs::default();
+    };
+    serde_json::from_value(val).unwrap_or_default()
+}
+
+fn save_prefs(app_handle: &AppHandle, prefs: &PersistedExtensionPrefs) {
+    let Ok(store) = app_handle.store(STORE_FILE) else {
+        return;
+    };
+    if let Ok(val) = serde_json::to_value(prefs) {
+        store.set(KEY_EXTENSION_PREFS, val);
+        let _ = store.save();
+    }
+}

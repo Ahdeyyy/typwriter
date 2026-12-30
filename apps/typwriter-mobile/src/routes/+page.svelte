@@ -4,6 +4,7 @@
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { workspace } from "#lib/stores/workspace.svelte.ts";
   import { updater } from "#lib/stores/updater.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { startDocumentOpening } from "#lib/document-opening.ts";
   import HomeScreen from "#lib/components/screens/home.svelte";
   import EditorScreen from "#lib/components/screens/editor.svelte";
@@ -22,6 +23,7 @@
     const holdTimer = setTimeout(() => (restoring = false), RESTORE_HOLD_MS);
     app.init();
     workspace.init();
+    extensions.init();
     // Dev builds carry the committed version, so they'd always be "behind".
     if (!import.meta.env.DEV) void updater.checkPassive();
     const version = workspace.version;
@@ -64,6 +66,7 @@
       disposed = true;
       clearTimeout(holdTimer);
       documentOpening.destroy();
+      extensions.destroy();
       workspace.destroy();
       app.destroy();
     };

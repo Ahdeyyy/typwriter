@@ -26,6 +26,10 @@ import type {
   UpdateInfo,
   SystemInsets,
   SpellReport,
+  ExtensionInfo,
+  ExtensionSourcePreview,
+  ExtensionInstallResult,
+  EditorEffectPayload,
 } from "./types";
 
 const call = <T>(cmd: string, args?: Record<string, unknown>): ResultAsync<T, string> =>
@@ -184,3 +188,32 @@ export const setSystemBarStyle = (dark: boolean) =>
   call<void>("plugin:system-bars|set_style", { dark });
 /** System-bar + cutout insets in CSS px, measured ignoring bar visibility. */
 export const getSystemInsets = () => call<SystemInsets>("plugin:system-bars|get_insets");
+
+// ─── Extensions ──────────────────────────────────────────────────────────────
+
+export const extensionsList = () => call<ExtensionInfo[]>("extensions_list");
+export const extensionsReload = () => call<ExtensionInfo[]>("extensions_reload");
+export const extensionsSetEnabled = (id: string, enabled: boolean) =>
+  call<null>("extensions_set_enabled", { id, enabled });
+export const extensionsTrustWorkspace = (id: string, contentHash: string) =>
+  call<null>("extensions_trust_workspace", { id, contentHash });
+export const extensionsRunCommand = (
+  extId: string,
+  commandId: string,
+  ctx: Record<string, unknown>,
+) => call<EditorEffectPayload>("extensions_run_command", { extId, commandId, ctx });
+export const extensionsRunPaste = (ctx: Record<string, unknown>) =>
+  call<EditorEffectPayload>("extensions_run_paste", { ctx });
+export const extensionsSetSetting = (id: string, key: string, value: unknown) =>
+  call<null>("extensions_set_setting", { id, key, value });
+export const extensionsResetSettings = (id: string) =>
+  call<null>("extensions_reset_settings", { id });
+export const extensionsGetSource = (id: string) =>
+  call<ExtensionSourcePreview>("extensions_get_source", { id });
+export const extensionsInstallFromGithub = (
+  url: string,
+  scope: "user" | "workspace",
+  replace = false,
+) => call<ExtensionInstallResult>("extensions_install_from_github", { url, scope, replace });
+export const extensionsUninstall = (id: string) =>
+  call<null>("extensions_uninstall", { id });

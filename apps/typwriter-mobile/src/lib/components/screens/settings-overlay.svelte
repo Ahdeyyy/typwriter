@@ -15,6 +15,7 @@
     ArrowRight01Icon,
     File02Icon,
     BookOpen01Icon,
+    PuzzleIcon,
   } from "@hugeicons/core-free-icons";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import Icon from "#lib/components/icon.svelte";
@@ -25,14 +26,17 @@
   import { app } from "#lib/stores/app.svelte.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { spell } from "#lib/stores/spell.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { updater, type UpdateStatus } from "#lib/stores/updater.svelte.ts";
   import { pickFontsDir, clearFontsDir, getFontsStatus, getTypstVersion } from "#lib/ipc/commands.ts";
   import DictionaryScreen from "./dictionary-screen.svelte";
+  import ExtensionsScreen from "./extensions-screen.svelte";
 
   /** Settings' sub-screens: they share the sheet and go back to settings. */
   const subScreenTitles: Partial<Record<typeof app.overlay, string>> = {
     licenses: "Open-source licenses",
     dictionary: "Your dictionary",
+    extensions: "Extensions",
   };
   const subScreenTitle = $derived(subScreenTitles[app.overlay]);
   const isOpen = $derived(app.overlay === "settings" || subScreenTitle !== undefined);
@@ -237,6 +241,8 @@
         {/await}
       {:else if app.overlay === "dictionary"}
         <DictionaryScreen />
+      {:else if app.overlay === "extensions"}
+        <ExtensionsScreen />
       {:else}
       <ScrollArea class="min-h-0 flex-1">
         <!-- The sheet runs behind the navigation bar (edge to edge); the last row
@@ -403,6 +409,21 @@
                 <Button variant="ghost" size="sm" onclick={clearFontsFolder}>Clear</Button>
               {/if}
             </div>
+          </section>
+
+          <section class="flex flex-col gap-2 border-t pt-4">
+            <button
+              type="button"
+              class="flex min-h-11 items-center gap-2 rounded-md text-left text-sm focus-visible:outline-ring"
+              onclick={() => app.openOverlay("extensions")}
+            >
+              <Icon icon={PuzzleIcon} class="text-muted-foreground size-5" />
+              <span class="flex-1 font-medium">Extensions</span>
+              <span class="text-muted-foreground text-sm tabular-nums">
+                {extensions.active.length} active
+              </span>
+              <Icon icon={ArrowRight01Icon} class="text-muted-foreground size-5" />
+            </button>
           </section>
 
           <section class="flex flex-col gap-2 border-t pt-4">

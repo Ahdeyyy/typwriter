@@ -350,6 +350,9 @@ pub async fn delete_workspace(
                 workspace.replace_sync(None);
                 watcher.stop();
                 *workspace.root.write() = None;
+                if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
+                    ext_mgr.set_workspace_root(None);
+                }
             }
             registry::update(&app, |r| r.folders.retain(|f| f.id != entry.id))?;
             let _ = std::fs::remove_dir_all(&mirror);
@@ -505,6 +508,10 @@ fn open_workspace_blocking(
         }
     }
 
+    if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
+        ext_mgr.set_workspace_root(Some(dir.clone()));
+    }
+
     info!(
         "open_workspace: {name:?} main={main_file:?} tabs={} ({:.1}ms)",
         open_tabs.len(),
@@ -572,11 +579,14 @@ pub struct MovedWorkspace {
 /// Let go of `dir` if the backend still has it open (Home keeps the last
 /// workspace loaded): its watcher or sync would otherwise write into a copy
 /// that is about to be deleted.
-fn release_root(workspace: &WorkspaceState, watcher: &WatcherState, dir: &Path) {
+fn release_root(app: &AppHandle, workspace: &WorkspaceState, watcher: &WatcherState, dir: &Path) {
     if workspace.root.read().as_deref() == Some(dir) {
         workspace.replace_sync(None);
         watcher.stop();
         *workspace.root.write() = None;
+        if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
+            ext_mgr.set_workspace_root(None);
+        }
     }
 }
 
@@ -611,7 +621,7 @@ pub async fn move_workspace_to_folder(
         };
         // Offered as the default for the next one.
         set_last_parent(&app, dest.clone())?;
-        release_root(&workspace, &watcher, &dir);
+        release_root(&app, &workspace, &watcher, &dir);
         let t = Instant::now();
         let parent = open_remote(&app, &dest);
         let to = migrate_one(&app, &*parent, &name, &dir)?;
@@ -646,7 +656,7 @@ pub async fn move_workspace_to_app(
         let Target::Folder { entry, mirror } = resolve_target(&app, &id)? else {
             return Err("This workspace is already stored in the app".into());
         };
-        release_root(&workspace, &watcher, &mirror);
+        release_root(&app, &workspace, &watcher, &mirror);
         let location = entry.remote.display();
         // Take the newest version along. Saves are written to the folder
         // first, so a mirror that synced before is never ahead of it: if the

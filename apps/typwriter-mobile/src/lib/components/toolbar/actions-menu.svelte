@@ -7,6 +7,7 @@
     Menu01Icon,
     MagicWand01Icon,
     FolderExportIcon,
+    CommandIcon,
   } from "@hugeicons/core-free-icons";
   import { toast } from "svelte-sonner";
   import Icon from "#lib/components/icon.svelte";
@@ -15,6 +16,7 @@
   import { app } from "#lib/stores/app.svelte.ts";
   import { dismissOnBack } from "#lib/back-dismiss.svelte.ts";
   import { editor } from "#lib/stores/editor.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { workspace } from "#lib/stores/workspace.svelte.ts";
   import { compileStore } from "#lib/stores/compile.svelte.ts";
 
@@ -28,6 +30,7 @@
 
   // Only typst buffers can be formatted; disable otherwise.
   const canFormat = $derived(editor.fileKind === "text" && !!editor.relPath?.endsWith(".typ"));
+  const hasCommands = $derived(extensions.applicableCommands.length > 0);
 
   // Copy the whole open workspace to a user-chosen folder. Flush pending edits
   // first so the copy contains what's on screen.
@@ -79,6 +82,13 @@
   <DropdownMenu.Content align="end" {side} class="w-56">
     <DropdownMenu.Item class={itemClass} disabled={!canFormat} onclick={onFormat}>
       <Icon icon={MagicWand01Icon} /> Format file
+    </DropdownMenu.Item>
+    <DropdownMenu.Item
+      class={itemClass}
+      disabled={!hasCommands}
+      onclick={() => app.openOverlay("commands")}
+    >
+      <Icon icon={CommandIcon} /> Extension commands…
     </DropdownMenu.Item>
     <DropdownMenu.Item class={itemClass} onclick={() => app.openOverlay("export")}>
       <Icon icon={Pdf01Icon} /> Export…

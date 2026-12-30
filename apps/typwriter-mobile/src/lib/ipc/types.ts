@@ -279,3 +279,101 @@ export interface SystemInsets {
   left: number;
   right: number;
 }
+
+// ─── Extensions ──────────────────────────────────────────────────────────────
+
+export type ExtensionScope = "builtin" | "user" | "workspace";
+
+export interface ExtensionCommandDef {
+  id: string;
+  title: string;
+  description: string | null;
+  keywords: string[];
+  default_shortcut: string | null;
+  when: "typst-editor" | "text-editor" | "always" | string;
+  handler: string;
+}
+
+export interface ExtensionHooksDef {
+  on_paste: string | null;
+  slide_plan: string | null;
+  transition: string | null;
+  animate_element: string | null;
+}
+
+export interface ExtensionSettingOption {
+  value: string;
+  label: string;
+}
+
+export interface ExtensionSettingDef {
+  key: string;
+  title: string;
+  description: string | null;
+  type: "bool" | "string" | "number" | "select" | string;
+  default: unknown;
+  options: ExtensionSettingOption[];
+  min: number | null;
+  max: number | null;
+  step: number | null;
+}
+
+export interface ExtensionInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  scope: ExtensionScope;
+  valid: boolean;
+  enabled: boolean;
+  trusted: boolean;
+  content_hash: string | null;
+  quarantined: boolean;
+  last_error: string | null;
+  permissions: string[];
+  requires_renderer: string | null;
+  commands: ExtensionCommandDef[];
+  hooks: ExtensionHooksDef;
+  settings_schema: ExtensionSettingDef[];
+  settings_values: Record<string, unknown>;
+  dir_path: string | null;
+}
+
+export interface ExtensionSourcePreview {
+  id: string;
+  name: string;
+  manifest: string;
+  entry_name: string;
+  entry_source: string;
+}
+
+export interface ExtensionInstallResult {
+  id: string;
+  name: string;
+  version: string;
+  scope: string;
+  dir_path: string;
+  entry_path: string;
+  manifest_path: string;
+  file_count: number;
+  replaced: boolean;
+}
+
+export interface TextEditEffect {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+export interface ToastEffect {
+  level: "info" | "success" | "warning" | "error" | string;
+  message: string;
+}
+
+export interface EditorEffectPayload {
+  edits: TextEditEffect[];
+  cursor: number | null;
+  toast: ToastEffect | null;
+  handled: boolean;
+}

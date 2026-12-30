@@ -4,6 +4,7 @@ pub mod compile;
 pub mod cursor;
 pub mod editor;
 pub mod export;
+pub mod extensions;
 pub mod format;
 pub mod spell;
 pub mod workspace;

@@ -6098,6 +6098,7 @@ version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
+ "dunce",
  "ecow",
  "env_proxy",
  "log",
@@ -6110,6 +6111,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "spellbook",
  "tauri",
  "tauri-build",
@@ -6122,7 +6124,9 @@ dependencies = [
  "tauri-plugin-system-bars",
  "tauri-utils",
  "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
  "typst",
+ "typst-eval",
  "typst-html",
  "typst-ide",
  "typst-kit",
@@ -6133,6 +6137,7 @@ dependencies = [
  "typst-svg",
  "typstyle-core",
  "ureq",
+ "url",
  "zip",
 ]
 

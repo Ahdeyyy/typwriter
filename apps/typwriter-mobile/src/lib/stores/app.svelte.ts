@@ -22,9 +22,11 @@ export type Overlay =
   | "preview"
   | "diagnostics"
   | "settings"
+  | "extensions"
   | "licenses"
   | "dictionary"
   | "quickswitcher"
+  | "commands"
   | "tabswitcher"
   | "export";
 
