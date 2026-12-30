@@ -18,6 +18,7 @@
   import EmptyTab from "#lib/components/editor/empty-tab.svelte";
   import BottomBar from "#lib/components/toolbar/bottom-bar.svelte";
   import QuickSwitcher from "#lib/components/screens/quick-switcher.svelte";
+  import CommandPalette from "#lib/components/screens/command-palette.svelte";
   import TabSwitcher from "#lib/components/screens/tab-switcher.svelte";
   import TabBar from "#lib/components/toolbar/tab-bar.svelte";
   import { layout } from "#lib/stores/layout.svelte.ts";
@@ -298,4 +299,5 @@
 {/if}
 <PreviewOverlay startPage={previewStartPage} />
 <QuickSwitcher />
+<CommandPalette />
 <TabSwitcher />

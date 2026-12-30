@@ -4,6 +4,7 @@ use log::{error, info};
 use serde::Deserialize;
 use tauri::State;
 
+use crate::extensions::ExtensionManager;
 use crate::workspace::{
     links::{FileLinkUpdate, PathMove},
     DroppedFile, FileTreeEntry, LinkApplyOutcome, RecentWorkspaceEntry, WorkspaceState,
@@ -14,13 +15,23 @@ pub fn open_document(
     path: String,
     root: Option<String>,
     workspace: State<'_, Arc<WorkspaceState>>,
+    extensions: State<'_, Arc<ExtensionManager>>,
 ) -> Result<crate::workspace::document::DocumentSession, String> {
-    workspace.open_document(PathBuf::from(path), root.map(PathBuf::from))
+    // Standalone documents never scan `.typwriter/extensions/`.
+    let res = workspace.open_document(PathBuf::from(path), root.map(PathBuf::from));
+    if res.is_ok() {
+        extensions.set_workspace_root(None);
+    }
+    res
 }
 
 #[tauri::command(async)]
-pub fn close_session(workspace: State<'_, Arc<WorkspaceState>>) {
+pub fn close_session(
+    workspace: State<'_, Arc<WorkspaceState>>,
+    extensions: State<'_, Arc<ExtensionManager>>,
+) {
     workspace.close_session();
+    extensions.set_workspace_root(None);
 }
 
 #[tauri::command(async)]
@@ -37,15 +48,20 @@ pub fn remove_recent_document(path: String, workspace: State<'_, Arc<WorkspaceSt
 pub fn open_folder(
     path: String,
     workspace: State<'_, Arc<WorkspaceState>>,
+    extensions: State<'_, Arc<ExtensionManager>>,
 ) -> Result<Option<String>, String> {
     let t = Instant::now();
     info!("open_folder: path={path:?}");
-    let result = workspace.open_folder(PathBuf::from(&path));
+    let root = PathBuf::from(&path);
+    let result = workspace.open_folder(root.clone());
     match &result {
-        Ok(main) => info!(
-            "open_folder: ok restored_main={main:?} ({:.1}ms)",
-            t.elapsed().as_secs_f64() * 1000.0
-        ),
+        Ok(main) => {
+            extensions.set_workspace_root(Some(root));
+            info!(
+                "open_folder: ok restored_main={main:?} ({:.1}ms)",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         Err(e) => error!(
             "open_folder: err=\"{e}\" ({:.1}ms)",
             t.elapsed().as_secs_f64() * 1000.0

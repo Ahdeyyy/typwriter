@@ -20,6 +20,9 @@ import { settings } from '#lib/stores/settings.svelte.ts';
 import { workspace } from '#lib/stores/workspace.svelte.ts';
 import { ui } from '#lib/stores/ui.svelte.ts';
 import { snippets } from '#lib/stores/snippets.svelte.ts';
+import { extensions } from '#lib/stores/extensions.svelte.ts';
+import { platform } from '#lib/stores/platform.svelte.ts';
+import { formatChord, normalizeChord } from '#lib/keybindings/keys.ts';
 import { openSettingsWindow } from '#lib/windows.ts';
 import { logError } from '#lib/logger.ts';
 import { chooseDocument } from '#lib/services/document-opening.ts';
@@ -42,6 +45,7 @@ export const COMMAND_GROUPS = [
     'File',
     'Edit',
     'Format',
+    'Extensions',
     'Go',
     'View',
     'Preview',
@@ -58,6 +62,9 @@ export interface AppCommand {
     keywords?: string[];
     /** Keybinding command id, for the shortcut hint. */
     shortcut?: string;
+    /** Pre-formatted display shortcut for dynamic commands (e.g. extensions)
+     *  that are not registered in the static `KEY_COMMANDS` table. */
+    shortcutDisplay?: string;
     /** When present and false the row is shown greyed out and cannot run. */
     enabled?: () => boolean;
     run: () => void | Promise<void>;
@@ -474,6 +481,20 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
             run: () => void openSettingsWindow('snippets'),
         },
         {
+            id: 'app.manageExtensions',
+            title: 'Manage extensions…',
+            group: 'Application',
+            keywords: ['plugins', 'addons', 'latex', 'powertyp', 'slides', 'animations'],
+            run: () => void openSettingsWindow('extensions'),
+        },
+        {
+            id: 'app.reloadExtensions',
+            title: 'Reload extensions',
+            group: 'Extensions',
+            keywords: ['plugins', 'refresh', 'rescan'],
+            run: () => void extensions.reload(),
+        },
+        {
             id: 'app.settings',
             title: 'Open settings',
             group: 'Application',
@@ -507,6 +528,26 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
             keywords: ['title', 'section'],
             enabled: hasTypstBuffer,
             run: inEditor(setHeadingLevel(level)),
+        });
+    }
+
+    // Active extension commands (namespaced `ext.<ext_id>.<cmd_id>`).
+    for (const { ext, cmd, fullId } of extensions.commands) {
+        const enabled =
+            cmd.when === 'always'
+                ? undefined
+                : cmd.when === 'text-editor'
+                  ? hasTextBuffer
+                  : hasTypstBuffer;
+        const normalized = cmd.default_shortcut ? normalizeChord(cmd.default_shortcut) : null;
+        commands.push({
+            id: fullId,
+            title: cmd.title,
+            group: 'Extensions',
+            keywords: [ext.name, ext.id, ...cmd.keywords],
+            shortcutDisplay: normalized ? formatChord(normalized, platform.isMac) : undefined,
+            enabled,
+            run: () => void extensions.runCommand(ext.id, cmd.id, editorSearch.getActiveView()),
         });
     }
 

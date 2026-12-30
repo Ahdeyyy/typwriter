@@ -6,7 +6,7 @@ use log::{debug, error, info};
 use tauri::State;
 
 use crate::{
-    compiler::{CompileReason, PreviewPipeline},
+    compiler::{CompileReason, PageSvgResponse, PreviewPipeline},
     workspace::WorkspaceState,
 };
 
@@ -50,4 +50,13 @@ pub fn set_visible_page(page: usize, pipeline: State<'_, Arc<PreviewPipeline>>) 
 pub fn sync_preview(pipeline: State<'_, Arc<PreviewPipeline>>) -> Result<(), String> {
     pipeline.emit_current_state();
     Ok(())
+}
+
+#[tauri::command(async)]
+pub fn get_page_svg(
+    page: usize,
+    id_prefix: Option<String>,
+    pipeline: State<'_, Arc<PreviewPipeline>>,
+) -> Result<PageSvgResponse, String> {
+    pipeline.page_svg_inline(page, id_prefix.as_deref())
 }

@@ -21,6 +21,7 @@ import { inlineTitle, inlineTitleFor } from "./inline-title";
 import { immersive } from "#lib/stores/immersive.svelte.ts";
 import { settings } from "#lib/stores/settings.svelte.ts";
 import { editor } from "#lib/stores/editor.svelte.ts";
+import { extensions } from "#lib/stores/extensions.svelte.ts";
 import { completions } from "./completion-controller.svelte";
 import { spellcheckFor } from "./spellcheck";
 
@@ -73,6 +74,31 @@ const BASE_THEME: Extension = EditorView.theme({
   ".cm-cursor, .cm-dropCursor": { borderLeftWidth: "2px" },
 });
 
+/** Intercept plain-text paste in `.typ` buffers when an active extension
+ *  declares `on_paste` (e.g. LaTeX math -> Typst auto-conversion). Falls back
+ *  to ordinary text insertion whenever no extension handles the paste. */
+function extensionPasteHandler(): Extension {
+  return EditorView.domEventHandlers({
+    paste(event, view) {
+      if (!extensions.hasPasteHook) return false;
+      const dt = event.clipboardData;
+      if (!dt) return false;
+      if (dt.files && dt.files.length > 0) return false;
+      const plain = dt.getData("text/plain");
+      if (!plain) return false;
+      event.preventDefault();
+      void extensions.tryTransformPaste(view, plain).then((outcome) => {
+        if (outcome === "unhandled" && view.dom.isConnected) {
+          view.dispatch(view.state.replaceSelection(plain), {
+            userEvent: "input.paste",
+          });
+        }
+      });
+      return true;
+    },
+  });
+}
+
 /** The lean extension set. `lang` is the language support (or null for plain
  *  text); `relPath` names the inline title and decides whether the
  *  Typst-only extras (keymap, spellcheck) apply. */
@@ -87,6 +113,7 @@ export function createExtensions(lang: Extension | null, relPath: string): Exten
     highlightActiveLine(),
     inlineDiagnostics(),
     caretVisibility(), // keeps the caret out of the soft keyboard's rectangle
+    ...(isTypst ? [extensionPasteHandler()] : []),
     // Every `scrollIntoView` CodeMirror does on its own — toolbar inserts,
     // arrow keys, the cursor row — otherwise parks the caret hard against the
     // scroller's edge, i.e. tucked under the completion strip, with no context

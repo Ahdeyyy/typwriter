@@ -5,12 +5,16 @@
 // opaque (99%+ of documents), cutting pixel bandwidth by 25% across filtering,
 // deflate, disk cache I/O, and Chromium decode.
 
+use std::sync::LazyLock;
+
 use png::{BitDepth, ColorType, Compression, Encoder, Filter};
+use regex::Regex;
 use typst::foundations::Smart;
 use typst::utils::Scalar;
 use typst::visualize::Paint;
 use typst_layout::Page;
 use typst_render::RenderOptions;
+use typst_svg::SvgOptions;
 
 /// True when the rendered page's background guarantees alpha == 255 on every
 /// pixel (`Smart::Auto` paints opaque white; an opaque solid fill does too).
@@ -62,4 +66,71 @@ pub fn render_page(page: &Page, scale: f32) -> Result<Vec<u8>, String> {
         }
     }
     Ok(buf)
+}
+
+/// Render a single page to a self-contained SVG string.
+///
+/// `typst-svg` automatically preserves `data-typst-label` attributes on `<g>`
+/// elements for labeled `#block` and `#box` containers, which presentation
+/// extensions can target for element-level animations without a custom renderer.
+pub fn render_page_svg(page: &Page) -> String {
+    typst_svg::svg(page, &SvgOptions::default())
+}
+
+/// Combined single-pass regex matching SVG `id="..."`, `href="#..."`,
+/// `xlink:href="#..."`, and `url(#...)` references.
+static SVG_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r##"(\s(?:id="|(?:xlink:)?href="#))([^"]+")|(url\(#)([^)]+\))"##)
+        .expect("valid SVG ref regex")
+});
+
+struct PrefixReplacer<'a>(&'a str);
+
+impl regex::Replacer for PrefixReplacer<'_> {
+    fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
+        let (head, tail) = match (caps.get(1), caps.get(2)) {
+            (Some(h), Some(t)) => (h.as_str(), t.as_str()),
+            _ => (&caps[3], &caps[4]),
+        };
+        dst.push_str(head);
+        dst.push_str(self.0);
+        dst.push_str(tail);
+    }
+}
+
+/// Prefix all internal `<defs>` identifiers (`id`, `href`, `xlink:href`, and
+/// `url(#...)`) in an SVG document so two inline SVGs mounted simultaneously
+/// (e.g. outgoing and incoming slides during a transition) never collide.
+pub fn namespace_svg_ids(svg: &str, prefix: &str) -> String {
+    // Sanitize prefix so callers cannot break XML attribute syntax.
+    let safe_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if safe_prefix.is_empty() {
+        return svg.to_string();
+    }
+    SVG_REF_RE
+        .replace_all(svg, PrefixReplacer(&safe_prefix))
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::namespace_svg_ids;
+
+    #[test]
+    fn namespace_svg_ids_prefixes_defs_and_references_without_touching_labels_or_data_id() {
+        let input = r##"<svg><defs><path id="gA1" d="M0 0"/><clipPath id="cB2"/></defs><g data-id="keep-me" data-href="#keep-href" data-typst-label="hero" clip-path="url(#cB2)"><use href="#gA1"/><use xlink:href="#gA1"/></g></svg>"##;
+        let out = namespace_svg_ids(input, "s0-");
+        assert!(out.contains(r#"id="s0-gA1""#));
+        assert!(out.contains(r#"id="s0-cB2""#));
+        assert!(out.contains(r#"clip-path="url(#s0-cB2)""#));
+        assert!(out.contains(r##"href="#s0-gA1""##));
+        assert!(out.contains(r##"xlink:href="#s0-gA1""##));
+        assert!(out.contains(r#"data-typst-label="hero""#));
+        assert!(out.contains(r#"data-id="keep-me""#));
+        assert!(out.contains(r##"data-href="#keep-href""##));
+    }
 }

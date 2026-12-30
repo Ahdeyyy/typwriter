@@ -3,6 +3,7 @@
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import { ZoomInAreaIcon, ZoomOutAreaIcon, Download01Icon, Refresh01Icon, PresentationBarChart01Icon, Cancel01Icon, ArrowLeft01Icon, ArrowRight01Icon, ArrowDown01Icon, Tick02Icon, BookOpen01Icon, ScrollVerticalIcon } from "@hugeicons/core-free-icons";
   import ExportDialog from "./export-dialog.svelte";
+  import PresentationStage from "#lib/components/presentation/presentation-stage.svelte";
 
   import { preview } from "#lib/stores/preview.svelte.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
@@ -275,6 +276,31 @@
             <Button
               {...props}
               variant="ghost"
+              size="sm"
+              class="h-6 px-1.5 font-mono text-[0.625rem] uppercase text-muted-foreground"
+              disabled={preview.rendererOverride !== null}
+              aria-label="Switch preview renderer (currently {preview.effectiveRenderer.toUpperCase()})"
+              onclick={() => ctrl.toggleRenderer()}
+            >
+              {preview.effectiveRenderer}
+            </Button>
+          {/snippet}
+        </Tooltip.Trigger>
+        <Tooltip.Content>
+          {#if preview.rendererOverride}
+            Renderer locked to {preview.effectiveRenderer.toUpperCase()} by active presentation extension
+          {:else}
+            Renderer: {preview.effectiveRenderer.toUpperCase()} — click to toggle PNG / SVG
+          {/if}
+        </Tooltip.Content>
+      </Tooltip.Root>
+
+      <Tooltip.Root>
+        <Tooltip.Trigger>
+          {#snippet child({ props })}
+            <Button
+              {...props}
+              variant="ghost"
               size="icon-sm"
               aria-label={preview.paginated ? "Switch to scroll view" : "Switch to paginated view"}
               aria-pressed={preview.paginated}
@@ -397,28 +423,14 @@
 
   <!-- ── Page list ──────────────────────────────────────────────────────── -->
   {#if preview.presentationMode}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class={["flex flex-1 items-center justify-center overflow-hidden bg-black", ctrl.pointerHidden && "cursor-none"]}
-      onmousemove={() => ctrl.notePointerActivity()}
-    >
-      {#if !preview.blackout && ctrl.committedPages[ctrl.visiblePage]}
-        <button
-          type="button"
-          class="block h-full w-full rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
-          onclick={(e) => ctrl.handlePageClick(e, ctrl.visiblePage)}
-        >
-          <img
-            src={buildPreviewUrl(ctrl.committedPages[ctrl.visiblePage]!)}
-            alt="Page {ctrl.visiblePage + 1}"
-            draggable="false"
-            class="block h-full w-full object-contain"
-            onload={() => ctrl.notifyImageLoaded(ctrl.visiblePage, ctrl.committedPages[ctrl.visiblePage]!)}
-            onerror={() => ctrl.notifyImageError(ctrl.visiblePage, ctrl.committedPages[ctrl.visiblePage]!)}
-          />
-        </button>
-      {/if}
-    </div>
+    <PresentationStage
+      pageIndex={ctrl.visiblePage}
+      fingerprint={ctrl.committedPages[ctrl.visiblePage] ?? preview.pages[ctrl.visiblePage] ?? null}
+      pointerHidden={ctrl.pointerHidden}
+      onPointerActivity={() => ctrl.notePointerActivity()}
+      onLoaded={(p, fp) => ctrl.notifyImageLoaded(p, fp)}
+      onError={(p, fp) => ctrl.notifyImageError(p, fp)}
+    />
   {:else if preview.paginated}
     <div class="flex flex-1 flex-col items-center overflow-auto bg-muted/35 dark:bg-muted/15 px-4 py-5 preview-scroll">
       {#if preview.totalPages === 0}
@@ -432,17 +444,18 @@
         >
           {#if ctrl.committedPages[ctrl.visiblePage]}
             {const fp = $derived(ctrl.committedPages[ctrl.visiblePage]!)}
-            {const dims = $derived(ctrl.dimsFor(fp))}
+            {const dims = $derived(ctrl.displayDims(fp))}
             <button
               type="button"
               class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
               onclick={(e) => ctrl.handlePageClick(e, ctrl.visiblePage)}
             >
               <img
-                src={buildPreviewUrl(fp)}
+                src={buildPreviewUrl(fp, preview.effectiveRenderer)}
                 alt="Page {ctrl.visiblePage + 1}"
                 width={dims?.w}
                 height={dims?.h}
+                style={preview.effectiveRenderer === "svg" && dims ? `width:${dims.w}px;` : undefined}
                 draggable="false"
                 class="block h-auto max-w-full"
                 onload={() => ctrl.notifyImageLoaded(ctrl.visiblePage, fp)}
@@ -492,17 +505,18 @@
           >
             {#if ctrl.committedPages[i]}
               {const fp = $derived(ctrl.committedPages[i]!)}
-              {const dims = $derived(ctrl.dimsFor(fp))}
+              {const dims = $derived(ctrl.displayDims(fp))}
               <button
                 type="button"
                 class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
                 onclick={(e) => ctrl.handlePageClick(e, i)}
               >
                 <img
-                  src={buildPreviewUrl(fp)}
+                  src={buildPreviewUrl(fp, preview.effectiveRenderer)}
                   alt="Page {i + 1}"
                   width={dims?.w}
                   height={dims?.h}
+                  style={preview.effectiveRenderer === "svg" && dims ? `width:${dims.w}px;` : undefined}
                   draggable="false"
                   loading="lazy"
                   decoding="async"

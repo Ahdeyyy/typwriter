@@ -16,6 +16,7 @@ import {
   KeyboardIcon,
   CodeIcon,
   Settings01Icon,
+  Layers01Icon,
 } from "@hugeicons/core-free-icons";
 
 import Appearance from "./groups/appearance.svelte";
@@ -30,6 +31,7 @@ import Snippets from "./groups/snippets.svelte";
 import Keymaps from "./groups/keymaps.svelte";
 import General from "./groups/general.svelte";
 import Accessibility from "./groups/accessibility.svelte";
+import Extensions from "./groups/extensions.svelte";
 
 export type SettingsGroupId =
   | "accessibility"
@@ -43,6 +45,7 @@ export type SettingsGroupId =
   | "grammar"
   | "snippets"
   | "keymaps"
+  | "extensions"
   | "general";
 
 export type SettingsSectionId = "app" | "editing" | "document";
@@ -87,6 +90,7 @@ export const SETTINGS_GROUPS: SettingsGroup[] = [
   { id: "saving", label: "Saving", section: "editing", icon: FloppyDiskIcon, component: Saving },
   { id: "snippets", label: "Snippets", section: "editing", icon: CodeIcon, component: Snippets },
   { id: "keymaps", label: "Keymaps", section: "editing", icon: KeyboardIcon, component: Keymaps },
+  { id: "extensions", label: "Extensions", section: "app", icon: Layers01Icon, component: Extensions },
   { id: "preview", label: "Preview", section: "document", icon: EyeIcon, component: Preview },
   { id: "typst", label: "Typst", section: "document", icon: TextFontIcon, component: Typst },
   { id: "grammar", label: "Grammar", section: "document", icon: TextCheckIcon, component: Grammar },

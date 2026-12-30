@@ -36,6 +36,10 @@ url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 typst = "0.15.1"
+# Direct Typst script evaluator for the extension runtime (already in the tree
+# via `typst`; declared directly so `extensions/` can evaluate `.typ` modules
+# without running page layout).
+typst-eval = "0.15.1"
 # `Page` / `PagedDocument` moved out of the `typst` facade into `typst-layout`
 # in 0.15; depend on it directly for the document/page types.
 typst-layout = "0.15.1"

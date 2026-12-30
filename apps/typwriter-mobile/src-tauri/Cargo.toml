@@ -32,7 +32,15 @@ notify = { version = "9", default-features = false, features = ["macos_kqueue"] 
 lru = "0.19"
 thiserror = "2"
 chrono = "0.4"
+dunce = "1"
+url = "2"
+sha2 = "0.11"
+toml = "1"
 typst = "0.15.1"
+# Direct Typst script evaluator for the extension runtime (already in the tree
+# via `typst`; declared directly so `extensions/` can evaluate `.typ` modules
+# without running page layout).
+typst-eval = "0.15.1"
 # `Page` / `PagedDocument` moved out of the `typst` facade into `typst-layout`
 # in 0.15; depend on it directly for the document/page types.
 typst-layout = "0.15.1"

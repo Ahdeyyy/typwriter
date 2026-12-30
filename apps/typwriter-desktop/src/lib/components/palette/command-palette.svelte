@@ -317,8 +317,12 @@
                     >
                   {/each}
                 </span>
-                {#if row.command.shortcut}
-                  {const label = $derived(shortcutLabel(row.command.shortcut))}
+                {#if row.command.shortcut || row.command.shortcutDisplay}
+                  {const label = $derived(
+                    row.command.shortcut
+                      ? shortcutLabel(row.command.shortcut)
+                      : row.command.shortcutDisplay,
+                  )}
                   {#if label}
                     <kbd
                       class="bg-muted text-muted-foreground ml-auto shrink-0 rounded px-1.5

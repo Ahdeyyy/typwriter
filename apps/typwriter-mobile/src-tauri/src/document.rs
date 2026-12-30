@@ -301,6 +301,9 @@ pub async fn open_document(
         world.set_main(id);
         *compile.document.lock() = None;
         compile.page_lookup.lock().clear();
+        if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
+            ext_mgr.set_workspace_root(None);
+        }
         Ok(WorkspaceInfo {
             id: String::new(),
             name: name.clone(),

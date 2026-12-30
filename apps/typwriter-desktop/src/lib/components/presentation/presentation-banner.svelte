@@ -9,6 +9,7 @@
   import { Button } from "#lib/components/ui/button/index.ts";
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { preview } from "#lib/stores/preview.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { previewController } from "#lib/components/sidebar/preview-controller.svelte.ts";
   import { matchesCommand } from "#lib/keybindings/index.ts";
 
@@ -22,7 +23,13 @@
 
   const currentPageIndex = $derived(ctrl.visiblePage);
   const totalPages = $derived(preview.totalPages);
+  const currentSlideEntry = $derived(extensions.slideEntry(currentPageIndex));
+  const currentTotalSteps = $derived(currentSlideEntry?.steps ?? 0);
+  const currentStep = $derived(extensions.slideStep);
+  const hasNextStep = $derived(currentTotalSteps > 0 && currentStep < currentTotalSteps);
   const hasNextSlide = $derived(currentPageIndex + 1 < totalPages);
+  const canAdvance = $derived(hasNextStep || hasNextSlide);
+  const canGoBack = $derived(currentStep > 0 || currentPageIndex > 0);
 
   function prevSlide() {
     ctrl.prevPage();
@@ -48,7 +55,7 @@
       const tag = target.tagName;
       if (target.isContentEditable || tag === "INPUT" || tag === "TEXTAREA") return;
     }
-    if (e.key === "Tab") {
+    if (matchesCommand(e, "preview.togglePresenterEditor")) {
       e.preventDefault();
       onReturnToPresenter();
     } else if (matchesCommand(e, "preview.nextPage") || e.key === "PageDown") {
@@ -57,7 +64,7 @@
     } else if (matchesCommand(e, "preview.previousPage") || e.key === "PageUp") {
       e.preventDefault();
       prevSlide();
-    } else if (e.key === "b" || e.key === "B") {
+    } else if (matchesCommand(e, "preview.toggleBlackout")) {
       e.preventDefault();
       toggleBlackout();
     }
@@ -98,7 +105,7 @@
               variant="ghost"
               size="icon"
               class="size-6 text-neutral-400 hover:bg-neutral-800 hover:text-white disabled:opacity-30"
-              disabled={currentPageIndex === 0}
+              disabled={!canGoBack}
               onclick={prevSlide}
             >
               <HugeiconsIcon icon={ArrowLeft01Icon} class="size-3.5 pointer-events-none" />
@@ -111,6 +118,11 @@
       <span class="font-mono text-xs font-semibold text-white px-1">
         Slide {currentPageIndex + 1} / {totalPages || 1}
       </span>
+      {#if currentTotalSteps > 0}
+        <span class="rounded bg-primary/20 px-1.5 py-0.5 font-mono text-[0.6875rem] font-medium text-primary">
+          Step {currentStep}/{currentTotalSteps}
+        </span>
+      {/if}
 
       <Tooltip.Root>
         <Tooltip.Trigger>
@@ -121,14 +133,14 @@
               variant="ghost"
               size="icon"
               class="size-6 text-neutral-400 hover:bg-neutral-800 hover:text-white disabled:opacity-30"
-              disabled={!hasNextSlide}
+              disabled={!canAdvance}
               onclick={nextSlide}
             >
               <HugeiconsIcon icon={ArrowRight01Icon} class="size-3.5 pointer-events-none" />
             </Button>
           {/snippet}
         </Tooltip.Trigger>
-        <Tooltip.Content>Next Slide</Tooltip.Content>
+        <Tooltip.Content>{hasNextStep ? "Next Step" : "Next Slide"}</Tooltip.Content>
       </Tooltip.Root>
     </div>
   </div>

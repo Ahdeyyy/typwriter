@@ -12,7 +12,7 @@ mod page_diff;
 mod render;
 mod snapshot_world;
 
-pub use cache::{key_to_path, parse_key, zoom_to_bucket, PageCacheKey};
+pub use cache::{key_to_path, parse_key, parse_svg_key, zoom_to_bucket, PageCacheKey};
 pub use compile::{
     collect_workspace_diagnostics, compile_document, dedup_merge, CompileOutput,
     SerializedDiagnostic, WorkspaceDiagCache,
@@ -20,7 +20,7 @@ pub use compile::{
 pub use diff::{fingerprint_page, fingerprint_pages, PageFingerprint};
 pub use disk_cache::{open_default as open_disk_cache, DiskCache, ParsedManifest};
 pub use page_diff::{PageDiffEngine, PageDiffSide};
-pub use render::render_page;
+pub use render::{namespace_svg_ids, render_page, render_page_svg};
 
 use std::{
     sync::{
@@ -43,8 +43,23 @@ use crate::vcs::{CommitTrigger, SnapshotPolicy, VcsState};
 use crate::workspace::WorkspaceState;
 use crate::world::EditorWorld;
 use cache::PageCache;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use lru::LruCache;
 use typst_layout::PagedDocument;
+
+/// Inline SVG payload for a single page, used by presentation mode to animate
+/// slides and `<g data-typst-label="...">` elements directly in the DOM.
+#[derive(Serialize, Clone, Debug)]
+pub struct PageSvgResponse {
+    pub page: usize,
+    pub fingerprint: String,
+    pub svg: String,
+    pub width_pt: f64,
+    pub height_pt: f64,
+}
+
+const SVG_CACHE_CAPACITY: usize = 256;
 
 // IPC payloads
 
@@ -330,6 +345,10 @@ pub struct PreviewPipeline {
     /// instead of the whole workspace.
     workspace_diag_cache: Mutex<WorkspaceDiagCache>,
     page_cache: Mutex<PageCache>,
+    /// Resolution-independent SVG cache keyed by `PageFingerprint`. Populated
+    /// lazily when SVG preview mode or inline presentation rendering asks for a
+    /// page so PNG-mode typing pays zero extra render cost.
+    svg_cache: Mutex<LruCache<PageFingerprint, Arc<str>>>,
     /// Persistent on-disk mirror of `page_cache`, scoped to the open workspace.
     /// `None` until a workspace is attached via [`Self::attach_disk_cache`].
     /// Lookups fall through to disk on in-memory LRU misses, and renders write
@@ -392,6 +411,9 @@ impl PreviewPipeline {
             workspace_diags: Mutex::new((Vec::new(), Vec::new())),
             workspace_diag_cache: Mutex::new(WorkspaceDiagCache::new()),
             page_cache: Mutex::new(PageCache::default()),
+            svg_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(SVG_CACHE_CAPACITY).expect("non-zero SVG cache capacity"),
+            )),
             disk_cache,
             workspace_root: Mutex::new(None),
             last_document: Mutex::new(None),
@@ -488,6 +510,7 @@ impl PreviewPipeline {
         // persistent layer and its keys (content-hash + zoom) are immune to
         // accidental collision with stale state.
         self.page_cache.lock().clear();
+        self.svg_cache.lock().clear();
         *self.last_emitted.lock() = Vec::new();
         *self.last_document.lock() = None;
         *self.last_fingerprints.lock() = None;
@@ -610,6 +633,69 @@ impl PreviewPipeline {
         if let Err(err) = self.app_handle.emit("preview:compile-state", compile_state) {
             error!("emit preview:compile-state (current state) failed err=\"{err}\"");
         }
+    }
+
+    /// Non-blocking in-memory LRU check for SVG markup.
+    pub fn try_page_svg_in_memory(&self, fp: PageFingerprint) -> Option<Arc<str>> {
+        self.svg_cache.try_lock()?.get(&fp).cloned()
+    }
+
+    fn get_or_render_svg(&self, fp: PageFingerprint, page: &typst_layout::Page) -> Arc<str> {
+        if let Some(cached) = self.svg_cache.lock().get(&fp).cloned() {
+            return cached;
+        }
+        let svg: Arc<str> = Arc::from(render_page_svg(page));
+        self.svg_cache.lock().put(fp, Arc::clone(&svg));
+        svg
+    }
+
+    /// Look up or lazily render SVG markup for a page fingerprint.
+    pub fn page_svg(&self, fp: PageFingerprint) -> Option<Arc<str>> {
+        if let Some(svg) = self.svg_cache.lock().get(&fp).cloned() {
+            return Some(svg);
+        }
+        let doc = self.last_document.lock().clone()?;
+        let fps = self.last_fingerprints.lock().clone()?;
+        let page_idx = fps.iter().position(|&candidate| candidate == fp)?;
+        let page = doc.pages().get(page_idx)?;
+        Some(self.get_or_render_svg(fp, page))
+    }
+
+    /// Fetch an inline SVG string for `page_index`, optionally prefixing its
+    /// `<defs>` IDs so multiple slides can coexist in the presentation DOM.
+    pub fn page_svg_inline(
+        &self,
+        page_index: usize,
+        id_prefix: Option<&str>,
+    ) -> Result<PageSvgResponse, String> {
+        let doc = self
+            .last_document
+            .lock()
+            .clone()
+            .ok_or_else(|| "No compiled document available".to_string())?;
+        let page = doc
+            .pages()
+            .get(page_index)
+            .ok_or_else(|| format!("Page index {page_index} out of bounds"))?;
+        let fp = self
+            .last_fingerprints
+            .lock()
+            .as_ref()
+            .and_then(|fps| fps.get(page_index).copied())
+            .unwrap_or_else(|| fingerprint_page(page));
+        let raw_svg = self.get_or_render_svg(fp, page);
+        let svg = match id_prefix {
+            Some(prefix) if !prefix.is_empty() => namespace_svg_ids(&raw_svg, prefix),
+            _ => raw_svg.to_string(),
+        };
+        let size = page.frame.size();
+        Ok(PageSvgResponse {
+            page: page_index,
+            fingerprint: format!("{fp:032x}"),
+            svg,
+            width_pt: size.x.to_pt(),
+            height_pt: size.y.to_pt(),
+        })
     }
 
     /// Non-blocking in-memory LRU check used by `previewimg://` to serve hot
@@ -891,14 +977,22 @@ impl PreviewPipeline {
 
             if self.is_stale_request(request_mark) {
                 info!("compile revision={revision} reason={reason:?} skipped stale render");
+                let fps = fingerprint_pages(&doc);
                 *self.last_document.lock() = Some(Arc::new(doc));
-                *self.last_fingerprints.lock() = None;
+                *self.last_fingerprints.lock() = Some(fps);
                 return;
             }
 
             let fps = fingerprint_pages(&doc);
             (Arc::new(doc), fps, main_errors, main_warnings)
         };
+
+        // Publish the freshly compiled document and its fingerprints BEFORE
+        // emitting any `preview:page-updated` events so immediate SVG requests
+        // (`previewimg://.../{fp}.svg` and `get_page_svg`) never 404 against
+        // stale previous-compile state.
+        *self.last_document.lock() = Some(Arc::clone(&doc_arc));
+        *self.last_fingerprints.lock() = Some(new_fps.clone());
 
         let zoom = *self.zoom.lock();
         let zoom_bucket = zoom_to_bucket(zoom);

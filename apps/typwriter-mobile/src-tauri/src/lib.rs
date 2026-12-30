@@ -5,6 +5,7 @@
 mod commands;
 mod compiler;
 mod document;
+mod extensions;
 mod folders;
 mod fonts;
 mod package_index;
@@ -139,6 +140,9 @@ pub fn run() {
             // Starts watching once a workspace is opened; there is
             // nothing to watch before that.
             app.manage(Arc::new(WatcherState::default()));
+            let ext_mgr = Arc::new(extensions::ExtensionManager::new(app.handle().clone()));
+            ext_mgr.load_in_background();
+            app.manage(ext_mgr);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -190,6 +194,17 @@ pub fn run() {
             commands::export::export_pdf_to_uri,
             commands::export::export_pdf_to_cache_file,
             commands::export::export_workspace,
+            commands::extensions::extensions_list,
+            commands::extensions::extensions_reload,
+            commands::extensions::extensions_set_enabled,
+            commands::extensions::extensions_trust_workspace,
+            commands::extensions::extensions_run_command,
+            commands::extensions::extensions_run_paste,
+            commands::extensions::extensions_set_setting,
+            commands::extensions::extensions_reset_settings,
+            commands::extensions::extensions_get_source,
+            commands::extensions::extensions_install_from_github,
+            commands::extensions::extensions_uninstall,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

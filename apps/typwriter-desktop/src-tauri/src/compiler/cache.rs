@@ -100,3 +100,38 @@ pub fn parse_key(s: &str) -> Option<PageCacheKey> {
     let zoom = zoom.parse::<ZoomBucket>().ok()?;
     Some((fp, zoom))
 }
+
+/// Parse an SVG preview URL path into its `PageFingerprint`.
+///
+/// Accepts `<hex>.svg` or `<hex>-<zoom>.svg` (discarding any zoom suffix since
+/// SVG rendering is resolution-independent).
+pub fn parse_svg_key(s: &str) -> Option<PageFingerprint> {
+    let body = s.strip_suffix(".svg")?;
+    let hex = body.split_once('-').map_or(body, |(h, _)| h);
+    u128::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_key, parse_svg_key};
+
+    #[test]
+    fn parse_svg_key_accepts_plain_and_zoom_suffixed_paths() {
+        let fp: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let plain = format!("{fp:032x}.svg");
+        let with_zoom = format!("{fp:032x}-2000.svg");
+        assert_eq!(parse_svg_key(&plain), Some(fp));
+        assert_eq!(parse_svg_key(&with_zoom), Some(fp));
+        assert_eq!(parse_svg_key("not-hex.svg"), None);
+        assert_eq!(parse_svg_key(&format!("{fp:032x}.png")), None);
+    }
+
+    #[test]
+    fn parse_key_keeps_png_zoom_parsing() {
+        let fp: u128 = 0xdead_beef;
+        assert_eq!(
+            parse_key(&format!("{fp:032x}-2000.png")),
+            Some((fp, 2000))
+        );
+    }
+}
