@@ -53,38 +53,35 @@ function nightlyConfig(overlay, version, runNumber) {
 
 // Tauri names bundles after the product name, and GitHub rewrites the space in
 // "Typwriter Nightly", so desktop bundles are renamed to names the finalizer
-// can predict. `.app.tar.gz` must be matched before anything shorter.
+// can predict. Each format is read directly from its own bundle subdirectory
+// (non-recursively), skipping unpacked trees (.app, .AppDir) and helper tools
+// like appimage/tools/linuxdeploy-*.AppImage.
 const DESKTOP_BUNDLES = [
-  ['.app.tar.gz', arch => `_${arch}.app.tar.gz`],
-  ['.dmg', arch => `_${arch}.dmg`],
-  ['-setup.exe', arch => `_${arch}-setup.exe`],
-  ['.AppImage', () => '_amd64.AppImage'],
-  ['.deb', () => '_amd64.deb'],
-  ['.rpm', () => '_x86_64.rpm'],
+  ['macos', '.app.tar.gz', arch => `_${arch}.app.tar.gz`],
+  ['dmg', '.dmg', arch => `_${arch}.dmg`],
+  ['nsis', '-setup.exe', arch => `_${arch}-setup.exe`],
+  ['appimage', '.AppImage', () => '_amd64.AppImage'],
+  ['deb', '.deb', () => '_amd64.deb'],
+  ['rpm', '.rpm', () => '_x86_64.rpm'],
 ];
 
 function collectDesktop({ bundleDir, outDir, version, arch }) {
   fs.mkdirSync(outDir, { recursive: true });
   const collected = [];
-  const walk = dir => {
+  for (const [subDir, suffix, rename] of DESKTOP_BUNDLES) {
+    const dir = path.join(bundleDir, subDir);
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file = path.join(dir, entry.name);
-      // .app and .AppDir are the unpacked bundles the archives were made from.
-      if (entry.isDirectory()) {
-        if (!/\.(app|AppDir)$/.test(entry.name)) walk(file);
-        continue;
-      }
+      if (!entry.isFile()) continue;
       const signed = entry.name.endsWith('.sig');
       const base = signed ? entry.name.slice(0, -4) : entry.name;
-      const bundle = DESKTOP_BUNDLES.find(([suffix]) => base.endsWith(suffix));
-      if (!bundle) continue;
-      const name = `${DESKTOP_PREFIX}_${version}${bundle[1](arch)}${signed ? '.sig' : ''}`;
+      if (!base.endsWith(suffix)) continue;
+      const name = `${DESKTOP_PREFIX}_${version}${rename(arch)}${signed ? '.sig' : ''}`;
       if (collected.includes(name)) throw new Error(`Two bundles map to ${name}`);
-      fs.copyFileSync(file, path.join(outDir, name));
+      fs.copyFileSync(path.join(dir, entry.name), path.join(outDir, name));
       collected.push(name);
     }
-  };
-  walk(bundleDir);
+  }
   if (!collected.length) throw new Error(`No desktop bundles found in ${bundleDir}`);
   return collected;
 }

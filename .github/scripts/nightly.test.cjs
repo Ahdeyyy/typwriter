@@ -123,6 +123,40 @@ test('desktop bundles are renamed to predictable asset names', () => {
   assert.equal(fs.readFileSync(path.join(outDir, collected[0]), 'utf8'), 'archive');
 });
 
+test('linux bundle collection ignores nested appimage tools and non-published formats', () => {
+  const bundleDir = tempDir();
+  const outDir = tempDir();
+  const files = {
+    [`appimage/Typwriter Nightly_${version}_amd64.AppImage`]: 'real-appimage',
+    [`appimage/Typwriter Nightly_${version}_amd64.AppImage.sig`]: 'appimage-sig',
+    'appimage/Typwriter Nightly.AppDir/AppRun': 'apprun',
+    'appimage/tools/linuxdeploy-07333c6-x86_64.AppImage': 'tool-linuxdeploy',
+    'appimage/tools/linuxdeploy-plugin-appimage-x86_64.AppImage': 'tool-plugin',
+    [`deb/Typwriter Nightly_${version}_amd64.deb`]: 'deb',
+    [`deb/Typwriter Nightly_${version}_amd64.deb.sig`]: 'deb-sig',
+    [`rpm/Typwriter Nightly-${version}-1.x86_64.rpm`]: 'rpm',
+    [`rpm/Typwriter Nightly-${version}-1.x86_64.rpm.sig`]: 'rpm-sig',
+    [`pacman/Typwriter Nightly_${version}_x86_64.tar.gz`]: 'pacman',
+  };
+  for (const [name, data] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(bundleDir, name)), { recursive: true });
+    fs.writeFileSync(path.join(bundleDir, name), data);
+  }
+  const collected = collectDesktop({ bundleDir, outDir, version, arch: 'amd64' });
+  assert.deepEqual(collected.sort(), [
+    `Typwriter-Nightly_${version}_amd64.AppImage`,
+    `Typwriter-Nightly_${version}_amd64.AppImage.sig`,
+    `Typwriter-Nightly_${version}_amd64.deb`,
+    `Typwriter-Nightly_${version}_amd64.deb.sig`,
+    `Typwriter-Nightly_${version}_x86_64.rpm`,
+    `Typwriter-Nightly_${version}_x86_64.rpm.sig`,
+  ]);
+  assert.equal(
+    fs.readFileSync(path.join(outDir, `Typwriter-Nightly_${version}_amd64.AppImage`), 'utf8'),
+    'real-appimage',
+  );
+});
+
 function fixture({ release = { id: 7, upload_url: 'https://uploads.example' }, existing = [] } = {}) {
   const calls = [];
   let nextId = 100;
