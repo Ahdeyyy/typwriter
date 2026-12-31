@@ -1,18 +1,27 @@
 <script lang="ts">
 	import { Toaster as Sonner, type ToasterProps as SonnerProps } from "svelte-sonner";
 	import { mode } from "mode-watcher";
-	import { HugeiconsIcon } from "@hugeicons/svelte"
-	import { Loading03Icon } from '@hugeicons/core-free-icons';
-	import { CheckmarkCircle02Icon } from '@hugeicons/core-free-icons';
-	import { MultiplicationSignCircleIcon } from '@hugeicons/core-free-icons';
-	import { InformationCircleIcon } from '@hugeicons/core-free-icons';
-	import { Alert02Icon } from '@hugeicons/core-free-icons';
+	import { HugeiconsIcon } from "@hugeicons/svelte";
+	import {
+		Loading03Icon,
+		CheckmarkCircle02Icon,
+		MultiplicationSignCircleIcon,
+		InformationCircleIcon,
+		Alert02Icon,
+		Cancel01Icon,
+	} from "@hugeicons/core-free-icons";
 
-	let { ...restProps }: SonnerProps = $props();
+	let {
+		closeButton = true,
+		closeButtonAriaLabel = "Dismiss notification",
+		...restProps
+	}: SonnerProps = $props();
 </script>
 
 <Sonner
 	theme={mode.current}
+	{closeButton}
+	{closeButtonAriaLabel}
 	class="toaster group"
 	style="--normal-bg: var(--color-popover); --normal-text: var(--color-popover-foreground); --normal-border: var(--color-border);"
 	{...restProps}
@@ -32,4 +41,65 @@
 	{#snippet warningIcon()}
 		<HugeiconsIcon icon={Alert02Icon} strokeWidth={2} class="size-4" />
 	{/snippet}
+	{#snippet closeIcon()}
+		<HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} class="pointer-events-none size-3" />
+	{/snippet}
 </Sonner>
+
+<style>
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]
+	) {
+		position: absolute;
+		top: 0;
+		inset-inline-end: 0;
+		inset-inline-start: auto;
+		transform: translate(35%, -35%);
+		width: 22px;
+		height: 22px;
+		border: 1px solid var(--border);
+		border-radius: 9999px;
+		background: var(--popover);
+		color: var(--muted-foreground);
+		box-shadow: 0 2px 6px rgb(0 0 0 / 0.14);
+		transition:
+			background-color 150ms,
+			border-color 150ms,
+			color 150ms;
+	}
+
+	:global(
+		[data-sonner-toaster][dir="rtl"][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]
+	) {
+		transform: translate(-35%, -35%);
+	}
+
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]:hover
+			[data-close-button]:hover
+	),
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]:hover
+	) {
+		background: var(--secondary);
+		border-color: var(--border);
+		color: var(--foreground);
+	}
+
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]:focus-visible
+	) {
+		outline: none;
+		box-shadow: 0 0 0 2px var(--ring);
+		color: var(--foreground);
+	}
+</style>

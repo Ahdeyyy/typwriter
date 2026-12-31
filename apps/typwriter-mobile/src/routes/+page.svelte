@@ -4,6 +4,7 @@
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { workspace } from "#lib/stores/workspace.svelte.ts";
   import { updater } from "#lib/stores/updater.svelte.ts";
+  import { whatsNew } from "#lib/stores/whats-new.svelte.ts";
   import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { startDocumentOpening } from "#lib/document-opening.ts";
   import HomeScreen from "#lib/components/screens/home.svelte";
@@ -11,6 +12,7 @@
   import SettingsOverlay from "#lib/components/screens/settings-overlay.svelte";
   import DiagnosticsDrawer from "#lib/components/diagnostics/diagnostics-drawer.svelte";
   import ExportDrawer from "#lib/components/export/export-drawer.svelte";
+  import WhatsNewDialog from "#lib/components/whats-new-dialog.svelte";
 
   /** Reopening the last workspace on launch used to paint home for a beat and
    *  then swap to the editor. Hold the first frame on the bare background
@@ -26,6 +28,7 @@
     extensions.init();
     // Dev builds carry the committed version, so they'd always be "behind".
     if (!import.meta.env.DEV) void updater.checkPassive();
+    void whatsNew.checkAfterLaunch();
     const version = workspace.version;
     const documentOpening = startDocumentOpening();
     const restoreWorkspace = async () => {
@@ -83,3 +86,4 @@
 <SettingsOverlay />
 <DiagnosticsDrawer />
 <ExportDrawer />
+<WhatsNewDialog />

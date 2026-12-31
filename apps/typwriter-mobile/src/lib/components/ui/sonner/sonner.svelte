@@ -7,14 +7,21 @@
 		CancelCircleIcon,
 		InformationCircleIcon,
 		Alert02Icon,
+		Cancel01Icon,
 	} from "@hugeicons/core-free-icons";
 	import Icon from "#lib/components/icon.svelte";
 
-	let { ...restProps }: SonnerProps = $props();
+	let {
+		closeButton = true,
+		closeButtonAriaLabel = "Dismiss notification",
+		...restProps
+	}: SonnerProps = $props();
 </script>
 
 <Sonner
 	theme={mode.current}
+	{closeButton}
+	{closeButtonAriaLabel}
 	class="toaster group"
 	style="--normal-bg: var(--color-popover); --normal-text: var(--color-popover-foreground); --normal-border: var(--color-border);"
 	{...restProps}
@@ -34,4 +41,65 @@
 	{#snippet warningIcon()}
 		<Icon icon={Alert02Icon} class="size-5" />
 	{/snippet}
+	{#snippet closeIcon()}
+		<Icon icon={Cancel01Icon} class="pointer-events-none size-3.5" />
+	{/snippet}
 </Sonner>
+
+<style>
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]
+	) {
+		position: absolute;
+		top: 0;
+		inset-inline-end: 0;
+		inset-inline-start: auto;
+		transform: translate(30%, -30%);
+		width: 26px;
+		height: 26px;
+		border: 1px solid var(--border);
+		border-radius: 9999px;
+		background: var(--popover);
+		color: var(--muted-foreground);
+		box-shadow: 0 2px 6px rgb(0 0 0 / 0.16);
+		transition:
+			background-color 150ms,
+			border-color 150ms,
+			color 150ms;
+	}
+
+	:global(
+		[data-sonner-toaster][dir="rtl"][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]
+	) {
+		transform: translate(-30%, -30%);
+	}
+
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]:hover
+			[data-close-button]:hover
+	),
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]:active
+	) {
+		background: var(--secondary);
+		border-color: var(--border);
+		color: var(--foreground);
+	}
+
+	:global(
+		[data-sonner-toaster][data-sonner-theme]
+			[data-sonner-toast][data-styled="true"]
+			[data-close-button]:focus-visible
+	) {
+		outline: none;
+		box-shadow: 0 0 0 2px var(--ring);
+		color: var(--foreground);
+	}
+</style>

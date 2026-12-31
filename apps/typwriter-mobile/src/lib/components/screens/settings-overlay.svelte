@@ -13,9 +13,11 @@
     FavouriteIcon,
     ArrowLeft01Icon,
     ArrowRight01Icon,
+    ArrowDown01Icon,
     File02Icon,
     BookOpen01Icon,
     PuzzleIcon,
+    SparklesIcon,
   } from "@hugeicons/core-free-icons";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import Icon from "#lib/components/icon.svelte";
@@ -28,6 +30,8 @@
   import { spell } from "#lib/stores/spell.svelte.ts";
   import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { updater, type UpdateStatus } from "#lib/stores/updater.svelte.ts";
+  import { whatsNew } from "#lib/stores/whats-new.svelte.ts";
+  import { isPlaceholderReleaseBody, parseReleaseNotes } from "#lib/release-notes.ts";
   import { pickFontsDir, clearFontsDir, getFontsStatus, getTypstVersion } from "#lib/ipc/commands.ts";
   import DictionaryScreen from "./dictionary-screen.svelte";
   import ExtensionsScreen from "./extensions-screen.svelte";
@@ -163,6 +167,13 @@
 
   let version = $state("");
   let typstVersion = $state("");
+  let updateNotesOpen = $state(false);
+
+  const pendingNoteSections = $derived.by(() => {
+    const update = updater.update;
+    if (!update || isPlaceholderReleaseBody(update.notes, update.version)) return [];
+    return parseReleaseNotes(update.notes);
+  });
 
   const updateLabel: Record<UpdateStatus, string> = {
     idle: "Check for updates",
@@ -438,7 +449,19 @@
             </button>
             <div class="flex items-center justify-between">
               <span class="text-muted-foreground text-sm">Version</span>
-              <span class="text-sm tabular-nums">{version || "—"}</span>
+              <div class="flex items-center gap-2">
+                <span class="text-sm tabular-nums">{version || "—"}</span>
+                {#if version}
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium text-primary hover:bg-primary/10 focus-visible:outline-ring"
+                    onclick={() => void whatsNew.showForCurrentVersion(version)}
+                  >
+                    <Icon icon={SparklesIcon} class="size-3.5" />
+                    What's new
+                  </button>
+                {/if}
+              </div>
             </div>
             <div class="flex min-h-11 items-center justify-between gap-2">
               <span class="text-muted-foreground text-sm">Updates</span>
@@ -457,6 +480,75 @@
                 </Button>
               {/if}
             </div>
+            {#if updater.status === "available" && pendingNoteSections.length > 0}
+              <div class="rounded-lg border border-border/80 bg-muted/35">
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-foreground"
+                  aria-expanded={updateNotesOpen}
+                  onclick={() => (updateNotesOpen = !updateNotesOpen)}
+                >
+                  <span>What's new in v{updater.update?.version.replace(/^v/i, "")}</span>
+                  <Icon
+                    icon={ArrowDown01Icon}
+                    class="size-4 text-muted-foreground transition-transform {updateNotesOpen ? 'rotate-180' : ''}"
+                  />
+                </button>
+                {#if updateNotesOpen}
+                  <div class="allow-select flex flex-col gap-2.5 border-t border-border/70 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                    {#each pendingNoteSections as section, sIdx (sIdx)}
+                      <div class="flex flex-col gap-1">
+                        {#if section.heading}
+                          <p class="font-semibold text-foreground">{section.heading}</p>
+                        {/if}
+                        {#each section.blocks as block, bIdx (bIdx)}
+                          {#if block.kind === "bullet"}
+                            <p class="flex gap-2 {block.indent > 0 ? 'pl-4' : ''}">
+                              <span aria-hidden="true">•</span>
+                              <span>
+                                {#each block.spans as span, i (i)}
+                                  {#if span.kind === "strong"}
+                                    <strong class="font-medium text-foreground">{span.text}</strong>
+                                  {:else if span.kind === "code"}
+                                    <code class="rounded bg-muted px-1 py-0.5 font-mono text-[0.6875rem] text-foreground">{span.text}</code>
+                                  {:else if span.kind === "link"}
+                                    <button
+                                      type="button"
+                                      class="inline text-primary underline underline-offset-2"
+                                      onclick={() => openExternal(span.href)}
+                                    >{span.text}</button>
+                                  {:else}
+                                    {span.text}
+                                  {/if}
+                                {/each}
+                              </span>
+                            </p>
+                          {:else}
+                            <p>
+                              {#each block.spans as span, i (i)}
+                                {#if span.kind === "strong"}
+                                  <strong class="font-medium text-foreground">{span.text}</strong>
+                                {:else if span.kind === "code"}
+                                  <code class="rounded bg-muted px-1 py-0.5 font-mono text-[0.6875rem] text-foreground">{span.text}</code>
+                                {:else if span.kind === "link"}
+                                  <button
+                                    type="button"
+                                    class="inline text-primary underline underline-offset-2"
+                                    onclick={() => openExternal(span.href)}
+                                  >{span.text}</button>
+                                {:else}
+                                  {span.text}
+                                {/if}
+                              {/each}
+                            </p>
+                          {/if}
+                        {/each}
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
             <div class="flex items-center justify-between">
               <span class="text-muted-foreground text-sm">Typst</span>
               <span class="text-sm tabular-nums">{typstVersion ? `v${typstVersion}` : "—"}</span>

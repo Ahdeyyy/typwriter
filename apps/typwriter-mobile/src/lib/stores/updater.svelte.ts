@@ -53,6 +53,12 @@ export class UpdaterStore {
 
   download() {
     if (!this.update) return;
+    if (this.update.notes?.trim()) {
+      settings.setPendingReleaseNotes({
+        version: this.update.version,
+        notes: this.update.notes,
+      });
+    }
     openUrl(this.update.url).catch(() => toast.error("Couldn't open the download"));
   }
 }

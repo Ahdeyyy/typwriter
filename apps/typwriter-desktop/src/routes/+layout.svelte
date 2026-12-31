@@ -3,8 +3,10 @@
   import { onMount, untrack } from "svelte";
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { Toaster } from "#lib/components/ui/sonner/index.ts";
+  import WhatsNewDialog from "#lib/components/whats-new-dialog.svelte";
   import { installGlobalErrorLogging } from "#lib/logger.ts";
   import { updater } from "#lib/stores/updater.svelte.ts";
+  import { whatsNew } from "#lib/stores/whats-new.svelte.ts";
   import { mode, ModeWatcher, setMode, resetMode, setTheme } from "mode-watcher";
   import { app } from "@tauri-apps/api"
   import { Window } from "@tauri-apps/api/window";
@@ -211,6 +213,7 @@
     const currentWindow = Window.getCurrent();
     if (currentWindow.label === "main") {
       void initializeDocumentOpening();
+      void whatsNew.checkAfterLaunch();
       listeners.listen<void>(onShowTutorialRequest, async () => {
         if (workspace.rootPath) {
           const left = await workspace.leave();
@@ -272,4 +275,5 @@
 <ModeWatcher />
 <Tooltip.Provider>
   {@render children()}
+  <WhatsNewDialog />
 </Tooltip.Provider>

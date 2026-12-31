@@ -24,6 +24,7 @@ import type {
   ExportShareConfig,
   ExportShareResult,
   UpdateInfo,
+  ReleaseNotes,
   SystemInsets,
   SpellReport,
   ExtensionInfo,
@@ -39,6 +40,9 @@ const call = <T>(cmd: string, args?: Record<string, unknown>): ResultAsync<T, st
 
 /** Version of the Typst compiler this build links against (`sys.version`). */
 export const getTypstVersion = () => call<string>("get_typst_version");
+/** Release notes for `version` (defaults to this build's own version). */
+export const getReleaseNotes = (version?: string) =>
+  call<ReleaseNotes>("get_release_notes", { version: version ?? null });
 /** A newer build on this app's track (stable or nightly), or null. */
 export const checkForUpdate = () => call<UpdateInfo | null>("check_for_update");
 

@@ -2,7 +2,7 @@
 // there are no Rust settings commands. Writes are debounced.
 
 import { load, type Store } from "@tauri-apps/plugin-store";
-import type { AppSettings } from "#lib/ipc/types.ts";
+import type { AppSettings, PendingReleaseNotes } from "#lib/ipc/types.ts";
 
 const STORE_FILE = "settings.json";
 const SAVE_DEBOUNCE_MS = 300;
@@ -26,6 +26,11 @@ export class SettingsStore {
   lastPngScale = $state<number>(2.0);
   lastPackageMode = $state<"zip" | "folder">("zip");
   lastUpdateCheck = $state(0);
+  lastSeenVersion = $state<string | null>(null);
+  pendingReleaseNotes = $state<PendingReleaseNotes | null>(null);
+  /** True when a persisted settings object already existed before this launch
+   *  (distinguishes upgrades from older builds from a brand-new install). */
+  hadSavedSettings = $state(false);
   spellcheck = $state(true);
   spellIgnoredWords = $state<string[]>([]);
 
@@ -50,6 +55,7 @@ export class SettingsStore {
       const store = await load(STORE_FILE, { autoSave: false, defaults: {} });
       const saved = await store.get<AppSettings>("settings");
       if (saved) {
+        this.hadSavedSettings = true;
         this.editorFontSize = saved.editorFontSize ?? this.editorFontSize;
         this.showLineNumbers = saved.showLineNumbers ?? this.showLineNumbers;
         this.showInlineTitle = saved.showInlineTitle ?? this.showInlineTitle;
@@ -63,6 +69,8 @@ export class SettingsStore {
         this.lastPngScale = saved.lastPngScale ?? this.lastPngScale;
         this.lastPackageMode = saved.lastPackageMode ?? this.lastPackageMode;
         this.lastUpdateCheck = saved.lastUpdateCheck ?? this.lastUpdateCheck;
+        this.lastSeenVersion = saved.lastSeenVersion ?? this.lastSeenVersion;
+        this.pendingReleaseNotes = saved.pendingReleaseNotes ?? this.pendingReleaseNotes;
         this.spellcheck = saved.spellcheck ?? this.spellcheck;
         this.spellIgnoredWords = saved.spellIgnoredWords ?? this.spellIgnoredWords;
       }
@@ -88,6 +96,8 @@ export class SettingsStore {
       lastPngScale: this.lastPngScale,
       lastPackageMode: this.lastPackageMode,
       lastUpdateCheck: this.lastUpdateCheck,
+      lastSeenVersion: this.lastSeenVersion,
+      pendingReleaseNotes: this.pendingReleaseNotes,
       spellcheck: this.spellcheck,
       spellIgnoredWords: this.spellIgnoredWords,
     };
@@ -151,6 +161,14 @@ export class SettingsStore {
   }
   setLastUpdateCheck(at: number) {
     this.lastUpdateCheck = at;
+    this.save();
+  }
+  setLastSeenVersion(version: string | null) {
+    this.lastSeenVersion = version;
+    this.save();
+  }
+  setPendingReleaseNotes(notes: PendingReleaseNotes | null) {
+    this.pendingReleaseNotes = notes;
     this.save();
   }
   /** The workspace id (not its name) to reopen on launch. */

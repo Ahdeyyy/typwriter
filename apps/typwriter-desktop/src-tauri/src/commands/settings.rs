@@ -29,6 +29,9 @@ const KEY_UI_SETTINGS: &str = "settings.ui";
 /// Settings page round-tripping the whole struct through `set_app_settings`
 /// can't accidentally reset it via serde defaults.
 const KEY_ONBOARDING_COMPLETED: &str = "settings.onboarding_completed";
+/// Last app version the user has seen (used to display What's New after an
+/// upgrade). Stored under its own key so `set_app_settings` never overwrites it.
+const KEY_LAST_SEEN_VERSION: &str = "settings.last_seen_version";
 /// Grammar-checker configuration. Kept out of `AppSettings` for the same
 /// reason as the key above — it's a nested structure with rule maps and word
 /// lists, and `set_app_settings` round-trips the whole struct.
@@ -323,6 +326,35 @@ pub fn set_onboarding_completed(handle: AppHandle, completed: bool) {
         return;
     };
     store.set(KEY_ONBOARDING_COMPLETED, json!(completed));
+    if let Err(err) = store.save() {
+        warn!("settings: failed to save store: {err}");
+    }
+}
+
+#[tauri::command(async)]
+pub fn get_last_seen_version(handle: AppHandle) -> Option<String> {
+    let Ok(store) = handle.store(STORE_FILE) else {
+        warn!("settings: could not open {STORE_FILE}");
+        return None;
+    };
+    store
+        .get(KEY_LAST_SEEN_VERSION)
+        .and_then(|v: JsonValue| serde_json::from_value::<String>(v).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[tauri::command(async)]
+pub fn set_last_seen_version(handle: AppHandle, version: String) {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(store) = handle.store(STORE_FILE) else {
+        warn!("settings: could not open {STORE_FILE}");
+        return;
+    };
+    store.set(KEY_LAST_SEEN_VERSION, json!(trimmed));
     if let Err(err) = store.save() {
         warn!("settings: failed to save store: {err}");
     }

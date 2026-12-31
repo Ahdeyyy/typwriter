@@ -624,6 +624,23 @@ export function getTypstVersion() {
     return ResultAsync.fromPromise(invoke<string>('get_typst_version'), toErrString);
 }
 
+export interface ReleaseNotes {
+    version: string;
+    title: string | null;
+    body: string;
+    publishedAt: string | null;
+    url: string | null;
+    isNightly: boolean;
+}
+
+/** Release notes for `version` (defaults to this build's own version). */
+export function getReleaseNotes(version?: string) {
+    return ResultAsync.fromPromise(
+        invoke<ReleaseNotes>('get_release_notes', { version: version ?? null }),
+        toErrString,
+    );
+}
+
 // ─── Onboarding ─────────────────────────────────────────────────────────────────
 
 /** A single seed file for the onboarding workspace. */
@@ -651,6 +668,18 @@ export function setOnboardingCompleted(completed: boolean) {
     return ResultAsync.fromPromise(
         invoke<void>('set_onboarding_completed', { completed }),
         toErrString
+    );
+}
+
+/** Last app version the user saw, used to surface What's New after an update. */
+export function getLastSeenVersion() {
+    return ResultAsync.fromPromise(invoke<string | null>('get_last_seen_version'), toErrString);
+}
+
+export function setLastSeenVersion(version: string) {
+    return ResultAsync.fromPromise(
+        invoke<void>('set_last_seen_version', { version }),
+        toErrString,
     );
 }
 

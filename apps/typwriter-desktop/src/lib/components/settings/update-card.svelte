@@ -8,10 +8,18 @@
   import { fly } from "svelte/transition";
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import { ArrowRight02Icon, ArrowDown01Icon } from "@hugeicons/core-free-icons";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import Button from "#lib/components/ui/button/button.svelte";
+  import { logError } from "#lib/logger.ts";
   import { cn } from "#lib/utils.ts";
   import { platform } from "#lib/stores/platform.svelte.ts";
   import { updater } from "#lib/stores/updater.svelte.ts";
+  import { whatsNew } from "#lib/stores/whats-new.svelte.ts";
+  import {
+    isPlaceholderReleaseBody,
+    parseReleaseNotes,
+    type ChangeCategory,
+  } from "#lib/release-notes.ts";
 
   function formatBytes(bytes: number) {
     if (bytes < 1024 ** 2) return `${Math.round(bytes / 1024)} KB`;
@@ -43,25 +51,18 @@
     return relative.format(Math.round(hours / 24), "day");
   }
 
-  // Release notes are GitHub markdown; reduce them to headings, bullets and
-  // paragraphs rather than ship a markdown renderer for one panel.
-  type NoteLine = { kind: "heading" | "bullet" | "text"; text: string };
-  const noteLines = $derived.by<NoteLine[]>(() => {
-    if (!updater.notes) return [];
-    const clean = (t: string) =>
-      t.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/(\*\*|__|`)/g, "").trim();
-    return updater.notes
-      .split(/\r?\n/)
-      .map((raw): NoteLine | null => {
-        const line = raw.trim();
-        const heading = line.match(/^#{1,6}\s+(.*)$/);
-        if (heading) return { kind: "heading", text: clean(heading[1]) };
-        const bullet = line.match(/^[-*+]\s+(.*)$/);
-        if (bullet) return { kind: "bullet", text: clean(bullet[1]) };
-        return line ? { kind: "text", text: clean(line) } : null;
-      })
-      .filter((l): l is NoteLine => l !== null && l.text.length > 0);
+  const noteSections = $derived.by(() => {
+    if (!updater.notes || isPlaceholderReleaseBody(updater.notes, updater.version ?? "")) return [];
+    return parseReleaseNotes(updater.notes);
   });
+
+  const categoryClasses: Record<ChangeCategory, string | null> = {
+    added: "bg-primary/12 text-primary ring-1 ring-primary/20",
+    changed: "bg-secondary text-secondary-foreground ring-1 ring-border",
+    fixed: "bg-muted text-foreground/80 ring-1 ring-border/80",
+    removed: "bg-destructive/12 text-destructive ring-1 ring-destructive/25",
+    other: null,
+  };
 
   const current = $derived(
     platform.appVersion ? `v${platform.appVersion.replace(/^v/i, "")}` : "…",
@@ -160,7 +161,7 @@
           aria-hidden="true"
         ></span>
         <span class="truncate">{updater.error ?? status}</span>
-        {#if pending && noteLines.length && !downloading}
+        {#if pending && noteSections.length && !downloading}
           <button
             type="button"
             class="inline-flex shrink-0 items-center gap-0.5 rounded-sm font-medium text-foreground/80 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -173,6 +174,14 @@
               icon={ArrowDown01Icon}
               class={cn("size-3 transition-transform", notesOpen && "rotate-180")}
             />
+          </button>
+        {:else if !pending && platform.appVersion}
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center gap-0.5 rounded-sm font-medium text-foreground/80 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            onclick={() => void whatsNew.showForCurrentVersion(platform.appVersion)}
+          >
+            · What's new
           </button>
         {/if}
       </p>
@@ -189,22 +198,79 @@
     </Button>
   </div>
 
-  {#if notesOpen && pending && noteLines.length}
+  {#if notesOpen && pending && noteSections.length}
     <div
       id="update-release-notes"
-      class="max-h-56 overflow-y-auto border-t border-border px-4 py-3 text-xs leading-relaxed"
+      class="allow-select max-h-56 overflow-y-auto border-t border-border px-4 py-3 text-xs leading-relaxed"
     >
-      {#each noteLines as line, i (i)}
-        {#if line.kind === "heading"}
-          <p class="mt-3 font-semibold first:mt-0">{line.text}</p>
-        {:else if line.kind === "bullet"}
-          <p class="mt-1 flex gap-2 text-muted-foreground">
-            <span aria-hidden="true">•</span><span>{line.text}</span>
-          </p>
-        {:else}
-          <p class="mt-1 text-muted-foreground">{line.text}</p>
-        {/if}
-      {/each}
+      <div class="flex flex-col gap-3">
+        {#each noteSections as section, sIdx (sIdx)}
+          <div class="flex flex-col gap-1">
+            {#if section.heading}
+              <div>
+                {#if categoryClasses[section.category]}
+                  <span
+                    class={cn(
+                      "inline-flex items-center rounded px-1.5 py-0.5 text-[0.6875rem] font-semibold",
+                      categoryClasses[section.category],
+                    )}
+                  >
+                    {section.heading}
+                  </span>
+                {:else}
+                  <p class="font-semibold text-foreground">{section.heading}</p>
+                {/if}
+              </div>
+            {/if}
+            {#each section.blocks as block, bIdx (bIdx)}
+              {#if block.kind === "bullet"}
+                <p class={cn("flex gap-2 text-muted-foreground", block.indent > 0 && "pl-4")}>
+                  <span aria-hidden="true">•</span>
+                  <span>
+                    {#each block.spans as span, i (i)}
+                      {#if span.kind === "strong"}
+                        <strong class="font-medium text-foreground">{span.text}</strong>
+                      {:else if span.kind === "code"}
+                        <code class="rounded bg-muted px-1 py-0.5 font-mono text-[0.6875rem] text-foreground">
+                          {span.text}
+                        </code>
+                      {:else if span.kind === "link"}
+                        <button
+                          type="button"
+                          class="inline cursor-pointer text-primary underline underline-offset-2"
+                          onclick={() => openUrl(span.href).catch((err) => logError("open release link failed:", err))}
+                        >{span.text}</button>
+                      {:else}
+                        {span.text}
+                      {/if}
+                    {/each}
+                  </span>
+                </p>
+              {:else}
+                <p class="text-muted-foreground">
+                  {#each block.spans as span, i (i)}
+                    {#if span.kind === "strong"}
+                      <strong class="font-medium text-foreground">{span.text}</strong>
+                    {:else if span.kind === "code"}
+                      <code class="rounded bg-muted px-1 py-0.5 font-mono text-[0.6875rem] text-foreground">
+                        {span.text}
+                      </code>
+                    {:else if span.kind === "link"}
+                      <button
+                        type="button"
+                        class="inline cursor-pointer text-primary underline underline-offset-2"
+                        onclick={() => openUrl(span.href).catch((err) => logError("open release link failed:", err))}
+                      >{span.text}</button>
+                    {:else}
+                      {span.text}
+                    {/if}
+                  {/each}
+                </p>
+              {/if}
+            {/each}
+          </div>
+        {/each}
+      </div>
     </div>
   {/if}
 

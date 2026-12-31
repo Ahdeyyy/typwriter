@@ -21,7 +21,7 @@ use workspace::WorkspaceState;
 use world::EditorWorld;
 
 use commands::{
-    app::{get_typst_version, is_fonts_loaded, prepare_onboarding_workspace},
+    app::{get_release_notes, get_typst_version, is_fonts_loaded, prepare_onboarding_workspace},
     bibliography::parse_bibliography,
     click::{jump_from_click, jump_from_cursor},
     editor::{
@@ -53,9 +53,10 @@ use commands::{
     preview::{get_page_svg, get_zoom, set_visible_page, set_zoom, sync_preview, trigger_preview},
     search::{replace_in_workspace, search_workspace},
     settings::{
-        get_app_settings, get_export_presets, get_onboarding_completed, get_user_snippets,
-        list_font_families, list_system_font_families, set_app_settings, set_export_presets,
-        set_onboarding_completed, set_typst_font_directories, set_user_snippets,
+        get_app_settings, get_export_presets, get_last_seen_version, get_onboarding_completed,
+        get_user_snippets, list_font_families, list_system_font_families, set_app_settings,
+        set_export_presets, set_last_seen_version, set_onboarding_completed,
+        set_typst_font_directories, set_user_snippets,
     },
     vcs::{
         vcs_create_restore_point, vcs_current_id, vcs_diff_between, vcs_diff_vs_current,
@@ -327,6 +328,7 @@ pub fn run() {
             // app init
             is_fonts_loaded,
             get_typst_version,
+            get_release_notes,
             prepare_onboarding_workspace,
             // workspace / file-system
             open_document,
@@ -408,6 +410,8 @@ pub fn run() {
             set_project_snippets,
             get_onboarding_completed,
             set_onboarding_completed,
+            get_last_seen_version,
+            set_last_seen_version,
             list_font_families,
             list_system_font_families,
             set_typst_font_directories,

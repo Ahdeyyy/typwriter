@@ -192,6 +192,10 @@ export interface AppSettings {
   lastPackageMode?: "zip" | "folder";
   /** When the launch-time update check last reached the server (epoch ms). */
   lastUpdateCheck?: number;
+  /** Last app version the user saw, used to show What's New after an update. */
+  lastSeenVersion?: string | null;
+  /** Cached release notes captured when starting an update download. */
+  pendingReleaseNotes?: PendingReleaseNotes | null;
   /** Underline misspellings (and, where the device's checker reports them,
    *  grammar slips) in Typst prose. */
   spellcheck?: boolean;
@@ -224,6 +228,24 @@ export interface UpdateInfo {
   /** The APK download, opened in the browser to install over this app. */
   url: string;
   notes: string;
+}
+
+/** Release notes fetched for an installed or upcoming version (`get_release_notes`). */
+export interface ReleaseNotes {
+  version: string;
+  title: string | null;
+  body: string;
+  publishedAt: string | null;
+  url: string | null;
+  isNightly: boolean;
+}
+
+/** Release notes cached right before downloading an update so the post-update
+ *  What's New sheet renders immediately (even offline). */
+export interface PendingReleaseNotes {
+  version: string;
+  notes: string;
+  publishedAt?: string | null;
 }
 
 // ─── Export configuration ──────────────────────────────────────────────────
