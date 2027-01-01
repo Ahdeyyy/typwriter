@@ -397,7 +397,8 @@
                   {/if}
                 </DropdownMenu.Item>
                 <DropdownMenu.Separator />
-                {#each ctrl.displays as display (display.id)}
+                <!-- Keyed by index: OS monitor names are not guaranteed unique across identical displays. -->
+                {#each ctrl.displays as display, i (i)}
                   <DropdownMenu.Item onSelect={() => ctrl.chooseDisplay(display.id)}>
                     <span class="flex-1 truncate">
                       {displayLabel(display)}

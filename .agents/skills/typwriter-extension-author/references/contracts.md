@@ -14,9 +14,11 @@ No unknown fields allowed.
 | `author` | string | no | `""` | Author name/handle |
 | `entry` | string | no | `"main.typ"` | Relative `.typ` path inside extension dir |
 | `permissions` | string[] | no | `[]` | Unique subset of `["editor.edit", "paste.transform", "presentation.animate", "preview.svg"]` |
+| `uses` | string[] | no | `[]` | Up to 16 unique peer extension slugs importable via `@ext/<id>:0.1.0` (no self/cycles; stubbed with `available: false` when inactive/untrusted) |
+| `api` | `[api]` | no | `{}` | `{ exports?: string[] }` — up to 32 unique Typst identifiers exported to peers (`available`, `settings` reserved) |
 | `requires_renderer` | `"png" \| "svg"` | no | `none` | Use `"svg"` + `"preview.svg"` for animated presentations |
 | `commands` | `[[commands]]` | no | `[]` | `{ id, title, handler, description?, keywords?, default_shortcut?, when? }` |
-| `hooks` | `[hooks]` | no | `{}` | `{ on_paste?, slide_plan?, transition?, animate_element? }` |
+| `hooks` | `[hooks]` | no | `{}` | `{ on_paste?, paste_priority?, slide_plan?, transition?, animate_element? }` (`paste_priority`: `-1000..=1000`, default `50`, lower runs first) |
 | `presentation` | `[presentation]` | no | `{}` | `{ metadata_labels?: string[] }` (max 32 items, 1..64 chars) |
 | `settings` | `[[settings]]` | no | `[]` | Max 32 items |
 

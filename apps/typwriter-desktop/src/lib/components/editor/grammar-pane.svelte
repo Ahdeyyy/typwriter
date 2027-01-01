@@ -159,7 +159,10 @@
             </span>
           </div>
 
-          {#each report.lints as lint (`${lint.rule}:${lint.start}:${lint.end}`)}
+          <!-- Keyed by index rather than rule/span: a single Harper rule can
+               emit multiple lints on the same span, and a duplicate key blanks
+               the window. -->
+          {#each report.lints as lint, lintIndex (lintIndex)}
             <button
               class="group flex w-full cursor-pointer items-start gap-2 rounded-none px-6 py-1.5 text-left text-sm font-normal hover:bg-muted hover:text-foreground"
               onclick={() => void jumpToLint(filePath, lint)}

@@ -96,6 +96,29 @@ describe('computeSafeChanges', () => {
         );
         expect(res?.newDocLen).toBe(5);
     });
+
+    it('normalizes CRLF line endings so selection stays within CodeMirror doc bounds', () => {
+        const state = EditorState.create({ doc: 'start ' });
+        const inserted = 'line 1\r\nline 2\r\nline 3';
+        const eff = translateEffectToUtf16(
+            {
+                handled: true,
+                edits: [{ from: 6, to: 6, insert: inserted }],
+                cursor: null,
+                toast: null,
+            },
+            state.doc.toString(),
+        );
+        const safe = computeSafeChanges(eff.edits, state.doc.length);
+        expect(safe).not.toBeNull();
+        const c = safe!.changes[0]!;
+        const tr = state.update({
+            changes: safe!.changes,
+            selection: { anchor: Math.min(c.from + c.insert.length, safe!.newDocLen) },
+        });
+        expect(tr.state.doc.length).toBe(safe!.newDocLen);
+        expect(tr.state.selection.main.anchor).toBe(tr.state.doc.length);
+    });
 });
 
 describe('isTargetVisibleAtStep', () => {

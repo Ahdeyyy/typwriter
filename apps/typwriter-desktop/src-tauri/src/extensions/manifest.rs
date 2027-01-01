@@ -46,6 +46,14 @@ pub struct ExtensionManifest {
     pub entry: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Optional peer extension IDs this extension may import via `@ext/<id>:0.1.0`.
+    /// Only active, trusted peers that explicitly opt in via `[api].exports` are
+    /// exposed; disabled or missing peers resolve to a stub with `available = false`.
+    #[serde(default)]
+    pub uses: Vec<String>,
+    /// Optional public API surface exported to peer extensions declaring `uses = ["<id>"]`.
+    #[serde(default)]
+    pub api: ExtensionApiDef,
     /// Optional preferred preview renderer (`"png"` or `"svg"`). When `"svg"`
     /// and the extension has `"preview.svg"` permission, presentation mode
     /// automatically uses SVG rendering for animated slides.
@@ -96,6 +104,11 @@ pub struct ExtensionHooksDef {
     /// Exported Typst function invoked on paste (`(ctx) => effects`).
     #[serde(default)]
     pub on_paste: Option<String>,
+    /// Optional default order in the `on_paste` pipeline (lower runs first;
+    /// default `50`, valid range `-1000..=1000`). Users can override order in
+    /// Settings -> Extensions.
+    #[serde(default)]
+    pub paste_priority: Option<i32>,
     /// Exported Typst function returning slide notes/steps/grouping (`(deck) => plan`).
     #[serde(default)]
     pub slide_plan: Option<String>,
@@ -105,6 +118,13 @@ pub struct ExtensionHooksDef {
     /// Exported Typst function returning element-level WAAPI animation tracks.
     #[serde(default)]
     pub animate_element: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExtensionApiDef {
+    /// Exported pure Typst function names exposed to peer extensions via `@ext/<id>:0.1.0`.
+    #[serde(default)]
+    pub exports: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -262,6 +282,53 @@ impl ExtensionManifest {
                 )));
             }
         }
+        if self.uses.len() > 16 {
+            return Err(ManifestError::Invalid(
+                "uses cannot exceed 16 peer extensions".into(),
+            ));
+        }
+        let mut seen_uses = HashSet::new();
+        for peer_id in &self.uses {
+            if !is_valid_slug(peer_id) {
+                return Err(ManifestError::Invalid(format!(
+                    "invalid peer extension id {peer_id:?} in `uses`"
+                )));
+            }
+            if peer_id == &self.id {
+                return Err(ManifestError::Invalid(format!(
+                    "extension {:?} cannot list itself in `uses`",
+                    self.id
+                )));
+            }
+            if !seen_uses.insert(peer_id.as_str()) {
+                return Err(ManifestError::Invalid(format!(
+                    "duplicate peer extension id {peer_id:?} in `uses`"
+                )));
+            }
+        }
+        if self.api.exports.len() > 32 {
+            return Err(ManifestError::Invalid(
+                "api.exports cannot exceed 32 symbols".into(),
+            ));
+        }
+        let mut seen_exports = HashSet::new();
+        for sym in &self.api.exports {
+            if !is_valid_typst_ident(sym) {
+                return Err(ManifestError::Invalid(format!(
+                    "invalid identifier {sym:?} in `api.exports`"
+                )));
+            }
+            if matches!(sym.as_str(), "available" | "settings") {
+                return Err(ManifestError::Invalid(format!(
+                    "api.exports cannot use reserved name {sym:?}"
+                )));
+            }
+            if !seen_exports.insert(sym.as_str()) {
+                return Err(ManifestError::Invalid(format!(
+                    "duplicate symbol {sym:?} in `api.exports`"
+                )));
+            }
+        }
         if let Some(renderer) = &self.requires_renderer {
             if renderer != "png" && renderer != "svg" {
                 return Err(ManifestError::Invalid(format!(
@@ -342,6 +409,13 @@ impl ExtensionManifest {
                         "hook {hook_name} has invalid handler identifier {h:?}"
                     )));
                 }
+            }
+        }
+        if let Some(prio) = self.hooks.paste_priority {
+            if !(-1000..=1000).contains(&prio) {
+                return Err(ManifestError::Invalid(format!(
+                    "hooks.paste_priority ({prio}) must be in -1000..=1000"
+                )));
             }
         }
 
@@ -544,5 +618,41 @@ mod tests {
                 .expect("clamped"),
             serde_json::json!(3000)
         );
+    }
+
+    #[test]
+    fn validates_cross_extension_uses_and_api_exports() {
+        let ok = r#"
+            id = "markdown-typst"
+            name = "Markdown"
+            version = "0.1.0"
+            uses = ["latex-math"]
+
+            [api]
+            exports = ["convert_markdown"]
+        "#;
+        let m = ExtensionManifest::parse_str(ok).expect("valid uses + api");
+        assert_eq!(m.uses, vec!["latex-math"]);
+        assert_eq!(m.api.exports, vec!["convert_markdown"]);
+
+        // Reject self-dependency
+        let self_dep = r#"
+            id = "self-loop"
+            name = "Loop"
+            version = "0.1.0"
+            uses = ["self-loop"]
+        "#;
+        assert!(ExtensionManifest::parse_str(self_dep).is_err());
+
+        // Reject reserved export name
+        let reserved = r#"
+            id = "bad-api"
+            name = "Bad"
+            version = "0.1.0"
+
+            [api]
+            exports = ["available"]
+        "#;
+        assert!(ExtensionManifest::parse_str(reserved).is_err());
     }
 }

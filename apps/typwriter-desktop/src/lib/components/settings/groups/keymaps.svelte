@@ -165,7 +165,7 @@
                 {#if command.description}
                   <p class="text-xs text-muted-foreground">{command.description}</p>
                 {/if}
-                {#each conflicts as conflict (conflict.chord + conflict.other.id)}
+                {#each conflicts as conflict (`${conflict.chord}:${conflict.other.id}`)}
                   <p class="flex items-center gap-1 text-xs text-destructive">
                     <HugeiconsIcon icon={Alert02Icon} class="size-3.5 shrink-0" />
                     Also bound to "{conflict.other.label}"

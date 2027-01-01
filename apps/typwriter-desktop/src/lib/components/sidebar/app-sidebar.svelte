@@ -140,7 +140,7 @@
             {#if shownRecents.length === 0}
               <DropdownMenu.Item disabled>No recent projects</DropdownMenu.Item>
             {:else}
-              {#each shownRecents as recent (recent.path)}
+              {#each shownRecents as recent, i (i)}
                 {const isCurrent = $derived(isCurrentWorkspace(recent.path))}
                 <DropdownMenu.Item
                   class="py-2"

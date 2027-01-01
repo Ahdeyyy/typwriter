@@ -23,6 +23,7 @@ import {
     extensionsRunCommand,
     extensionsRunPaste,
     extensionsSetEnabled,
+    extensionsSetPasteOrder,
     extensionsSetSetting,
     extensionsTrustWorkspace,
     revealFileInManager,
@@ -210,6 +211,16 @@ class ExtensionsStore {
         await this.refresh();
     }
 
+    async setPasteOrder(order: string[]): Promise<void> {
+        const res = await extensionsSetPasteOrder(order);
+        if (res.isErr()) {
+            logError('extensions: setPasteOrder failed:', res.error);
+            toast.error(`Could not save paste order: ${res.error}`);
+            return;
+        }
+        await this.refresh();
+    }
+
     async createScaffold(
         id: string,
         name: string,
@@ -369,13 +380,14 @@ class ExtensionsStore {
 
         // Capture replacement range so the toast's "Keep raw" action can swap
         // the transformed snippet back to the verbatim clipboard text.
+        const normalizedRawPaste = pasteText.replace(/\r\n?/g, '\n');
         const rawFallback =
             effUtf16.edits.length === 1
                 ? {
                       from: Math.max(0, Math.min(effUtf16.edits[0]!.from, docBefore.length)),
                       insertedLen: effUtf16.edits[0]!.insert.length,
                       insertedText: effUtf16.edits[0]!.insert,
-                      rawText: pasteText,
+                      rawText: normalizedRawPaste,
                   }
                 : null;
 

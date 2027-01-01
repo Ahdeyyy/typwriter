@@ -142,7 +142,8 @@ export function translateEffectToUtf16(
   const edits = eff.edits.map((e) => {
     const from = utf8ToUtf16Offset(docText, e.from);
     const to = Math.max(from, utf8ToUtf16Offset(docText, e.to));
-    return { from, to, insert: e.insert };
+    const insert = e.insert.replace(/\r\n?/g, "\n");
+    return { from, to, insert };
   });
 
   let cursor: number | null = eff.cursor;
@@ -181,7 +182,8 @@ export function computeSafeChanges(
   const changes = edits.map((e) => {
     const from = Math.max(0, Math.min(e.from, docLen));
     const to = Math.max(from, Math.min(e.to, docLen));
-    return { from, to, insert: e.insert };
+    const insert = e.insert.replace(/\r\n?/g, "\n");
+    return { from, to, insert };
   });
   if (changes.length > 1) {
     const sorted = [...changes].sort((a, b) => a.from - b.from || a.to - b.to);

@@ -100,7 +100,7 @@
         </p>
       {:else}
         <ul>
-          {#each settings.fontDirectories as dir, i (dir)}
+          {#each settings.fontDirectories as dir, i (i)}
             <li
               class="flex items-center gap-3 px-4 py-2.5 {i > 0 ? 'border-t border-border' : ''}"
             >

@@ -92,7 +92,7 @@ Consider adding the `typwriter-extension` topic to your GitHub repository so oth
 ## 5. Pre-Publish Checklist
 
 - [ ] `extension.toml` is valid against [`extension.schema.json`](./extension.schema.json).
-- [ ] `id` is a unique lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`) and doesn't shadow `powertyp` or `latex-math` unless intentionally overriding a built-in.
+- [ ] `id` is a unique lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`) and doesn't shadow `powertyp`, `latex-math`, or `markdown-typst` unless intentionally overriding a built-in.
 - [ ] `permissions` lists only the capabilities the extension actually uses (`paste.transform` requires `editor.edit`; `requires_renderer = "svg"` requires `preview.svg`).
 - [ ] `entry` points to an existing relative `.typ` file inside the extension folder (default `"main.typ"`).
 - [ ] No `.wasm` files, symlinks, or `@preview/*` imports are included.

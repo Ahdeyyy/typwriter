@@ -5,7 +5,10 @@
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import {
     Add01Icon,
+    ArrowDown01Icon,
     ArrowRight01Icon,
+    ArrowUp01Icon,
+    DragDropVerticalIcon,
     RefreshIcon,
     Folder01Icon,
     Alert02Icon,
@@ -84,6 +87,114 @@
       parts.push("presentation");
     }
     return parts;
+  }
+
+  // ── Paste pipeline ordering ──────────────────────────────────────────────
+  const pastePipeline = $derived(
+    extensions.list
+      .filter(
+        (e) =>
+          e.valid &&
+          Boolean(e.hooks.on_paste) &&
+          e.permissions.includes("paste.transform") &&
+          e.permissions.includes("editor.edit"),
+      )
+      .sort((a, b) => (a.paste_rank ?? 999) - (b.paste_rank ?? 999) || a.id.localeCompare(b.id)),
+  );
+
+  async function movePasteStage(index: number, delta: -1 | 1) {
+    const next = index + delta;
+    if (next < 0 || next >= pastePipeline.length) return;
+    const ids = pastePipeline.map((e) => e.id);
+    [ids[index], ids[next]] = [ids[next]!, ids[index]!];
+    await extensions.setPasteOrder(ids);
+  }
+
+  let dragPasteId = $state<string | null>(null);
+  let dropPasteId = $state<string | null>(null);
+  let dropPasteSide = $state<"before" | "after">("before");
+  let pasteListEl = $state<HTMLDivElement | null>(null);
+
+  function computePasteDropTarget(clientY: number, activeId: string): { id: string; side: "before" | "after" } | null {
+    if (!pasteListEl) return null;
+    const rows = Array.from(pasteListEl.querySelectorAll<HTMLElement>("[data-paste-ext-id]"));
+    if (rows.length === 0) return null;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      const rect = row.getBoundingClientRect();
+      const rid = row.dataset.pasteExtId ?? null;
+      if (!rid) continue;
+      if (i === 0 && clientY < rect.top) {
+        return rid === activeId ? null : { id: rid, side: "before" };
+      }
+      if (i === rows.length - 1 && clientY > rect.bottom) {
+        return rid === activeId ? null : { id: rid, side: "after" };
+      }
+      if (clientY >= rect.top && clientY <= rect.bottom) {
+        if (rid === activeId) return null;
+        return { id: rid, side: clientY < rect.top + rect.height / 2 ? "before" : "after" };
+      }
+    }
+    return null;
+  }
+
+  function handlePastePointerDown(e: PointerEvent, id: string) {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest("button")) return;
+    const row = e.currentTarget as HTMLElement;
+    row.setPointerCapture(e.pointerId);
+    dragPasteId = id;
+    dropPasteId = null;
+  }
+
+  function handlePastePointerMove(e: PointerEvent) {
+    if (!dragPasteId) return;
+    if (pasteListEl) {
+      const box = pasteListEl.getBoundingClientRect();
+      const edge = 28;
+      if (e.clientY < box.top + edge) {
+        pasteListEl.scrollTop -= 8;
+      } else if (e.clientY > box.bottom - edge) {
+        pasteListEl.scrollTop += 8;
+      }
+    }
+    const target = computePasteDropTarget(e.clientY, dragPasteId);
+    if (target) {
+      dropPasteId = target.id;
+      dropPasteSide = target.side;
+    } else {
+      dropPasteId = null;
+    }
+  }
+
+  async function handlePastePointerUp(e: PointerEvent) {
+    if (!dragPasteId) return;
+    const row = e.currentTarget as HTMLElement;
+    if (row.hasPointerCapture(e.pointerId)) {
+      row.releasePointerCapture(e.pointerId);
+    }
+    const fromId = dragPasteId;
+    const target = computePasteDropTarget(e.clientY, fromId);
+    const targetId = target?.id ?? dropPasteId;
+    const side = target?.side ?? dropPasteSide;
+    dragPasteId = null;
+    dropPasteId = null;
+    if (!targetId || fromId === targetId) return;
+
+    const ids = pastePipeline.map((item) => item.id);
+    const fromIdx = ids.indexOf(fromId);
+    if (fromIdx === -1) return;
+    ids.splice(fromIdx, 1);
+    let insertIdx = ids.indexOf(targetId);
+    if (insertIdx === -1) return;
+    if (side === "after") insertIdx += 1;
+    ids.splice(insertIdx, 0, fromId);
+    await extensions.setPasteOrder(ids);
+  }
+
+  function handlePastePointerCancel() {
+    dragPasteId = null;
+    dropPasteId = null;
   }
 
   // ── New extension scaffold modal ─────────────────────────────────────────
@@ -221,7 +332,7 @@
   <SettingGroup
     title="Extensions"
     description="Typst-scripted extensions that add commands, paste transforms, and presentation animations. Click an extension to configure its settings."
-    keywords={["extensions", "plugins", "latex", "powertyp", "slides", "animations", "transitions", "typst"]}
+    keywords={["extensions", "plugins", "latex", "markdown", "powertyp", "slides", "animations", "transitions", "typst"]}
   >
     <div class="mb-4 flex flex-wrap items-center gap-2">
       <Button
@@ -265,7 +376,7 @@
       </Button>
     </div>
 
-    <div class="flex flex-col gap-2.5">
+    <div class="flex max-h-[26rem] flex-col gap-2.5 overflow-y-auto overscroll-contain pr-1">
       {#each extensions.list as ext (ext.id)}
         {const meta = $derived(summaryParts(ext))}
         <SettingMatch keywords={extensionSearchTerms(ext)}>
@@ -371,6 +482,101 @@
         </div>
       {/each}
     </div>
+
+    {#if pastePipeline.length >= 2}
+      <SettingMatch keywords={["paste", "order", "pipeline", "priority", "markdown", "latex"]}>
+        <div class="mt-6 flex flex-col gap-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="text-[0.8125rem] font-semibold tracking-[-0.01em] text-foreground">
+                Paste pipeline order
+              </h3>
+              <p class="mt-0.5 text-xs text-muted-foreground">
+                Drag to reorder — enabled paste extensions run in sequence from top to bottom.
+              </p>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              onclick={() => void extensions.setPasteOrder([])}
+            >
+              Reset order
+            </Button>
+          </div>
+
+          <div
+            bind:this={pasteListEl}
+            class="max-h-60 divide-y divide-border/60 overflow-y-auto overscroll-contain rounded-xl border border-border/80 bg-card/55 select-none"
+            role="list"
+          >
+            {#each pastePipeline as ext, idx (ext.id)}
+              {const active = $derived(ext.enabled && ext.trusted && !ext.quarantined)}
+              {const isDragging = $derived(dragPasteId === ext.id)}
+              {const isDropBefore = $derived(dropPasteId === ext.id && dropPasteSide === "before")}
+              {const isDropAfter = $derived(dropPasteId === ext.id && dropPasteSide === "after")}
+              <div
+                role="listitem"
+                data-paste-ext-id={ext.id}
+                onpointerdown={(e) => handlePastePointerDown(e, ext.id)}
+                onpointermove={handlePastePointerMove}
+                onpointerup={(e) => void handlePastePointerUp(e)}
+                onpointercancel={handlePastePointerCancel}
+                class="relative flex cursor-grab touch-none items-center justify-between gap-3 px-3.5 py-2.5 transition-opacity active:cursor-grabbing {isDragging ? 'opacity-45' : ''}"
+              >
+                {#if isDropBefore}
+                  <div class="pointer-events-none absolute inset-x-2 top-0 h-0.5 rounded-full bg-primary"></div>
+                {/if}
+                {#if isDropAfter}
+                  <div class="pointer-events-none absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-primary"></div>
+                {/if}
+
+                <div class="flex min-w-0 items-center gap-2">
+                  <HugeiconsIcon
+                    icon={DragDropVerticalIcon}
+                    class="size-3.5 shrink-0 text-muted-foreground/60"
+                  />
+                  <span class="flex size-5 shrink-0 items-center justify-center rounded bg-muted font-mono text-[0.6875rem] text-muted-foreground">
+                    {idx + 1}
+                  </span>
+                  <span class="truncate text-[0.8125rem] font-medium {active ? 'text-foreground' : 'text-muted-foreground'}">
+                    {ext.name}
+                  </span>
+                  {#if !active}
+                    <span class="rounded border border-border/70 px-1.5 py-0.5 text-[0.625rem] text-muted-foreground">
+                      Disabled
+                    </span>
+                  {/if}
+                </div>
+
+                <div class="flex shrink-0 items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    class="size-7"
+                    disabled={idx === 0}
+                    aria-label="Move {ext.name} earlier in paste pipeline"
+                    onclick={() => void movePasteStage(idx, -1)}
+                  >
+                    <HugeiconsIcon icon={ArrowUp01Icon} class="size-3.5" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    class="size-7"
+                    disabled={idx === pastePipeline.length - 1}
+                    aria-label="Move {ext.name} later in paste pipeline"
+                    onclick={() => void movePasteStage(idx, 1)}
+                  >
+                    <HugeiconsIcon icon={ArrowDown01Icon} class="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      </SettingMatch>
+    {/if}
   </SettingGroup>
 {/if}
 

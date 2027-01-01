@@ -59,6 +59,34 @@
       },
       "description": "Capabilities requested by this extension."
     },
+    "uses": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "default": [],
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$"
+      },
+      "description": "Optional peer extension IDs this extension may import via `@ext/<id>:0.1.0` when active and trusted."
+    },
+    "api": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exports": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+          },
+          "description": "Pure Typst function names exported to peer extensions declaring `uses = [\"<id>\"]` (cannot be `available` or `settings`)."
+        }
+      }
+    },
     "requires_renderer": {
       "type": "string",
       "enum": ["png", "svg"],
@@ -116,6 +144,13 @@
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$",
           "description": "Exported Typst function `(ctx) => effect` invoked on plain-text paste."
+        },
+        "paste_priority": {
+          "type": "integer",
+          "minimum": -1000,
+          "maximum": 1000,
+          "default": 50,
+          "description": "Default position in the composable `on_paste` pipeline (lower runs first; users can override order in Settings -> Extensions)."
         },
         "slide_plan": {
           "type": "string",

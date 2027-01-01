@@ -17,7 +17,7 @@ This guide walks through creating, configuring, testing, and debugging Typwriter
 
 ### Fork a built-in extension
 
-In **Settings → Extensions**, open **PowerTyp** or **LaTeX Math <-> Typst** and click **Fork to user** to copy its exact `extension.toml` and `main.typ` into `<app_data_dir>/extensions/<id>/`. You can also click **View source** to inspect them without copying.
+In **Settings → Extensions**, open **PowerTyp**, **LaTeX Math <-> Typst**, or **Markdown -> Typst** and click **Fork to user** to copy its exact `extension.toml` and `main.typ` into `<app_data_dir>/extensions/<id>/`. You can also click **View source** to inspect them without copying.
 
 ### Author with an AI agent
 

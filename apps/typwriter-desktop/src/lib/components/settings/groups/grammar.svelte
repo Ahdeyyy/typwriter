@@ -170,7 +170,7 @@
         </p>
       {:else}
         <ul>
-          {#each grammar.config.userDictionary as word, i (word)}
+          {#each grammar.config.userDictionary as word, i (i)}
             <li
               class="flex items-center gap-3 px-4 py-2 {i > 0
                 ? 'border-t border-border'
@@ -205,7 +205,7 @@
       </p>
       <div class="rounded-md border border-border">
         <ul>
-          {#each grammar.config.disabledFiles as path, i (path)}
+          {#each grammar.config.disabledFiles as path, i (i)}
             <li
               class="flex items-center gap-3 px-4 py-2 {i > 0
                 ? 'border-t border-border'

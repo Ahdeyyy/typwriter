@@ -27,7 +27,7 @@ Ask the user only if an important design detail is missing (e.g. target syntax, 
 
 ### 2. Plan minimal `extension.toml`
 
-- Pick a unique lowercase slug `id` matching `^[a-z0-9][a-z0-9_-]{0,47}$` (avoid `powertyp` and `latex-math` unless intentionally overriding a built-in).
+- Pick a unique lowercase slug `id` matching `^[a-z0-9][a-z0-9_-]{0,47}$` (avoid `powertyp`, `latex-math`, and `markdown-typst` unless intentionally overriding a built-in).
 - Set `api_version = 1`, SemVer `version` (start at `"0.1.0"`), `name`, `description`, `author`, and `entry = "main.typ"`.
 - Request **only** the permissions actually used from the 4 allowed values: `editor.edit`, `paste.transform`, `presentation.animate`, `preview.svg`.
 - Add declarative `[[settings]]` (`bool`, `string`, `number`, `select`) for anything users might want to toggle or tune.
@@ -60,7 +60,7 @@ Always import helpers from the built-in SDK instead of rewriting boilerplate:
 #### Non-negotiable sandbox rules
 
 - **No filesystem escape** — only files inside the extension folder can be imported.
-- **No `@preview/*` packages** — only `@typwriter/ext:0.1.0` is allowed.
+- **No `@preview/*` packages** — only `@typwriter/ext:0.1.0` and declared peer extensions (`uses = ["<id>"]` → `@ext/<id>:0.1.0`, exposing only `[api].exports` when active & trusted) are allowed.
 - **No WASM / `plugin`** — stripped from `global`, `std`, and `math`; `.wasm` and `\0asm` files are rejected.
 - **No introspector or `context`** — handlers are pure functions transforming JSON-marshaled inputs to return dicts/arrays.
 - **Stay fast** — `350 ms` timeout for `on_paste`, `transition`, and `animate_element`; `2000 ms` for commands and `slide_plan`. Three consecutive timeouts quarantine the extension.

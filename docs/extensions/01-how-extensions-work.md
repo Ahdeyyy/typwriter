@@ -32,7 +32,7 @@ Extensions are discovered from three scopes, ordered from lowest to highest prio
 
 | Scope | Location | Trust | Override rule |
 |---|---|---|---|
-| **Built-in** | Embedded in the app binary (`powertyp`, `latex-math`) | Always trusted | Base layer |
+| **Built-in** | Embedded in the app binary (`powertyp`, `latex-math`, `markdown-typst`) | Always trusted | Base layer |
 | **User** | `<app_data_dir>/extensions/<id>/` | Always trusted | Overrides Built-in with the same `id` |
 | **Workspace** | `<workspace>/.typwriter/extensions/<id>/` | Explicit user **Trust** required | Overrides User and Built-in with the same `id` |
 
@@ -69,7 +69,8 @@ Limits enforced when snapshotting workspace extensions:
 Every extension runs in an isolated `typst::World` (`apps/typwriter-desktop/src-tauri/src/extensions/world.rs`) that enforces these boundaries structurally:
 
 - **Filesystem isolation:** Only files inside the extension's own bundle can be read. Directory roots are canonicalized and checked with `starts_with(root)` so `..` segments and symlinks cannot escape.
-- **No Typst Universe / network packages:** `VirtualRoot::Package(_)` is denied for every package **except** the embedded virtual SDK `@typwriter/ext:0.1.0`.
+- **No Typst Universe / network packages:** `VirtualRoot::Package(_)` is denied for every package **except** the embedded virtual SDK `@typwriter/ext:0.1.0` and explicitly declared peer extensions `@ext/<id>:0.1.0`.
+- **Secure extension-to-extension calls (`@ext/<id>:0.1.0`):** An extension can opt in to exporting pure helper functions via `[api].exports = [...]`, and a consumer can declare `uses = ["<id>"]` in its `extension.toml` (visible in Settings before trusting). Typwriter mounts `@ext/<id>:0.1.0` only when the peer is active, trusted, non-quarantined, and acyclic — exposing solely its declared exports, `available: true`, and its resolved `settings`. Disabled, untrusted, or missing peers resolve to a minimal stub (`available: false`, `settings: (:)`) so callers degrade gracefully without bypassing user opt-out or gaining extra permissions.
 - **No WebAssembly plugins:** `plugin` is stripped from `global`, `std`, and `math` in the shared extension `Library`. In addition, `.wasm` file paths and any file starting with the `\0asm` magic header are rejected.
 - **Zero system font scanning:** Extensions share a single static empty `FontStore` because they return data structures (edits, animations, plans), never rendered pages.
 - **Pure evaluation:** Handlers run with `EmptyIntrospector` and `Context::none()` — they cannot inspect the user's filesystem, environment variables, or other documents beyond the JSON context passed in.
@@ -110,11 +111,13 @@ Before edits touch CodeMirror, `effects.rs` validates:
 - No overlapping edit ranges (preventing CodeMirror `RangeError`).
 - Toast messages are truncated to `400` characters and clamped to `"info" | "success" | "warning" | "error"`.
 
-### Safe Paste Abort
+### Composable Paste Pipeline & Safe Abort
 
-For `on_paste` hooks, Typwriter snapshots the CodeMirror document and selection before invoking the extension. If the user types or moves the cursor while the hook is still running, the paste result is cleanly aborted instead of applying stale edits.
+Multiple active `on_paste` extensions run in sequence as a **pipeline** rather than blocking one another. Each stage receives the previous stage's transformed `paste_text` and a `transformed_by` list of earlier extension IDs; returning `stop: true` ends the pipeline early. Users can customize the run order in **Settings → Extensions → Paste pipeline order** (defaulting to `hooks.paste_priority`, lower runs first).
 
-When an `on_paste` transform succeeds with a single edit and shows a toast, Typwriter automatically attaches a **Keep raw** action button to the toast that swaps the transformed output back to the verbatim clipboard text.
+For `on_paste` hooks, Typwriter snapshots the CodeMirror document and selection before invoking the pipeline. If the user types or moves the cursor while hooks are running, the paste result is cleanly aborted instead of applying stale edits.
+
+When the paste pipeline produces a single replacement edit and shows a toast, Typwriter automatically attaches a **Keep raw** action button to the toast that swaps the transformed output back to the verbatim clipboard text.
 
 ---
 

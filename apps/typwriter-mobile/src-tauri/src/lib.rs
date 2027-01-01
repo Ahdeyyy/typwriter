@@ -203,6 +203,7 @@ pub fn run() {
             commands::extensions::extensions_run_paste,
             commands::extensions::extensions_set_setting,
             commands::extensions::extensions_reset_settings,
+            commands::extensions::extensions_set_paste_order,
             commands::extensions::extensions_get_source,
             commands::extensions::extensions_install_from_github,
             commands::extensions::extensions_uninstall,

@@ -212,6 +212,8 @@ export const extensionsSetSetting = (id: string, key: string, value: unknown) =>
   call<null>("extensions_set_setting", { id, key, value });
 export const extensionsResetSettings = (id: string) =>
   call<null>("extensions_reset_settings", { id });
+export const extensionsSetPasteOrder = (order: string[]) =>
+  call<null>("extensions_set_paste_order", { order });
 export const extensionsGetSource = (id: string) =>
   call<ExtensionSourcePreview>("extensions_get_source", { id });
 export const extensionsInstallFromGithub = (

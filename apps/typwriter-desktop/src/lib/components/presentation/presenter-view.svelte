@@ -545,7 +545,7 @@
           {#if planWarnings.length > 0}
             <div class="mt-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[0.6875rem] text-amber-300">
               <p class="font-medium">PowerTyp hints</p>
-              {#each planWarnings as warning (warning)}
+              {#each planWarnings as warning, i (i)}
                 <p class="mt-1 opacity-90">{warning}</p>
               {/each}
             </div>

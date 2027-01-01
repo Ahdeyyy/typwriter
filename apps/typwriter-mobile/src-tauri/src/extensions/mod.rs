@@ -9,8 +9,10 @@ pub mod manifest;
 pub mod runtime;
 pub mod world;
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,19 +25,22 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_store::StoreExt;
 
 use self::builtins::{builtin_extensions, builtin_raw_source};
-use self::effects::{validate_editor_effect_with_selection, EditorEffectPayload};
+use self::effects::{
+    validate_editor_effect_with_selection, EditorEffectPayload, TextEditEffect, ToastEffect,
+};
 use self::github::{install_from_github as download_and_install_github, ExtensionInstallResult};
 use self::manifest::{
     ExtensionCommandDef, ExtensionHooksDef, ExtensionManifest, ExtensionSettingDef,
 };
-use self::runtime::{invoke_typst_function, RuntimeError};
-use self::world::{ExtensionSource, MAX_EXTENSION_FILE_BYTES};
+use self::runtime::{invoke_typst_function_with_peers, prewarm_module, RuntimeError};
+use self::world::{ExtensionSource, PeerExtension, MAX_EXTENSION_FILE_BYTES};
 
 const STORE_FILE: &str = "app_data.json";
 const KEY_EXTENSION_PREFS: &str = "extensions.prefs";
 
 const TIMEOUT_PASSIVE_MS: u64 = 400;
-const PASTE_TOTAL_BUDGET_MS: u64 = 450;
+const PASTE_TOTAL_BUDGET_MS: u64 = 1_200;
+const DEFAULT_PASTE_PRIORITY: i32 = 50;
 const TIMEOUT_COMMAND_MS: u64 = 2_500;
 const QUARANTINE_THRESHOLD: u32 = 3;
 
@@ -81,9 +86,14 @@ pub struct ExtensionInfo {
     pub quarantined: bool,
     pub last_error: Option<String>,
     pub permissions: Vec<String>,
+    pub uses: Vec<String>,
+    pub api_exports: Vec<String>,
     pub requires_renderer: Option<String>,
     pub commands: Vec<ExtensionCommandDef>,
     pub hooks: ExtensionHooksDef,
+    /// 0-based position in the `on_paste` pipeline (only set for valid
+    /// extensions that declare `hooks.on_paste`). Lower runs first.
+    pub paste_rank: Option<usize>,
     pub settings_schema: Vec<ExtensionSettingDef>,
     pub settings_values: HashMap<String, JsonValue>,
     pub dir_path: Option<String>,
@@ -109,6 +119,9 @@ struct PersistedExtensionPrefs {
     /// Per-extension setting overrides keyed by `ext_id -> (setting_key -> value)`.
     #[serde(default)]
     settings: HashMap<String, HashMap<String, JsonValue>>,
+    /// User-defined `on_paste` pipeline execution order (extension IDs, first runs first).
+    #[serde(default)]
+    paste_order: Vec<String>,
 }
 
 struct LoadedExtension {
@@ -126,10 +139,12 @@ struct LoadedExtension {
 
 struct PasteCandidate {
     id: String,
+    name: String,
     source: ExtensionSource,
     entry: String,
     handler: String,
     settings: HashMap<String, JsonValue>,
+    peers: Vec<PeerExtension>,
 }
 
 pub struct ExtensionManager {
@@ -178,7 +193,8 @@ impl ExtensionManager {
                 let prefs = load_prefs(&mgr.app_handle);
                 let has_prefs = !prefs.enabled.is_empty()
                     || !prefs.trusted_workspace_hashes.is_empty()
-                    || !prefs.settings.is_empty();
+                    || !prefs.settings.is_empty()
+                    || !prefs.paste_order.is_empty();
                 *mgr.prefs.write() = prefs;
 
                 let user_exts = mgr
@@ -357,12 +373,39 @@ impl ExtensionManager {
 
         info!("extensions: loaded {} extension(s)", loaded.len());
         *self.extensions.write() = loaded;
+        self.prewarm_paste_hooks();
         let _ = self.app_handle.emit("extensions:changed", ());
+    }
+
+    fn prewarm_paste_hooks(&self) {
+        let targets: Vec<(ExtensionSource, String, Vec<PeerExtension>)> = {
+            let prefs = self.prefs.read();
+            let exts = self.extensions.read();
+            exts.iter()
+                .filter(|e| {
+                    is_active(e, &prefs)
+                        && e.manifest.hooks.on_paste.is_some()
+                        && e.manifest.has_permission("paste.transform")
+                        && e.manifest.has_permission("editor.edit")
+                })
+                .map(|e| {
+                    (
+                        e.source.clone(),
+                        e.manifest.entry.clone(),
+                        resolve_peers_for(e, &exts, &prefs),
+                    )
+                })
+                .collect()
+        };
+        for (source, entry, peers) in targets {
+            prewarm_module(source, entry, peers);
+        }
     }
 
     pub fn list(&self) -> Vec<ExtensionInfo> {
         let prefs = self.prefs.read();
         let exts = self.extensions.read();
+        let paste_ranks = compute_paste_ranks(&exts, &prefs.paste_order);
         exts.iter()
             .map(|e| {
                 let enabled = is_enabled(e, &prefs);
@@ -384,15 +427,33 @@ impl ExtensionManager {
                     quarantined: e.quarantined,
                     last_error: e.last_error.clone(),
                     permissions: e.manifest.permissions.clone(),
+                    uses: e.manifest.uses.clone(),
+                    api_exports: e.manifest.api.exports.clone(),
                     requires_renderer: e.manifest.requires_renderer.clone(),
                     commands: e.manifest.commands.clone(),
                     hooks: e.manifest.hooks.clone(),
+                    paste_rank: paste_ranks.get(&e.manifest.id).copied(),
                     settings_schema: e.manifest.settings.clone(),
                     settings_values,
                     dir_path: e.dir_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 }
             })
             .collect()
+    }
+
+    pub fn set_paste_order(&self, order: Vec<String>) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        let deduped: Vec<String> = order
+            .into_iter()
+            .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+            .collect();
+        {
+            let mut prefs = self.prefs.write();
+            prefs.paste_order = deduped;
+            save_prefs(&self.app_handle, &prefs);
+        }
+        let _ = self.app_handle.emit("extensions:changed", ());
+        Ok(())
     }
 
     pub fn set_setting(&self, id: &str, key: &str, value: JsonValue) -> Result<(), String> {
@@ -574,6 +635,8 @@ impl ExtensionManager {
                 ext.consecutive_timeouts = 0;
                 ext.last_error = None;
             }
+            drop(exts);
+            self.prewarm_paste_hooks();
         }
         let _ = self.app_handle.emit("extensions:changed", ());
         Ok(())
@@ -631,7 +694,7 @@ impl ExtensionManager {
         command_id: &str,
         mut ctx: JsonValue,
     ) -> Result<EditorEffectPayload, String> {
-        let (source, entry, handler, can_edit, settings_map) = {
+        let (source, entry, handler, can_edit, settings_map, peers) = {
             let prefs = self.prefs.read();
             let exts = self.extensions.read();
             let ext = exts
@@ -649,6 +712,7 @@ impl ExtensionManager {
                 .iter()
                 .find(|c| c.id == command_id)
                 .ok_or_else(|| format!("command {command_id:?} not found in {ext_id:?}"))?;
+            let peers = resolve_peers_for(ext, &exts, &prefs);
             (
                 ext.source.clone(),
                 ext.manifest.entry.clone(),
@@ -656,6 +720,7 @@ impl ExtensionManager {
                 ext.manifest.has_permission("editor.edit"),
                 ext.manifest
                     .resolve_settings(prefs.settings.get(&ext.manifest.id)),
+                peers,
             )
         };
 
@@ -668,6 +733,7 @@ impl ExtensionManager {
             entry,
             handler,
             vec![ctx],
+            peers,
             TIMEOUT_COMMAND_MS,
         )?;
         let mut eff = validate_editor_effect_with_selection(&raw, sel_range)?;
@@ -680,50 +746,81 @@ impl ExtensionManager {
         Ok(eff)
     }
 
-    /// Run active `on_paste` hooks (higher scope priority first) until one
-    /// handles the pasted content.
+    /// Run active `on_paste` hooks as a composable pipeline (in user-configured
+    /// `paste_order`, falling back to `hooks.paste_priority`). Each stage
+    /// receives the previous stage's transformed `paste_text` and a
+    /// `transformed_by` list, unless an earlier hook sets `stop: true`.
     pub fn run_paste(&self, ctx: JsonValue) -> Result<EditorEffectPayload, String> {
         let candidates: Vec<PasteCandidate> = {
             let prefs = self.prefs.read();
             let exts = self.extensions.read();
-            exts.iter()
-                .rev()
+            let mut active: Vec<&LoadedExtension> = exts
+                .iter()
+                .filter(|e| {
+                    is_active(e, &prefs)
+                        && e.manifest.hooks.on_paste.is_some()
+                        && e.manifest.has_permission("paste.transform")
+                        && e.manifest.has_permission("editor.edit")
+                })
+                .collect();
+            sort_paste_extensions(&mut active, &prefs.paste_order);
+            active
+                .into_iter()
                 .filter_map(|e| {
-                    if !is_active(e, &prefs)
-                        || !e.manifest.has_permission("paste.transform")
-                        || !e.manifest.has_permission("editor.edit")
-                    {
-                        return None;
-                    }
                     let handler = e.manifest.hooks.on_paste.clone()?;
                     Some(PasteCandidate {
                         id: e.manifest.id.clone(),
+                        name: e.manifest.name.clone(),
                         source: e.source.clone(),
                         entry: e.manifest.entry.clone(),
                         handler,
                         settings: e
                             .manifest
                             .resolve_settings(prefs.settings.get(&e.manifest.id)),
+                        peers: resolve_peers_for(e, &exts, &prefs),
                     })
                 })
                 .collect()
         };
 
+        if candidates.is_empty() {
+            return Ok(EditorEffectPayload::default());
+        }
+
         let sel_range = extract_selection_range(&ctx);
+        let original_paste = ctx
+            .get("paste_text")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut current_paste = original_paste;
+        let mut transformed_by: Vec<String> = Vec::new();
+        let mut transformed_names: Vec<String> = Vec::new();
+        let mut last_toast: Option<ToastEffect> = None;
+        let mut last_cursor: Option<usize> = None;
+        let mut changed = false;
+
         let started = std::time::Instant::now();
-        let mut ctx = Some(ctx);
-        let mut iter = candidates.into_iter().peekable();
-        while let Some(cand) = iter.next() {
+        for cand in candidates {
             let remaining =
                 PASTE_TOTAL_BUDGET_MS.saturating_sub(started.elapsed().as_millis() as u64);
             if remaining < 25 {
                 break;
             }
-            let mut arg = if iter.peek().is_some() {
-                ctx.as_ref().cloned().unwrap_or(JsonValue::Null)
-            } else {
-                ctx.take().unwrap_or(JsonValue::Null)
-            };
+            let mut arg = ctx.clone();
+            if let Some(obj) = arg.as_object_mut() {
+                obj.insert("paste_text".to_string(), JsonValue::String(current_paste.clone()));
+                obj.insert(
+                    "transformed_by".to_string(),
+                    JsonValue::Array(
+                        transformed_by
+                            .iter()
+                            .cloned()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+            }
             inject_settings(&mut arg, &cand.settings);
             match self.call_with_accounting(
                 &cand.id,
@@ -731,10 +828,36 @@ impl ExtensionManager {
                 cand.entry,
                 cand.handler,
                 vec![arg],
+                cand.peers,
                 TIMEOUT_PASSIVE_MS.min(remaining),
             ) {
                 Ok(raw) => match validate_editor_effect_with_selection(&raw, sel_range) {
-                    Ok(eff) if eff.handled && !eff.edits.is_empty() => return Ok(eff),
+                    Ok(eff) if eff.handled && !eff.edits.is_empty() => {
+                        let is_single_selection_replace = eff.edits.len() == 1
+                            && sel_range.is_none_or(|(from, to)| {
+                                eff.edits[0].from == from && eff.edits[0].to == to
+                            });
+                        if is_single_selection_replace {
+                            let next_text = eff.edits[0].insert.clone();
+                            if next_text != current_paste {
+                                current_paste = next_text;
+                                changed = true;
+                                transformed_by.push(cand.id);
+                                transformed_names.push(cand.name);
+                                if eff.toast.is_some() {
+                                    last_toast = eff.toast;
+                                }
+                                last_cursor = eff.cursor;
+                            }
+                            if eff.stop {
+                                break;
+                            }
+                        } else if !changed {
+                            return Ok(eff);
+                        } else {
+                            break;
+                        }
+                    }
                     Ok(_) => continue,
                     Err(err) => {
                         self.record_error(&cand.id, err, false);
@@ -743,7 +866,36 @@ impl ExtensionManager {
                 Err(_) => continue,
             }
         }
-        Ok(EditorEffectPayload::default())
+
+        if !changed {
+            return Ok(EditorEffectPayload::default());
+        }
+
+        let (from, to) = sel_range.unwrap_or((0, 0));
+        let toast = if transformed_names.len() >= 2 {
+            Some(ToastEffect {
+                level: "info".into(),
+                message: format!("Transformed paste ({})", transformed_names.join(" → ")),
+            })
+        } else {
+            last_toast
+        };
+
+        Ok(EditorEffectPayload {
+            edits: vec![TextEditEffect {
+                from,
+                to,
+                insert: current_paste,
+            }],
+            cursor: if transformed_names.len() == 1 {
+                last_cursor
+            } else {
+                None
+            },
+            toast,
+            handled: true,
+            stop: false,
+        })
     }
 
     fn call_with_accounting(
@@ -753,9 +905,10 @@ impl ExtensionManager {
         entry: String,
         handler: String,
         args: Vec<JsonValue>,
+        peers: Vec<PeerExtension>,
         timeout_ms: u64,
     ) -> Result<JsonValue, String> {
-        match invoke_typst_function(source, entry, handler, args, timeout_ms) {
+        match invoke_typst_function_with_peers(source, entry, handler, args, peers, timeout_ms) {
             Ok(val) => {
                 let needs_reset = self.extensions.read().iter().any(|e| {
                     e.manifest.id == ext_id
@@ -848,6 +1001,121 @@ fn is_active(ext: &LoadedExtension, prefs: &PersistedExtensionPrefs) -> bool {
     is_enabled(ext, prefs) && is_trusted(ext, prefs) && !ext.quarantined
 }
 
+fn sort_paste_extensions(items: &mut [&LoadedExtension], paste_order: &[String]) {
+    let custom_pos: HashMap<&str, usize> = paste_order
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx))
+        .collect();
+    items.sort_by(|a, b| {
+        let pa = custom_pos.get(a.manifest.id.as_str()).copied();
+        let pb = custom_pos.get(b.manifest.id.as_str()).copied();
+        match (pa, pb) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => {
+                let prio_a = a.manifest.hooks.paste_priority.unwrap_or(DEFAULT_PASTE_PRIORITY);
+                let prio_b = b.manifest.hooks.paste_priority.unwrap_or(DEFAULT_PASTE_PRIORITY);
+                prio_a
+                    .cmp(&prio_b)
+                    .then_with(|| scope_rank(b.scope).cmp(&scope_rank(a.scope)))
+                    .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+            }
+        }
+    });
+}
+
+fn compute_paste_ranks(
+    exts: &[LoadedExtension],
+    paste_order: &[String],
+) -> HashMap<String, usize> {
+    let mut paste_exts: Vec<&LoadedExtension> = exts
+        .iter()
+        .filter(|e| {
+            e.valid
+                && e.manifest.hooks.on_paste.is_some()
+                && e.manifest.has_permission("paste.transform")
+                && e.manifest.has_permission("editor.edit")
+        })
+        .collect();
+    sort_paste_extensions(&mut paste_exts, paste_order);
+    paste_exts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, e)| (e.manifest.id.clone(), idx))
+        .collect()
+}
+
+fn has_dependency_cycle(start_id: &str, next_id: &str, exts: &[LoadedExtension]) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![next_id];
+    while let Some(cur) = stack.pop() {
+        if cur == start_id {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(ext) = exts.iter().find(|e| e.manifest.id == cur) {
+            for dep in &ext.manifest.uses {
+                stack.push(dep.as_str());
+            }
+        }
+    }
+    false
+}
+
+fn resolve_peers_for(
+    ext: &LoadedExtension,
+    exts: &[LoadedExtension],
+    prefs: &PersistedExtensionPrefs,
+) -> Vec<PeerExtension> {
+    if ext.manifest.uses.is_empty() {
+        return Vec::new();
+    }
+    let mut peers = Vec::with_capacity(ext.manifest.uses.len());
+    for peer_id in &ext.manifest.uses {
+        let Some(peer) = exts.iter().find(|e| e.manifest.id == *peer_id) else {
+            peers.push(PeerExtension::unavailable(peer_id));
+            continue;
+        };
+        if !is_active(peer, prefs)
+            || peer.manifest.api.exports.is_empty()
+            || has_dependency_cycle(&ext.manifest.id, peer_id, exts)
+        {
+            peers.push(PeerExtension::unavailable(peer_id));
+            continue;
+        }
+        let settings = peer
+            .manifest
+            .resolve_settings(prefs.settings.get(&peer.manifest.id));
+        let mut h = DefaultHasher::new();
+        peer.manifest.id.hash(&mut h);
+        peer.scope.hash(&mut h);
+        peer.manifest.entry.hash(&mut h);
+        peer.manifest.api.exports.hash(&mut h);
+        peer.content_hash.hash(&mut h);
+        peer.dir_path.hash(&mut h);
+        let mut keys: Vec<&String> = settings.keys().collect();
+        keys.sort();
+        for k in keys {
+            k.hash(&mut h);
+            settings[k].to_string().hash(&mut h);
+        }
+        peers.push(PeerExtension {
+            id: peer.manifest.id.clone(),
+            available: true,
+            entry: peer.manifest.entry.clone(),
+            exports: peer.manifest.api.exports.clone(),
+            settings,
+            source: Some(peer.source.clone()),
+            fingerprint: h.finish(),
+        });
+    }
+    peers
+}
+
 fn inject_settings(target: &mut JsonValue, settings: &HashMap<String, JsonValue>) {
     if let Some(obj) = target.as_object_mut() {
         let map: serde_json::Map<String, JsonValue> = settings
@@ -880,6 +1148,8 @@ fn invalid_manifest_stub(ext_dir: &Path, scope: ExtensionScope, error: String) -
             author: String::new(),
             entry: "main.typ".to_string(),
             permissions: Vec::new(),
+            uses: Vec::new(),
+            api: manifest::ExtensionApiDef::default(),
             requires_renderer: None,
             commands: Vec::new(),
             hooks: ExtensionHooksDef::default(),

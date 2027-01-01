@@ -126,6 +126,14 @@ pub fn extensions_reset_settings(
 }
 
 #[tauri::command(async)]
+pub fn extensions_set_paste_order(
+    order: Vec<String>,
+    mgr: State<'_, Arc<ExtensionManager>>,
+) -> Result<(), String> {
+    mgr.set_paste_order(order)
+}
+
+#[tauri::command(async)]
 pub fn extensions_create_scaffold(
     id: String,
     name: String,

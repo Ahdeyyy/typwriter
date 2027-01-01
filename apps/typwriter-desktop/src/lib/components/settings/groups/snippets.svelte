@@ -283,7 +283,8 @@
       </p>
     {:else}
       <div class="space-y-0.5">
-        {#each list as snippet (snippet.name)}
+        <!-- Keyed by index: hand-edited snippets.json arrays can contain duplicate names. -->
+        {#each list as snippet, snippetIndex (snippetIndex)}
           <div class="hover:bg-muted/50 group flex items-center gap-2 rounded px-2 py-1.5">
             <button
               type="button"

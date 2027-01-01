@@ -219,7 +219,7 @@ handler = "on_uppercase"`;
 							<tbody class="divide-y divide-border/70">
 								<tr>
 									<td class="px-3.5 py-2.5 font-medium">Built-in</td>
-									<td class="px-3.5 py-2.5 font-mono text-xs text-muted-foreground">powertyp, latex-math</td>
+									<td class="px-3.5 py-2.5 font-mono text-xs text-muted-foreground">powertyp, latex-math, markdown-typst</td>
 									<td class="px-3.5 py-2.5 text-muted-foreground">Always trusted</td>
 								</tr>
 								<tr>
@@ -243,7 +243,10 @@ handler = "on_uppercase"`;
 						</li>
 						<li>
 							<strong class="font-medium text-foreground">Sandbox:</strong> Only files inside the
-							extension folder and <code class="font-mono">@typwriter/ext:0.1.0</code> can be imported.
+							extension folder, <code class="font-mono">@typwriter/ext:0.1.0</code>, and explicitly
+							declared peer extensions (<code class="font-mono">uses = ["id"]</code> →
+							<code class="font-mono">@ext/&lt;id&gt;:0.1.0</code>, exposing only
+							<code class="font-mono">[api].exports</code> when active &amp; trusted) can be imported.
 							<code class="font-mono">@preview/*</code> packages and WASM plugins are blocked.
 						</li>
 						<li>
@@ -317,8 +320,9 @@ handler = "on_uppercase"`;
 						<code class="font-mono">extension.toml</code>.
 					</p>
 					<p class="text-sm leading-relaxed text-muted-foreground">
-						You can also open <strong class="font-medium text-foreground">PowerTyp</strong> or
-						<strong class="font-medium text-foreground">LaTeX Math &lt;-&gt; Typst</strong> in Settings
+						You can also open <strong class="font-medium text-foreground">PowerTyp</strong>,
+						<strong class="font-medium text-foreground">LaTeX Math &lt;-&gt; Typst</strong>, or
+						<strong class="font-medium text-foreground">Markdown -&gt; Typst</strong> in Settings
 						and click <strong class="font-medium text-foreground">View source</strong> or
 						<strong class="font-medium text-foreground">Fork to user</strong> to study and customize the
 						built-in extensions.
@@ -347,8 +351,11 @@ handler = "on_uppercase"`;
 						<h3 class="font-heading text-lg font-medium">2. Context-aware paste hook</h3>
 						<p class="text-sm text-muted-foreground">
 							Requires <code class="font-mono">permissions = ["editor.edit", "paste.transform"]</code>
-							and <code class="font-mono">[hooks] on_paste = "on_paste"</code>. Return
-							<code class="font-mono">pass()</code> to leave clipboard text untouched.
+							and <code class="font-mono">[hooks] on_paste = "on_paste"</code>. Multiple active paste
+							hooks run in a composable pipeline (configurable in Settings → Extensions; optional
+							<code class="font-mono">paste_priority</code> sets the default order). Return
+							<code class="font-mono">pass()</code> to leave text unchanged, or include
+							<code class="font-mono">stop: true</code> to skip downstream hooks.
 						</p>
 						<pre class="overflow-x-auto rounded-lg border border-border bg-muted/30 p-4 font-mono text-xs leading-relaxed"><code>{pasteTyp}</code></pre>
 					</div>

@@ -32,8 +32,13 @@ pub struct EditorEffectPayload {
     pub edits: Vec<TextEditEffect>,
     pub cursor: Option<usize>,
     pub toast: Option<ToastEffect>,
-    /// Used by `on_paste`: when `false`, Typwriter falls through to default paste.
+    /// Used by `on_paste`: when `false`, Typwriter passes the clipboard text
+    /// unchanged to the next paste hook (or default paste).
     pub handled: bool,
+    /// Used by `on_paste`: when `true`, stops the paste pipeline after this
+    /// extension instead of passing its output to downstream `on_paste` hooks.
+    #[serde(default)]
+    pub stop: bool,
 }
 
 fn parse_usize_field(
@@ -233,11 +238,17 @@ pub fn validate_editor_effect_with_selection(
         .and_then(JsonValue::as_bool)
         .unwrap_or(!edits.is_empty() || toast.is_some());
 
+    let stop = obj
+        .get("stop")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
     Ok(EditorEffectPayload {
         edits,
         cursor,
         toast,
         handled,
+        stop,
     })
 }
 

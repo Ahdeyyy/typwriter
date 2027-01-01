@@ -883,6 +883,13 @@ export function extensionsResetSettings(id: string) {
     );
 }
 
+export function extensionsSetPasteOrder(order: string[]) {
+    return ResultAsync.fromPromise(
+        invoke<void>('extensions_set_paste_order', { order }),
+        toErrString,
+    );
+}
+
 export function extensionsCreateScaffold(
     id: string,
     name: string,

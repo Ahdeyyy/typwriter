@@ -354,7 +354,17 @@
   "sum", "product", "integral", "sqrt", "root", "binom", "mat", "cases", "vec",
   "bold", "upright", "italic", "sans", "mono", "cal", "frak", "bb", "op", "lr", "mid",
   "hat", "tilde", "overline", "underline", "arrow", "dot", "cancel", "limits", "scripts",
+  "times", "approx", "equiv", "prop", "perp", "parallel", "dagger", "therefore", "because",
+  "subset", "supset", "compose", "dots", "quad", "wide", "thin", "thick", "frac", "sect",
+  "diff", "caron", "breve", "acute", "grave", "overbrace", "underbrace", "hide",
+  "prec", "succ", "star", "bullet", "circle", "diamond", "triangle", "square",
+  "aleph", "hbar", "planck", "angle", "degree", "prime", "chevron", "floor", "ceil",
+  "tack", "models", "bowtie", "smile", "frown", "flat", "natural", "sharp", "checkmark",
   "RR", "ZZ", "NN", "QQ", "CC",
+)
+
+#let _TYPST_SHORT_MATH_KEYWORDS = (
+  "and", "or", "not", "div", "top", "bot", "med", "space", "bar", "ell", "ast",
 )
 
 #let _BB_SHORTHANDS = ("C", "N", "Q", "R", "Z")
@@ -418,7 +428,11 @@
 }
 
 #let _tokenize_latex(s) = {
-  let chars = s.clusters()
+  // Normalize CRLF/CR before clustering: in Unicode grapheme clustering,
+  // `"\r\n"` is a single cluster (`!= "\n"`), which would break `%` line
+  // comments and newline handling on Windows clipboard text.
+  let norm = s.replace("\r\n", "\n").replace("\r", "\n")
+  let chars = norm.clusters()
   let n = chars.len()
   let toks = ()
   let i = 0
@@ -1742,7 +1756,7 @@
       if cmd == "\\textcolor" or cmd == "\\color" {
         let c_arg = _read_arg(toks, i + 1)
         if c_arg != none {
-          let color_name = _raw_tokens_text(c_arg.toks).trim().lower()
+          let color_name = lower(_raw_tokens_text(c_arg.toks).trim())
           if cmd == "\\textcolor" {
             let b_arg = _read_arg(toks, c_arg.next)
             if b_arg != none {
@@ -1793,11 +1807,53 @@
 #let _looks_like_math_segment(body) = {
   let t = body.trim()
   if t == "" { return false }
+  if t.contains("`") { return false }
   if t.contains("\\") { return true }
   if t.contains("^") or t.contains("_") { return true }
-  // Single variable or short algebraic formula (not currency like `$5 to $10`)
+  // Single variable or short algebraic formula (not currency like `$5 to $10` or `$50/month`)
   if t.match(regex("^[0-9,.]+(\\s|$)")) != none { return false }
+  if t.match(regex("(?i)^[0-9,.]+\\s*/\\s*(mo|month|yr|year|wk|week|day|hr|hour|user|seat|gb|mb|tb|item|unit)\\b")) != none {
+    return false
+  }
   true
+}
+
+// Skip `#box(...)[$...$]` / `#text(...)[$...$]` emitted by `\boxed` / `\textcolor`
+// so searching for a closing `$` never splits a nested Typst math wrapper.
+#let _skip_nested_typst_math_call(chars, i) = {
+  let n = chars.len()
+  if i >= n or chars.at(i) != "#" { return none }
+  let k = i + 1
+  while k < n and ((chars.at(k) >= "a" and chars.at(k) <= "z") or (chars.at(k) >= "A" and chars.at(k) <= "Z") or chars.at(k) == "_") {
+    k += 1
+  }
+  if k == i + 1 or k >= n or chars.at(k) != "(" { return none }
+  let depth = 1
+  let j = k + 1
+  let in_str = false
+  while j < n and depth > 0 {
+    let ch = chars.at(j)
+    if in_str {
+      if ch == "\\" and j + 1 < n { j += 2; continue }
+      if ch == "\"" { in_str = false }
+      j += 1
+      continue
+    }
+    if ch == "\"" { in_str = true }
+    else if ch == "(" { depth += 1 }
+    else if ch == ")" { depth -= 1 }
+    j += 1
+  }
+  if depth != 0 or j + 1 >= n or chars.at(j) != "[" or chars.at(j + 1) != "$" { return none }
+  let m = j + 2
+  while m + 1 < n {
+    if chars.at(m) == "\\" and m + 1 < n { m += 2; continue }
+    if chars.at(m) == "$" and chars.at(m + 1) == "]" {
+      return m + 2
+    }
+    m += 1
+  }
+  none
 }
 
 #let _find_closing_delim(chars, start, d1, d2) = {
@@ -1810,6 +1866,13 @@
       }
       i += 2
       continue
+    }
+    if d2 == none and d1 == "$" and chars.at(i) == "#" {
+      let skipped = _skip_nested_typst_math_call(chars, i)
+      if skipped != none {
+        i = skipped
+        continue
+      }
     }
     if d2 == none {
       if chars.at(i) == d1 { return i }
@@ -1828,61 +1891,265 @@
   chars.slice(from, to).join()
 }
 
+// Shared scanner for `#raw("...")`, fenced code blocks (`~~~` / ```` ``` ````),
+// and exact-length inline backtick spans (never crossing blank lines `\n\n`).
+// Returns the index immediately after the code construct, or `none`.
+#let _skip_code_at(chars, i) = {
+  let n = chars.len()
+  if i >= n { return none }
+  let c = chars.at(i)
+
+  // Typst `#raw("...")` string literal
+  if c == "#" and _slice_c(chars, i, calc.min(n, i + 6)) == "#raw(\"" {
+    let j = i + 6
+    while j < n and chars.at(j) != "\"" {
+      if chars.at(j) == "\\" and j + 1 < n { j += 2 } else { j += 1 }
+    }
+    if j < n and chars.at(j) == "\"" {
+      return if j + 1 < n and chars.at(j + 1) == ")" { j + 2 } else { j + 1 }
+    }
+    return n
+  }
+
+  let at_line_start = i == 0 or chars.at(i - 1) == "\n"
+  if not at_line_start {
+    // Allow up to 3 leading spaces before a fenced code block
+    let p = i - 1
+    let sp = 0
+    while p >= 0 and chars.at(p) == " " and sp < 3 {
+      sp += 1
+      p -= 1
+    }
+    if p < 0 or chars.at(p) == "\n" {
+      at_line_start = true
+    }
+  }
+
+  // Tilde fenced code block (`~~~...~~~`)
+  if c == "~" and at_line_start and i + 2 < n and chars.at(i + 1) == "~" and chars.at(i + 2) == "~" {
+    let k = 0
+    while i + k < n and chars.at(i + k) == "~" { k += 1 }
+    let j = i + k
+    while j < n and chars.at(j) != "\n" { j += 1 }
+    while j < n {
+      if chars.at(j) == "\n" {
+        let ls = j + 1
+        let sp = 0
+        while ls < n and chars.at(ls) == " " and sp < 3 { ls += 1; sp += 1 }
+        let m = 0
+        while ls + m < n and chars.at(ls + m) == "~" { m += 1 }
+        if m >= k {
+          let le = ls + m
+          while le < n and (chars.at(le) == " " or chars.at(le) == "\t") { le += 1 }
+          if le >= n or chars.at(le) == "\n" {
+            return le
+          }
+        }
+      }
+      j += 1
+    }
+    return n
+  }
+
+  // Backtick fenced code block (`k >= 3` at line start, no backticks in info string)
+  // OR inline backtick code span (exact `m == k`, never crossing a blank line `\n\n`).
+  if c == "`" {
+    let k = 0
+    while i + k < n and chars.at(i + k) == "`" { k += 1 }
+
+    if at_line_start and k >= 3 {
+      // Verify CommonMark rule: info string on opening backtick fence cannot contain `` ` ``
+      let info_end = i + k
+      let has_info_bt = false
+      while info_end < n and chars.at(info_end) != "\n" {
+        if chars.at(info_end) == "`" { has_info_bt = true; break }
+        info_end += 1
+      }
+      if not has_info_bt {
+        let j = info_end
+        while j < n {
+          if chars.at(j) == "\n" {
+            let ls = j + 1
+            let sp = 0
+            while ls < n and chars.at(ls) == " " and sp < 3 { ls += 1; sp += 1 }
+            let m = 0
+            while ls + m < n and chars.at(ls + m) == "`" { m += 1 }
+            if m >= k {
+              let le = ls + m
+              while le < n and (chars.at(le) == " " or chars.at(le) == "\t") { le += 1 }
+              if le >= n or chars.at(le) == "\n" {
+                return le
+              }
+            }
+          }
+          j += 1
+        }
+        return n
+      }
+    }
+
+    // Inline code span: exact run length `m == k`, never crossing a paragraph break (`\n\n`)
+    let j = i + k
+    while j < n {
+      if chars.at(j) == "\n" and j + 1 < n and chars.at(j + 1) == "\n" {
+        break
+      }
+      if chars.at(j) == "`" {
+        let m = 0
+        while j + m < n and chars.at(j + m) == "`" { m += 1 }
+        if m == k {
+          return j + k
+        }
+        j += m
+      } else {
+        j += 1
+      }
+    }
+    return i + k
+  }
+
+  none
+}
+
+// Determine whether a math body genuinely contains LaTeX syntax that needs
+// conversion (vs already-valid Typst math like `$x = (-b plus.minus sqrt(...))/(2 a)$`).
+// Making conversion idempotent guarantees that running `latex-math` before OR
+// after `markdown-typst` (or twice in a row) never double-converts Typst math.
+#let _body_needs_latex_conversion(body) = {
+  let t = body.trim()
+  if t == "" { return false }
+  // Definite LaTeX constructs: backslash commands/escapes or brace grouping
+  if t.contains("\\") or t.contains("{") or t.contains("}") { return true }
+  // Already-converted Typst math signatures -> never re-tokenize as LaTeX
+  if t.match(regex("\\b[A-Za-z]+\\.[A-Za-z]+\\b")) != none { return false }
+  if t.match(regex("\\b(mat|cases|lr|frac|op|bb|cal|frak|upright|bold|root|binom|overbrace|underbrace|cancel|mid|limits|scripts)\\(")) != none { return false }
+  if t.contains("#none") or t.contains("#true") or t.contains("#false") or t.contains("#box(") or t.contains("#text(") or t.contains("dif ") { return false }
+  if t.contains("_(") or t.contains("^(") { return false }
+  // Check for LaTeX implicit multi-letter products (e.g. `mc^2`, `ax^2`, `dx`)
+  // outside quoted strings
+  let no_str = t.replace(regex("\"[^\"]*\""), "")
+  for m in no_str.matches(regex("[A-Za-z]{2,}")) {
+    if m.text not in _TYPST_BUILTIN_OPS and m.text not in _TYPST_SHORT_MATH_KEYWORDS {
+      return true
+    }
+  }
+  false
+}
+
+// Detect whether the text on the current line immediately before `idx` is a
+// Markdown blockquote prefix (e.g. `> ` or `> > `).
+#let _blockquote_prefix_before(chars, idx) = {
+  let start = idx
+  while start > 0 and chars.at(start - 1) != "\n" {
+    start -= 1
+  }
+  let before = _slice_c(chars, start, idx)
+  if before.match(regex("^ {0,3}(?:> ?)+$")) != none {
+    before
+  } else {
+    ""
+  }
+}
+
+#let _strip_blockquote_prefix(body, prefix) = {
+  if prefix == "" or not body.contains("\n") { return body }
+  let out = ()
+  for line in body.split("\n") {
+    let cleaned = line.replace(regex("^ {0,3}(?:> ?)+"), "")
+    out.push(cleaned)
+  }
+  out.join("\n")
+}
+
 // Check if `raw` contains delimited math segments (`$$...$$`, `\[...\]`, `\(...\)`,
 // `\begin{...}...\end{...}`, or `$...$`) mixed with prose or multiple equations.
+// Skips backtick/tilde code blocks, inline code spans, and already-valid Typst
+// display/inline math so it composes cleanly with `markdown-typst` in any order.
 #let _convert_mixed_document(raw) = {
-  let chars = raw.clusters()
+  let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+  let chars = norm.clusters()
   let n = chars.len()
   let i = 0
-  let out = ""
+  let out = ()
   let converted_any = false
 
   while i < n {
     let c = chars.at(i)
 
+    // Preserve `#raw("...")`, fenced code blocks (`~~~` / ```` ``` ````),
+    // and inline backtick code spans verbatim.
+    if c == "#" or c == "~" or c == "`" {
+      let code_end = _skip_code_at(chars, i)
+      if code_end != none {
+        out.push(_slice_c(chars, i, code_end))
+        i = code_end
+        continue
+      }
+    }
+
     // Escaped `\$` in prose -> keep verbatim
     if c == "\\" and i + 1 < n and chars.at(i + 1) == "$" {
-      out += "\\$"
+      out.push("\\$")
       i += 2
       continue
     }
 
-    // `$$ ... $$` display math
+    // `$$ ... $$` display math (never match across blank lines `\n\n` or backticks)
     if c == "$" and i + 1 < n and chars.at(i + 1) == "$" {
       let end = _find_closing_delim(chars, i + 2, "$", "$")
       if end != none {
-        let body = _slice_c(chars, i + 2, end)
-        let conv = _convert_latex_math_body(body)
-        out += "$ " + conv + " $"
-        converted_any = true
-        i = end + 2
-        continue
+        let raw_body = _slice_c(chars, i + 2, end)
+        if not raw_body.contains("\n\n") and not raw_body.contains("`") and raw_body.trim() != "" {
+          let bq = _blockquote_prefix_before(chars, i)
+          let body = _strip_blockquote_prefix(raw_body, bq)
+          let conv = _convert_latex_math_body(body)
+          let rendered = if bq != "" and conv.contains("\n") {
+            "$ " + conv.replace("\n", "\n" + bq) + " $"
+          } else {
+            "$ " + conv + " $"
+          }
+          out.push(rendered)
+          converted_any = true
+          i = end + 2
+          continue
+        }
       }
     }
 
-    // `\[ ... \]` display math
+    // `\[ ... \]` display math (reject Typst escaped brackets spanning `$`, `\n\n`, `` ` ``, or `], [`)
     if c == "\\" and i + 1 < n and chars.at(i + 1) == "[" {
       let end = _find_closing_delim(chars, i + 2, "\\", "]")
       if end != none {
-        let body = _slice_c(chars, i + 2, end)
-        let conv = _convert_latex_math_body(body)
-        out += "$ " + conv + " $"
-        converted_any = true
-        i = end + 2
-        continue
+        let bq = _blockquote_prefix_before(chars, i)
+        let raw_body = _slice_c(chars, i + 2, end)
+        if not raw_body.contains("$") and not raw_body.contains("\n\n") and not raw_body.contains("`") and not raw_body.contains("], [") and _looks_like_math_segment(raw_body) {
+          let body = _strip_blockquote_prefix(raw_body, bq)
+          let conv = _convert_latex_math_body(body)
+          let rendered = if bq != "" and conv.contains("\n") {
+            "$ " + conv.replace("\n", "\n" + bq) + " $"
+          } else {
+            "$ " + conv + " $"
+          }
+          out.push(rendered)
+          converted_any = true
+          i = end + 2
+          continue
+        }
       }
     }
 
-    // `\( ... \)` inline math
+    // `\( ... \)` inline math (reject escaped parens spanning `$`, `\n\n`, `` ` ``, or `], [`)
     if c == "\\" and i + 1 < n and chars.at(i + 1) == "(" {
       let end = _find_closing_delim(chars, i + 2, "\\", ")")
       if end != none {
         let body = _slice_c(chars, i + 2, end)
-        let conv = _convert_latex_math_body(body)
-        out += "$" + conv + "$"
-        converted_any = true
-        i = end + 2
-        continue
+        if not body.contains("$") and not body.contains("\n\n") and not body.contains("`") and not body.contains("], [") and _looks_like_math_segment(body) {
+          let conv = _convert_latex_math_body(body)
+          out.push("$" + conv + "$")
+          converted_any = true
+          i = end + 2
+          continue
+        }
       }
     }
 
@@ -1897,7 +2164,7 @@
         if end_pos != none and (env_name in _ALIGN_ENVS or env_name in _MATRIX_ENVS or env_name in ("cases", "dcases", "cases*", "rcases", "array")) {
           let seg = rest_str.slice(0, end_pos + end_tag.len())
           let conv = _convert_latex_math_body(seg)
-          out += "$ " + conv + " $"
+          out.push("$ " + conv + " $")
           converted_any = true
           i += seg.clusters().len()
           continue
@@ -1905,17 +2172,39 @@
       }
     }
 
-    // Inline `$ ... $` (skip currency like `$5 to $10`)
+    // Single `$ ... $`: distinguish Typst display math (`$ ... $`), LaTeX inline
+    // math (`$...$`), already-valid Typst inline math, and currency (`$5 to $10`).
     if c == "$" and (i + 1 >= n or chars.at(i + 1) != "$") {
-      // Never treat `$ ` (space right after `$`) as LaTeX inline math
-      if i + 1 < n and chars.at(i + 1) != " " and chars.at(i + 1) != "\n" {
+      if i + 1 < n and (chars.at(i + 1) == " " or chars.at(i + 1) == "\n") {
+        // Typst display math (`$ ... $` or `$\n...\n$`): consume through its
+        // matching `$` so the closing `$` can NEVER pair with a later equation!
+        let end = _find_closing_delim(chars, i + 1, "$", none)
+        if end != none and end > i + 1 {
+          let body = _slice_c(chars, i + 1, end)
+          if not body.contains("\n\n") and (body.ends-with(" ") or body.ends-with("\n")) and _looks_like_math_segment(body) {
+            if _body_needs_latex_conversion(body) {
+              let conv = _convert_latex_math_body(body)
+              out.push("$ " + conv + " $")
+              converted_any = true
+            } else {
+              out.push("$" + body + "$")
+            }
+            i = end + 1
+            continue
+          }
+        }
+      } else if i + 1 < n {
         let end = _find_closing_delim(chars, i + 1, "$", none)
         if end != none and end > i + 1 {
           let body = _slice_c(chars, i + 1, end)
           if not body.contains("\n\n") and not body.ends-with(" ") and _looks_like_math_segment(body) {
-            let conv = _convert_latex_math_body(body)
-            out += "$" + conv + "$"
-            converted_any = true
+            if _body_needs_latex_conversion(body) {
+              let conv = _convert_latex_math_body(body)
+              out.push("$" + conv + "$")
+              converted_any = true
+            } else {
+              out.push("$" + body + "$")
+            }
             i = end + 1
             continue
           }
@@ -1923,11 +2212,12 @@
       }
     }
 
-    out += c
+    out.push(c)
     i += 1
   }
 
-  (text: out, converted: converted_any)
+  let joined = if out.len() == 0 { "" } else { out.join("") }
+  (text: joined, converted: converted_any)
 }
 
 #let _strip_single_outer_delim(t) = {
@@ -1960,8 +2250,9 @@
 }
 
 #let convert_latex(raw, cursor_context: "unknown", wrap_bare_in_prose: false) = {
-  let t = raw.trim()
-  if t == "" { return raw }
+  let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+  let t = norm.trim()
+  if t == "" { return norm }
 
   let in_math = cursor_context in ("math-inline", "math-block")
 
@@ -1975,11 +2266,21 @@
 
   // Case 2: Mixed prose + math or multiple delimited equations
   if not in_math and (t.contains("$$") or t.contains("\\[") or t.contains("\\(") or t.contains("\\begin{") or t.contains("$")) {
-    let mixed = _convert_mixed_document(raw)
+    let mixed = _convert_mixed_document(norm)
     if mixed.converted { return mixed.text }
+    // If the input already contained `$`, backticks, or multi-paragraph prose
+    // and `_convert_mixed_document` found no LaTeX to convert, NEVER fall
+    // through to bare-equation wrapping (which would wrap the whole document in `$...$`).
+    if t.contains("$") or t.contains("`") or t.contains("\n\n") {
+      return norm
+    }
   }
 
   // Case 3: Bare LaTeX math (no outer `$` / `\[` delimiters)
+  // Guard against ever wrapping multi-paragraph prose or Typst markup as bare math.
+  if not in_math and (t.contains("\n\n") or t.contains("`") or t.contains("#raw(") or t.contains("#table(") or t.contains("#link(") or t.contains("#quote(")) {
+    return norm
+  }
   let converted = _convert_latex_math_body(t)
   if in_math { return converted }
   if wrap_bare_in_prose and cursor_context == "prose" {
@@ -1989,13 +2290,54 @@
   converted
 }
 
+/// Strip Typst `#raw("...")`, fenced code blocks (`` ``` `` / `~~~`), and
+/// exact-length inline backtick spans using the same `_skip_code_at` scanner
+/// as `_convert_mixed_document` so detection and conversion never diverge.
+#let _strip_code_for_latex_detect(raw) = {
+  let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+  let chars = norm.clusters()
+  let n = chars.len()
+  let out = ()
+  let i = 0
+  while i < n {
+    let c = chars.at(i)
+    if c == "#" or c == "~" or c == "`" {
+      let code_end = _skip_code_at(chars, i)
+      if code_end != none {
+        i = code_end
+        continue
+      }
+    }
+    out.push(c)
+    i += 1
+  }
+  if out.len() == 0 { "" } else { out.join("") }
+}
+
 #let _looks_like_latex(text) = {
-  let t = text.trim()
-  if t.len() < 3 or t.len() > 16000 { return false }
-  // Require a matched pair with non-empty inner content (never match `"$$$"` or bare `"$$"`).
-  if t.match(regex("\\$\\$[^$]+\\$\\$")) != none { return true }
-  if t.contains("\\[") and t.contains("\\]") { return true }
-  if t.contains("\\(") and t.contains("\\)") { return true }
+  let raw_t = text.replace("\r\n", "\n").replace("\r", "\n").trim()
+  if raw_t.len() < 3 or raw_t.len() > 16000 { return false }
+  let t = _strip_code_for_latex_detect(raw_t)
+  if t.trim().len() < 3 { return false }
+  // Require a matched pair with non-empty inner content and no blank-line / backtick span.
+  for m in t.matches(regex("\\$\\$([^$]+)\\$\\$")) {
+    let inner = m.captures.at(0)
+    if inner.trim() != "" and not inner.contains("\n\n") and not inner.contains("`") {
+      return true
+    }
+  }
+  for m in t.matches(regex("\\\\\\[([^$]*?)\\\\\\]")) {
+    let inner = m.captures.at(0)
+    if inner.trim() != "" and not inner.contains("\n\n") and not inner.contains("`") and not inner.contains("], [") and _looks_like_math_segment(inner) {
+      return true
+    }
+  }
+  for m in t.matches(regex("\\\\\\(([^$]*?)\\\\\\)")) {
+    let inner = m.captures.at(0)
+    if inner.trim() != "" and not inner.contains("\n\n") and not inner.contains("`") and not inner.contains("], [") and _looks_like_math_segment(inner) {
+      return true
+    }
+  }
   // Check ALL backslash commands so an earlier non-math macro (`\ref{eq1}`) or
   // path never masks a genuine LaTeX math command later in the paste.
   for m in t.matches(regex("\\\\[A-Za-z]{2,}")) {
@@ -2267,7 +2609,7 @@
 
 #let _convert_typst_math_body(raw, depth: 0) = {
   if depth > 20 { return raw }
-  let s = raw.trim()
+  let s = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
   let chars = s.clusters()
   let n = chars.len()
   let parts = ()
@@ -2696,6 +3038,13 @@
   out
 }
 
+/// Public API helper for peer extensions (`@ext/latex-math:0.1.0`) so callers
+/// automatically respect the user's `fraction_style` and `differential_style`.
+#let convert_latex_with_settings(raw, settings: (:), cursor_context: "unknown", wrap_bare_in_prose: false) = {
+  let converted = convert_latex(raw, cursor_context: cursor_context, wrap_bare_in_prose: wrap_bare_in_prose)
+  _apply_style_prefs(converted, (settings: settings))
+}
+
 /// When the user invokes a convert command with no selection, find the enclosing
 /// equation (`$$...$$`, `\[...\]`, `\(...\)`, or `$...$`) around the cursor —
 /// or, for LaTeX -> Typst, the current line if it looks like LaTeX.
@@ -2843,7 +3192,7 @@
   }
   let converted = convert_latex(pasted, cursor_context: cursor_ctx, wrap_bare_in_prose: true)
   converted = _apply_style_prefs(converted, ctx)
-  if converted == pasted {
+  if converted == pasted.replace("\r\n", "\n").replace("\r", "\n") {
     return (handled: false)
   }
   (

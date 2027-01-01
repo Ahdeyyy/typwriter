@@ -18,7 +18,7 @@ use typst::syntax::Span;
 use typst::utils::Protected;
 use typst::{World, WorldExt};
 
-use super::world::{ExtensionSource, ExtensionWorld};
+use super::world::{compute_peers_fingerprint, ExtensionSource, ExtensionWorld, PeerExtension};
 
 /// Maximum serialized JSON payload an extension call may return (4 MiB).
 const MAX_RETURN_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -49,7 +49,7 @@ impl io::Write for BoundedCounter {
 
 /// Maximum concurrent extension worker threads (prevents thread exhaustion if
 /// a misbehaving extension repeatedly times out before being quarantined).
-const MAX_CONCURRENT_WORKERS: usize = 8;
+const MAX_CONCURRENT_WORKERS: usize = 16;
 
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -119,6 +119,17 @@ pub fn invoke_typst_function(
     args_json: Vec<JsonValue>,
     timeout_ms: u64,
 ) -> Result<JsonValue, RuntimeError> {
+    invoke_typst_function_with_peers(source, entry, handler, args_json, Vec::new(), timeout_ms)
+}
+
+pub fn invoke_typst_function_with_peers(
+    source: ExtensionSource,
+    entry: String,
+    handler: String,
+    args_json: Vec<JsonValue>,
+    peers: Vec<PeerExtension>,
+    timeout_ms: u64,
+) -> Result<JsonValue, RuntimeError> {
     let slot = WorkerSlotGuard::try_acquire().ok_or(RuntimeError::Busy)?;
     let (tx, rx) = mpsc::channel();
 
@@ -129,7 +140,7 @@ pub fn invoke_typst_function(
             // even if the caller already timed out.
             let _slot = slot;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                invoke_sync(source, &entry, &handler, args_json)
+                invoke_sync(source, &entry, &handler, args_json, peers)
             }));
             let outcome = match result {
                 Ok(res) => res,
@@ -151,18 +162,32 @@ pub fn invoke_typst_function(
     }
 }
 
+/// Warm an extension's evaluated Typst module cache on a background thread so
+/// the first passive `on_paste` invocation doesn't pay cold-start eval cost.
+pub fn prewarm_module(source: ExtensionSource, entry: String, peers: Vec<PeerExtension>) {
+    let _ = thread::Builder::new()
+        .name("ext-prewarm".into())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = load_or_eval_module(source, &entry, peers);
+            }));
+        });
+}
+
 fn load_or_eval_module(
     source: ExtensionSource,
     entry: &str,
+    peers: Vec<PeerExtension>,
 ) -> Result<(Arc<ExtensionWorld>, Module), RuntimeError> {
+    let peers_fp = compute_peers_fingerprint(&peers);
     match &source {
         ExtensionSource::Memory(bundle) => {
-            if let Some(cached) = bundle.cached_module(entry) {
+            if let Some(cached) = bundle.cached_module(entry, peers_fp) {
                 return Ok(cached);
             }
         }
         ExtensionSource::Directory(bundle) => {
-            if let Some(cached) = bundle.cached_module(entry) {
+            if let Some(cached) = bundle.cached_module(entry, peers_fp) {
                 return Ok(cached);
             }
         }
@@ -177,7 +202,9 @@ fn load_or_eval_module(
         ExtensionSource::Memory(_) => None,
     };
 
-    let world = Arc::new(ExtensionWorld::new(source, entry).map_err(RuntimeError::World)?);
+    let world = Arc::new(
+        ExtensionWorld::new_with_peers(source, entry, peers).map_err(RuntimeError::World)?,
+    );
     let main_src = world
         .main_source()
         .map_err(|e| RuntimeError::World(format!("cannot read entry {entry:?}: {e}")))?;
@@ -196,11 +223,23 @@ fn load_or_eval_module(
     )
     .map_err(|diags| RuntimeError::Eval(format_diagnostics(&world, &diags)))?;
 
+    let stamps = world.read_stamps();
     if let Some(bundle) = mem_ref {
-        bundle.store_module(entry.to_string(), Arc::clone(&world), module.clone());
+        bundle.store_module(
+            entry.to_string(),
+            peers_fp,
+            Arc::clone(&world),
+            module.clone(),
+            stamps,
+        );
     } else if let Some(bundle) = dir_ref {
-        let stamps = world.read_stamps();
-        bundle.store_module(entry.to_string(), Arc::clone(&world), module.clone(), stamps);
+        bundle.store_module(
+            entry.to_string(),
+            peers_fp,
+            Arc::clone(&world),
+            module.clone(),
+            stamps,
+        );
     }
 
     Ok((world, module))
@@ -211,8 +250,9 @@ fn invoke_sync(
     entry: &str,
     handler: &str,
     args_json: Vec<JsonValue>,
+    peers: Vec<PeerExtension>,
 ) -> Result<JsonValue, RuntimeError> {
-    let (world, module) = load_or_eval_module(source, entry)?;
+    let (world, module) = load_or_eval_module(source, entry, peers)?;
 
     let binding = module
         .scope()

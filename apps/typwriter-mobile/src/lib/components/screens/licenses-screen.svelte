@@ -77,7 +77,7 @@
             </summary>
             <!-- Only mount long legal text while expanded. -->
             {#if expanded[id]}
-              {#each pkg.notices as notice (notice.title + notice.text)}
+              {#each pkg.notices as notice, i (i)}
                 <div class="border-t p-3">
                   <h3 class="text-muted-foreground mb-2 break-words text-xs font-medium">{notice.title}</h3>
                   <pre class={[

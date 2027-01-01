@@ -72,7 +72,8 @@ Click **Reload** in **Settings → Extensions** (or run `Reload extensions` from
 
 ## Built-in Extensions
 
-Typwriter ships two built-in extensions that exercise the exact same sandbox and validation pipeline as third-party extensions. You can inspect their source or click **Fork to user** in **Settings → Extensions** to study or customize them:
+Typwriter ships three built-in extensions that exercise the exact same sandbox and validation pipeline as third-party extensions. You can inspect their source or click **Fork to user** in **Settings → Extensions** to study or customize them:
 
 - **PowerTyp (`powertyp`)** — PowerPoint-style slide transitions (`fade`, `push-left`, `push-right`, `slide-up`, `zoom`, `wipe`), auto-stepped SVG element builds (`#reveal`, `#emphasis`, `#exit`), Magic Move (`#morph`), and speaker notes (including Touying/Polylux `<pdfpc>` support). Keeps `.typ` files 100% standard Typst for clean PDF export.
-- **LaTeX Math <-> Typst (`latex-math`)** — Bidirectional conversion via commands (`Mod-Shift-L` for LaTeX → Typst) and context-aware paste transform with a one-click **Keep raw** undo button on the toast.
+- **LaTeX Math <-> Typst (`latex-math`)** — Bidirectional conversion via commands (`Mod-Shift-L` for LaTeX → Typst) and context-aware paste transform with a one-click **Keep raw** undo button on the toast. Exports `convert_latex`, `convert_typst_to_latex`, and `convert_latex_with_settings` via `[api]` for peer extensions.
+- **Markdown -> Typst (`markdown-typst`)** — Converts Markdown headings, emphasis, lists, links, images, fenced code blocks, blockquotes, GFM tables, and footnotes into idiomatic Typst via commands (`Mod-Shift-M` for selection, plus full-document conversion) and context-aware paste transform with a one-click **Keep raw** undo button on the toast. Uses `@ext/latex-math:0.1.0` to also convert embedded LaTeX equations whenever `latex-math` is enabled.

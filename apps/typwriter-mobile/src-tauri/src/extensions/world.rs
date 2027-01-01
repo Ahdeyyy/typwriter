@@ -11,13 +11,16 @@
 //! - **Zero font scanning:** Shares a single static empty `FontStore` so
 //!   evaluation never waits on system font discovery.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::SystemTime;
 
 use chrono::Datelike;
 use parking_lot::Mutex;
+use serde_json::Value as JsonValue;
 use typst::diag::{FileError, FileResult};
 use typst::foundations::{Binding, Bytes, Datetime, Duration, Module, Scope, Value};
 use typst::syntax::package::{PackageSpec, PackageVersion};
@@ -52,6 +55,130 @@ fn is_typwriter_sdk(spec: &PackageSpec) -> bool {
                 minor: 1,
                 patch: 0,
             }
+}
+
+fn is_peer_ext_package(spec: &PackageSpec) -> bool {
+    spec.namespace == "ext"
+        && spec.version
+            == PackageVersion {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            }
+}
+
+/// A resolved peer extension exposed to a caller that explicitly declared
+/// `uses = ["<id>"]` in its `extension.toml`.
+#[derive(Clone, Debug)]
+pub struct PeerExtension {
+    pub id: String,
+    pub available: bool,
+    pub entry: String,
+    pub exports: Vec<String>,
+    pub settings: HashMap<String, JsonValue>,
+    pub source: Option<ExtensionSource>,
+    pub fingerprint: u64,
+}
+
+impl PeerExtension {
+    pub fn unavailable(id: impl Into<String>) -> Self {
+        let id = id.into();
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        false.hash(&mut h);
+        Self {
+            id,
+            available: false,
+            entry: String::new(),
+            exports: Vec::new(),
+            settings: HashMap::new(),
+            source: None,
+            fingerprint: h.finish(),
+        }
+    }
+}
+
+pub fn compute_peers_fingerprint(peers: &[PeerExtension]) -> u64 {
+    let mut h = DefaultHasher::new();
+    peers.len().hash(&mut h);
+    for p in peers {
+        p.id.hash(&mut h);
+        p.available.hash(&mut h);
+        p.fingerprint.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn escape_typst_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_to_typst_literal(val: &JsonValue) -> String {
+    match val {
+        JsonValue::Null => "none".to_string(),
+        JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonValue::Number(n) => n.to_string(),
+        JsonValue::String(s) => format!("\"{}\"", escape_typst_string(s)),
+        JsonValue::Array(arr) => {
+            if arr.is_empty() {
+                "()".to_string()
+            } else if arr.len() == 1 {
+                format!("({},)", json_to_typst_literal(&arr[0]))
+            } else {
+                let items: Vec<String> = arr.iter().map(json_to_typst_literal).collect();
+                format!("({})", items.join(", "))
+            }
+        }
+        JsonValue::Object(map) => {
+            if map.is_empty() {
+                "(:)".to_string()
+            } else {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let entries: Vec<String> = keys
+                    .into_iter()
+                    .map(|k| {
+                        format!(
+                            "\"{}\": {}",
+                            escape_typst_string(k),
+                            json_to_typst_literal(&map[k])
+                        )
+                    })
+                    .collect();
+                format!("({})", entries.join(", "))
+            }
+        }
+    }
+}
+
+fn settings_to_typst_dict(settings: &HashMap<String, JsonValue>) -> String {
+    if settings.is_empty() {
+        return "(:)".to_string();
+    }
+    let mut keys: Vec<&String> = settings.keys().collect();
+    keys.sort();
+    let entries: Vec<String> = keys
+        .into_iter()
+        .map(|k| {
+            format!(
+                "\"{}\": {}",
+                escape_typst_string(k),
+                json_to_typst_literal(&settings[k])
+            )
+        })
+        .collect();
+    format!("({})", entries.join(", "))
 }
 
 /// Shared sandboxed standard library constructed once per process.
@@ -112,6 +239,7 @@ pub enum ExtensionSource {
 #[derive(Debug)]
 struct CachedDirModule {
     entry: String,
+    peers_fp: u64,
     world: Arc<ExtensionWorld>,
     module: Module,
     stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
@@ -128,10 +256,14 @@ impl DirectoryBundle {
         &self.dir
     }
 
-    pub(crate) fn cached_module(&self, entry: &str) -> Option<(Arc<ExtensionWorld>, Module)> {
+    pub(crate) fn cached_module(
+        &self,
+        entry: &str,
+        peers_fp: u64,
+    ) -> Option<(Arc<ExtensionWorld>, Module)> {
         let mut guard = self.cached_module.lock();
         let cached = guard.as_ref()?;
-        if cached.entry != entry {
+        if cached.entry != entry || cached.peers_fp != peers_fp {
             return None;
         }
         let fresh = !cached.stamps.is_empty()
@@ -151,6 +283,7 @@ impl DirectoryBundle {
     pub(crate) fn store_module(
         self: &Arc<Self>,
         entry: String,
+        peers_fp: u64,
         world: Arc<ExtensionWorld>,
         module: Module,
         stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
@@ -160,6 +293,7 @@ impl DirectoryBundle {
         }
         *self.cached_module.lock() = Some(CachedDirModule {
             entry,
+            peers_fp,
             world,
             module,
             stamps,
@@ -185,7 +319,7 @@ impl DirectoryBundle {
 #[derive(Debug)]
 pub struct MemoryBundle {
     files: Arc<HashMap<String, Bytes>>,
-    cached_module: Mutex<Option<(String, Arc<ExtensionWorld>, Module)>>,
+    cached_module: Mutex<Option<(String, u64, Arc<ExtensionWorld>, Module, Vec<(PathBuf, Option<SystemTime>, u64)>)>>,
 }
 
 impl MemoryBundle {
@@ -193,18 +327,38 @@ impl MemoryBundle {
         &self.files
     }
 
-    pub(crate) fn cached_module(&self, entry: &str) -> Option<(Arc<ExtensionWorld>, Module)> {
-        let guard = self.cached_module.lock();
-        let (cached_entry, world, module) = guard.as_ref()?;
-        if cached_entry == entry {
+    pub(crate) fn cached_module(
+        &self,
+        entry: &str,
+        peers_fp: u64,
+    ) -> Option<(Arc<ExtensionWorld>, Module)> {
+        let mut guard = self.cached_module.lock();
+        let (cached_entry, cached_fp, world, module, peer_stamps) = guard.as_ref()?;
+        if cached_entry != entry || *cached_fp != peers_fp {
+            return None;
+        }
+        let fresh = peer_stamps.iter().all(|(path, mtime, len)| {
+            std::fs::metadata(path)
+                .ok()
+                .is_some_and(|m| m.modified().ok() == *mtime && m.len() == *len)
+        });
+        if fresh {
             Some((Arc::clone(world), module.clone()))
         } else {
+            *guard = None;
             None
         }
     }
 
-    pub(crate) fn store_module(&self, entry: String, world: Arc<ExtensionWorld>, module: Module) {
-        *self.cached_module.lock() = Some((entry, world, module));
+    pub(crate) fn store_module(
+        &self,
+        entry: String,
+        peers_fp: u64,
+        world: Arc<ExtensionWorld>,
+        module: Module,
+        peer_stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    ) {
+        *self.cached_module.lock() = Some((entry, peers_fp, world, module, peer_stamps));
     }
 }
 
@@ -246,8 +400,16 @@ enum WorldStore {
 }
 
 #[derive(Debug)]
+struct ResolvedPeer {
+    toml_manifest: Bytes,
+    bridge_source: Bytes,
+    store: Option<WorldStore>,
+}
+
+#[derive(Debug)]
 pub struct ExtensionWorld {
     source_store: WorldStore,
+    peers: HashMap<String, ResolvedPeer>,
     main_id: FileId,
     sources: Mutex<HashMap<FileId, Source>>,
     files: Mutex<HashMap<FileId, Bytes>>,
@@ -262,8 +424,28 @@ fn map_io_err(path: PathBuf, err: std::io::Error) -> FileError {
     }
 }
 
+fn to_world_store(source: ExtensionSource) -> Result<WorldStore, String> {
+    match source {
+        ExtensionSource::Memory(bundle) => Ok(WorldStore::Memory(Arc::clone(bundle.files()))),
+        ExtensionSource::Directory(bundle) => {
+            let dir = bundle.dir();
+            let canon = dunce::canonicalize(dir)
+                .map_err(|e| format!("failed to canonicalize extension dir {dir:?}: {e}"))?;
+            Ok(WorldStore::Directory(canon))
+        }
+    }
+}
+
 impl ExtensionWorld {
     pub fn new(source_store: ExtensionSource, entry: &str) -> Result<Self, String> {
+        Self::new_with_peers(source_store, entry, Vec::new())
+    }
+
+    pub fn new_with_peers(
+        source_store: ExtensionSource,
+        entry: &str,
+        peers: Vec<PeerExtension>,
+    ) -> Result<Self, String> {
         let normalized = entry.replace('\\', "/");
         let vpath = VirtualPath::new(&normalized)
             .map_err(|e| format!("invalid extension entry path {entry:?}: {e:?}"))?;
@@ -271,19 +453,57 @@ impl ExtensionWorld {
 
         // Canonicalize directory roots once up front so containment checks
         // below cannot be defeated by symlinks or `..` segments.
-        let world_store = match source_store {
-            ExtensionSource::Memory(bundle) => WorldStore::Memory(Arc::clone(bundle.files())),
-            ExtensionSource::Directory(bundle) => {
-                let dir = bundle.dir();
-                let canon = dunce::canonicalize(dir).map_err(|e| {
-                    format!("failed to canonicalize extension dir {dir:?}: {e}")
-                })?;
-                WorldStore::Directory(canon)
-            }
-        };
+        let world_store = to_world_store(source_store)?;
+
+        let mut peer_map = HashMap::with_capacity(peers.len());
+        for peer in peers {
+            let pkg_toml = format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentrypoint = \"__typwriter_api.typ\"\n",
+                peer.id
+            );
+            let (bridge_src, store) = if peer.available && !peer.exports.is_empty() {
+                if let Some(src) = peer.source {
+                    match to_world_store(src) {
+                        Ok(ws) => {
+                            let peer_entry = escape_typst_string(&peer.entry.replace('\\', "/"));
+                            let export_list = peer.exports.join(", ");
+                            let settings_dict = settings_to_typst_dict(&peer.settings);
+                            let bridge = format!(
+                                "#import \"{peer_entry}\": {export_list}\n#let available = true\n#let settings = {settings_dict}\n"
+                            );
+                            (bridge, Some(ws))
+                        }
+                        Err(_) => (
+                            "#let available = false\n#let settings = (:)\n".to_string(),
+                            None,
+                        ),
+                    }
+                } else {
+                    (
+                        "#let available = false\n#let settings = (:)\n".to_string(),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    "#let available = false\n#let settings = (:)\n".to_string(),
+                    None,
+                )
+            };
+
+            peer_map.insert(
+                peer.id,
+                ResolvedPeer {
+                    toml_manifest: Bytes::from_string(pkg_toml),
+                    bridge_source: Bytes::from_string(bridge_src),
+                    store,
+                },
+            );
+        }
 
         Ok(Self {
             source_store: world_store,
+            peers: peer_map,
             main_id,
             sources: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
@@ -299,20 +519,7 @@ impl ExtensionWorld {
         self.source(self.main_id)
     }
 
-    fn read_bytes(&self, id: FileId) -> FileResult<Bytes> {
-        let rel = id.vpath().get_without_slash();
-        match id.root() {
-            VirtualRoot::Package(spec) if is_typwriter_sdk(spec) => {
-                return match rel {
-                    "typst.toml" => Ok(Bytes::from_string(EXT_SDK_TOML)),
-                    "lib.typ" => Ok(Bytes::from_string(EXT_SDK_LIB)),
-                    _ => Err(FileError::NotFound(PathBuf::from(rel))),
-                };
-            }
-            VirtualRoot::Project => {}
-            _ => return Err(FileError::AccessDenied),
-        }
-
+    fn read_from_store(&self, store: &WorldStore, rel: &str) -> FileResult<Bytes> {
         // Reject `.wasm` paths up front (defense-in-depth alongside magic check
         // and stripped `plugin` symbol).
         if Path::new(rel)
@@ -322,7 +529,7 @@ impl ExtensionWorld {
             return Err(FileError::AccessDenied);
         }
 
-        let bytes = match &self.source_store {
+        let bytes = match store {
             WorldStore::Memory(map) => map
                 .get(rel)
                 .cloned()
@@ -352,6 +559,34 @@ impl ExtensionWorld {
         }
 
         Ok(bytes)
+    }
+
+    fn read_bytes(&self, id: FileId) -> FileResult<Bytes> {
+        let rel = id.vpath().get_without_slash();
+        match id.root() {
+            VirtualRoot::Package(spec) if is_typwriter_sdk(spec) => match rel {
+                "typst.toml" => Ok(Bytes::from_string(EXT_SDK_TOML)),
+                "lib.typ" => Ok(Bytes::from_string(EXT_SDK_LIB)),
+                _ => Err(FileError::NotFound(PathBuf::from(rel))),
+            },
+            VirtualRoot::Package(spec) if is_peer_ext_package(spec) => {
+                let Some(peer) = self.peers.get(spec.name.as_str()) else {
+                    return Err(FileError::AccessDenied);
+                };
+                match rel {
+                    "typst.toml" => Ok(peer.toml_manifest.clone()),
+                    "__typwriter_api.typ" => Ok(peer.bridge_source.clone()),
+                    _ => {
+                        let Some(store) = &peer.store else {
+                            return Err(FileError::AccessDenied);
+                        };
+                        self.read_from_store(store, rel)
+                    }
+                }
+            }
+            VirtualRoot::Project => self.read_from_store(&self.source_store, rel),
+            _ => Err(FileError::AccessDenied),
+        }
     }
 }
 
@@ -534,5 +769,115 @@ mod tests {
         assert_eq!(r3, serde_json::json!("v2-updated"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn peer_extension_imports_enforce_exports_availability_and_isolation() {
+        use super::PeerExtension;
+        use crate::extensions::runtime::invoke_typst_function_with_peers;
+
+        let mut provider_files = HashMap::new();
+        provider_files.insert(
+            "main.typ".to_string(),
+            r#"
+            #let public_fn(x) = "pub:" + x
+            #let private_secret(x) = "secret:" + x
+            "#
+            .to_string(),
+        );
+        let provider_src = ExtensionSource::from_strings(provider_files);
+
+        let mut caller_files = HashMap::new();
+        caller_files.insert(
+            "main.typ".to_string(),
+            r#"
+            #import "@ext/helper:0.1.0" as helper
+            #let run(val) = {
+              if helper.available {
+                helper.public_fn(val) + ":" + str(helper.settings.at("mode", default: "none"))
+              } else {
+                "fallback:" + val
+              }
+            }
+            "#
+            .to_string(),
+        );
+        let caller_src = ExtensionSource::from_strings(caller_files);
+
+        // 1. Active peer with declared export + settings succeeds
+        let mut settings = HashMap::new();
+        settings.insert("mode".to_string(), serde_json::json!("fast"));
+        let active_peer = PeerExtension {
+            id: "helper".to_string(),
+            available: true,
+            entry: "main.typ".to_string(),
+            exports: vec!["public_fn".to_string()],
+            settings,
+            source: Some(provider_src.clone()),
+            fingerprint: 1,
+        };
+        let r1 = invoke_typst_function_with_peers(
+            caller_src.clone(),
+            "main.typ".into(),
+            "run".into(),
+            vec![serde_json::json!("ok")],
+            vec![active_peer.clone()],
+            2_000,
+        )
+        .expect("active peer call succeeds");
+        assert_eq!(r1, serde_json::json!("pub:ok:fast"));
+
+        // 2. Disabled / unavailable peer invalidates cache and falls back cleanly
+        let disabled_peer = PeerExtension::unavailable("helper");
+        let r2 = invoke_typst_function_with_peers(
+            caller_src,
+            "main.typ".into(),
+            "run".into(),
+            vec![serde_json::json!("ok")],
+            vec![disabled_peer],
+            2_000,
+        )
+        .expect("unavailable peer falls back cleanly");
+        assert_eq!(r2, serde_json::json!("fallback:ok"));
+
+        // 3. Unexported private symbol cannot be accessed even on active peer
+        let mut nosey_files = HashMap::new();
+        nosey_files.insert(
+            "main.typ".to_string(),
+            r#"
+            #import "@ext/helper:0.1.0": private_secret
+            #let run() = private_secret("x")
+            "#
+            .to_string(),
+        );
+        assert!(invoke_typst_function_with_peers(
+            ExtensionSource::from_strings(nosey_files),
+            "main.typ".into(),
+            "run".into(),
+            vec![],
+            vec![active_peer],
+            2_000,
+        )
+        .is_err());
+
+        // 4. Undeclared peer import is blocked with AccessDenied
+        let mut undeclared_files = HashMap::new();
+        undeclared_files.insert(
+            "main.typ".to_string(),
+            r#"
+            #import "@ext/secret-peer:0.1.0" as sp
+            #let run() = sp.available
+            "#
+            .to_string(),
+        );
+        assert!(invoke_typst_function_with_peers(
+            ExtensionSource::from_strings(undeclared_files),
+            "main.typ".into(),
+            "run".into(),
+            vec![],
+            vec![],
+            2_000,
+        )
+        .is_err());
     }
 }

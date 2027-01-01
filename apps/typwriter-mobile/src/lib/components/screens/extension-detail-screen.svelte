@@ -389,11 +389,11 @@
       {/if}
 
       <!-- Permissions -->
-      {#if ext.valid && ext.permissions.length > 0}
+      {#if ext.valid && (ext.permissions.length > 0 || ext.uses.length > 0 || ext.api_exports.length > 0)}
         <section class="flex flex-col gap-2">
-          <h3 class="text-foreground text-sm font-semibold">Permissions</h3>
-          <div class="border-border/80 bg-card/55 flex flex-col gap-2 rounded-xl border p-3.5 text-xs">
-            {#each ext.permissions as perm (perm)}
+          <h3 class="text-foreground text-sm font-semibold">Permissions & Details</h3>
+          <div class="border-border/80 bg-card/55 flex flex-col gap-2.5 rounded-xl border p-3.5 text-xs">
+            {#each ext.permissions as perm, i (i)}
               <div class="flex flex-col gap-0.5">
                 <code class="text-foreground font-mono text-[11px] font-medium">{perm}</code>
                 <span class="text-muted-foreground">
@@ -401,6 +401,30 @@
                 </span>
               </div>
             {/each}
+
+            {#if ext.uses.length > 0}
+              <div class="border-border/60 flex flex-wrap items-center gap-1.5 border-t pt-2.5">
+                <span class="text-muted-foreground text-[11px]">Uses:</span>
+                {#each ext.uses as peerId (peerId)}
+                  {const peer = $derived(extensions.list.find((e) => e.id === peerId))}
+                  {const peerActive = $derived(Boolean(peer && peer.valid && peer.enabled && peer.trusted && !peer.quarantined))}
+                  <span class="bg-muted/70 text-muted-foreground rounded px-1.5 py-0.5 font-mono text-[11px]">
+                    {peerId} ({peerActive ? "active" : peer ? "disabled" : "not installed"})
+                  </span>
+                {/each}
+              </div>
+            {/if}
+
+            {#if ext.api_exports.length > 0}
+              <div class="border-border/60 flex flex-wrap items-center gap-1.5 border-t pt-2.5">
+                <span class="text-muted-foreground text-[11px]">Exported API:</span>
+                {#each ext.api_exports as sym (sym)}
+                  <span class="bg-muted/70 text-muted-foreground rounded px-1.5 py-0.5 font-mono text-[11px]">
+                    {sym}
+                  </span>
+                {/each}
+              </div>
+            {/if}
           </div>
         </section>
       {/if}

@@ -437,7 +437,7 @@
   {/if}
 
   <!-- ── Permissions & Technical Details ─────────────────────────────────── -->
-  {#if ext.valid && (ext.permissions.length > 0 || declaredHooks.length > 0 || ext.dir_path)}
+  {#if ext.valid && (ext.permissions.length > 0 || ext.uses.length > 0 || ext.api_exports.length > 0 || declaredHooks.length > 0 || ext.dir_path)}
     <section class="flex flex-col gap-2.5">
       <h3 class="text-[0.8125rem] font-semibold tracking-[-0.01em] text-foreground">
         Permissions & Details
@@ -446,7 +446,7 @@
       <div class="flex flex-col gap-3 rounded-xl border border-border/80 bg-card/55 px-4 py-3.5 text-xs">
         {#if ext.permissions.length > 0}
           <div class="flex flex-col gap-2">
-            {#each ext.permissions as perm (perm)}
+            {#each ext.permissions as perm, i (i)}
               <div class="flex items-baseline gap-2.5">
                 <code class="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[0.6875rem] text-foreground">
                   {perm}
@@ -455,6 +455,33 @@
                   {PERMISSION_DESCRIPTIONS[perm] ?? "Declared extension capability."}
                 </span>
               </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if ext.uses.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
+            <span class="text-[0.6875rem] text-muted-foreground">Uses extensions:</span>
+            {#each ext.uses as peerId (peerId)}
+              {const peer = $derived(extensions.list.find((e) => e.id === peerId))}
+              {const peerActive = $derived(Boolean(peer && peer.valid && peer.enabled && peer.trusted && !peer.quarantined))}
+              <span class="inline-flex items-center gap-1 rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[0.6875rem] text-muted-foreground">
+                {peerId}
+                <span class={peerActive ? "text-emerald-600 dark:text-emerald-400" : "opacity-65"}>
+                  ({peerActive ? "active" : peer ? "disabled" : "not installed"})
+                </span>
+              </span>
+            {/each}
+          </div>
+        {/if}
+
+        {#if ext.api_exports.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
+            <span class="text-[0.6875rem] text-muted-foreground">Exported API:</span>
+            {#each ext.api_exports as sym (sym)}
+              <span class="rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[0.6875rem] text-muted-foreground">
+                {sym}
+              </span>
             {/each}
           </div>
         {/if}

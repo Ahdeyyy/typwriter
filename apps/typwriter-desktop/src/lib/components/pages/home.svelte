@@ -435,7 +435,7 @@
             Recent Files
           </h2>
           <ul class="flex items-center gap-1.5 overflow-x-auto pb-1">
-            {#each recentDocuments.slice(0, 6) as path (path)}
+            {#each recentDocuments.slice(0, 6) as path, i (i)}
               <li class="group flex shrink-0 items-center rounded-lg bg-muted/50 pl-2.5 pr-1 transition-colors hover:bg-muted">
                 <button
                   type="button"
@@ -512,7 +512,7 @@
             </div>
           {:else}
             <ul class="grid grid-cols-2 gap-x-6 gap-y-6 pb-2 sm:grid-cols-3">
-              {#each recentWorkspaces.slice(0, RECENT_CARD_LIMIT) as entry (entry.path)}
+              {#each recentWorkspaces.slice(0, RECENT_CARD_LIMIT) as entry, i (i)}
                 <li class="group relative">
                   <button
                     type="button"
@@ -597,7 +597,7 @@
         <p class="py-6 text-center text-xs text-muted-foreground">No workspaces match</p>
       {:else}
         <ul class="flex flex-col gap-0.5">
-          {#each recentMatches as entry (entry.path)}
+          {#each recentMatches as entry, i (i)}
             <li class="group relative">
               <button
                 type="button"

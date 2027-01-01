@@ -1,13 +1,14 @@
 //! Built-in starter extensions written in genuine Typst scripting.
 //!
-//! Shipping these two flagship extensions inside the app serves two purposes:
-//! 1. Users get **LaTeX Math <-> Typst** and **PowerTyp** immediately with
-//!    zero setup.
-//! 2. Both extensions exercise the exact same `ExtensionWorld` + `typst_eval` +
-//!    validation pipeline that user and workspace extensions run through.
+//! Shipping these flagship extensions inside the app serves two purposes:
+//! 1. Users get **LaTeX Math <-> Typst**, **Markdown -> Typst**, and
+//!    **PowerTyp** immediately with zero setup.
+//! 2. All built-in extensions exercise the exact same `ExtensionWorld` +
+//!    `typst_eval` + validation pipeline that user and workspace extensions run
+//!    through.
 //!
-//! A user can override either built-in by placing an extension with the same
-//! `id` in `<app_data_dir>/extensions/<id>/` (or clicking "Fork" in Settings).
+//! A user can override any built-in by placing an extension with the same `id`
+//! in `<app_data_dir>/extensions/<id>/` (or clicking "Fork" in Settings).
 
 use std::collections::HashMap;
 
@@ -77,9 +78,86 @@ handler = "on_convert_to_latex"
 
 [hooks]
 on_paste = "on_paste"
+paste_priority = 40
+
+[api]
+exports = ["convert_latex", "convert_typst_to_latex", "convert_latex_with_settings"]
 "#;
 
 const LATEX_MATH_TYP: &str = include_str!("builtin_scripts/latex_math.typ");
+
+const MARKDOWN_TYPST_TOML: &str = r##"
+id = "markdown-typst"
+name = "Markdown -> Typst"
+version = "0.1.0"
+api_version = 1
+description = "Convert Markdown text (headings, emphasis, lists, links, images, code blocks, blockquotes, tables, footnotes) to idiomatic Typst syntax via commands or automatic context-aware paste transform. Converts embedded LaTeX math automatically when LaTeX Math <-> Typst is enabled."
+author = "Typwriter"
+entry = "main.typ"
+permissions = ["editor.edit", "paste.transform"]
+uses = ["latex-math"]
+
+[[settings]]
+key = "auto_paste"
+title = "Auto-convert pasted Markdown"
+description = "Automatically transform Markdown when pasting into Typst prose."
+type = "bool"
+default = true
+
+[[settings]]
+key = "convert_math"
+title = "Convert embedded LaTeX math"
+description = "When LaTeX Math <-> Typst is enabled, convert LaTeX equations inside Markdown to Typst math."
+type = "bool"
+default = true
+
+[[settings]]
+key = "heading_offset"
+title = "Heading level offset"
+description = "Shift Markdown heading levels down (e.g. 1 turns # into ==)."
+type = "number"
+default = 0
+min = 0
+max = 5
+step = 1
+
+[[settings]]
+key = "image_style"
+title = "Image syntax"
+description = "Output bare `#image(...)` calls or wrap captioned images in `#figure(...)`."
+type = "select"
+default = "image"
+options = [
+  { value = "image", label = "#image(...)" },
+  { value = "figure", label = "#figure(image(...), caption: [...])" },
+]
+
+[[commands]]
+id = "convert-selection"
+title = "Convert Markdown to Typst"
+description = "Transform the selected Markdown text into idiomatic Typst syntax."
+keywords = ["markdown", "md", "convert", "typst", "paste", "format"]
+default_shortcut = "Mod-Shift-m"
+when = "typst-editor"
+handler = "on_convert"
+
+[[commands]]
+id = "convert-document"
+title = "Convert entire document from Markdown to Typst"
+description = "Transform the entire active document from Markdown into Typst syntax."
+keywords = ["markdown", "md", "convert", "document", "all", "typst"]
+when = "typst-editor"
+handler = "on_convert_document"
+
+[hooks]
+on_paste = "on_paste"
+paste_priority = 20
+
+[api]
+exports = ["convert_markdown"]
+"##;
+
+const MARKDOWN_TYPST_TYP: &str = include_str!("builtin_scripts/markdown_typst.typ");
 
 const POWERTYP_TOML: &str = r#"
 id = "powertyp"
@@ -197,6 +275,7 @@ const POWERTYP_TYP: &str = include_str!("builtin_scripts/powertyp.typ");
 pub fn builtin_raw_source(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match id {
         "latex-math" => Some((LATEX_MATH_TOML.trim(), "main.typ", LATEX_MATH_TYP)),
+        "markdown-typst" => Some((MARKDOWN_TYPST_TOML.trim(), "main.typ", MARKDOWN_TYPST_TYP)),
         "powertyp" => Some((POWERTYP_TOML.trim(), "main.typ", POWERTYP_TYP)),
         _ => None,
     }
@@ -206,6 +285,7 @@ pub fn builtin_extensions() -> Vec<BuiltinExtension> {
     let mut out = Vec::new();
     for (toml_src, typ_src) in [
         (LATEX_MATH_TOML, LATEX_MATH_TYP),
+        (MARKDOWN_TYPST_TOML, MARKDOWN_TYPST_TYP),
         (POWERTYP_TOML, POWERTYP_TYP),
     ] {
         let manifest = ExtensionManifest::parse_str(toml_src)
@@ -227,8 +307,10 @@ mod tests {
         validate_editor_effect, validate_element_animations, validate_presentation_plan,
         validate_transition_spec,
     };
-    use crate::extensions::runtime::invoke_typst_function;
+    use crate::extensions::runtime::{invoke_typst_function, invoke_typst_function_with_peers};
+    use crate::extensions::world::PeerExtension;
     use serde_json::json;
+    use std::collections::HashMap;
     use std::sync::LazyLock;
     use typst::diag::{FileError, FileResult};
     use typst::foundations::{Bytes, Datetime, Duration};
@@ -974,6 +1056,902 @@ mod tests {
         assert!(
             svg0.contains(r#"data-typst-label="powertyp-morph-title""#),
             "SVG missing data-typst-label=\"powertyp-morph-title\""
+        );
+    }
+
+    fn markdown_peers(
+        latex_enabled: bool,
+        latex_settings: HashMap<String, serde_json::Value>,
+    ) -> Vec<PeerExtension> {
+        if !latex_enabled {
+            return vec![PeerExtension::unavailable("latex-math")];
+        }
+        let latex = builtin_extensions()
+            .into_iter()
+            .find(|e| e.manifest.id == "latex-math")
+            .expect("latex-math builtin exists");
+        vec![PeerExtension {
+            id: latex.manifest.id,
+            available: true,
+            entry: latex.manifest.entry,
+            exports: latex.manifest.api.exports,
+            settings: latex_settings,
+            source: Some(latex.source),
+            fingerprint: 42,
+        }]
+    }
+
+    #[test]
+    fn builtin_markdown_typst_comprehensive_conversion_compiles_in_typst() {
+        let ext = builtin_extensions()
+            .into_iter()
+            .find(|e| e.manifest.id == "markdown-typst")
+            .expect("markdown-typst builtin exists");
+        let peers_off = markdown_peers(false, HashMap::new());
+
+        let cases: &[(&str, &str)] = &[
+            // Headings (ATX + Setext) and emphasis nesting
+            (
+                "# Title\n\n## Subtitle ##\n\nThis has **bold**, *italic*, ***both***, __bold2__, _ital2_, ~~strike~~, and ==mark==.",
+                "= Title",
+            ),
+            (
+                "Main Heading\n============\n\nSub Heading\n-----------\n\nNested **bold with *italic* inside** and *italic with **bold** inside*.",
+                "*bold with _italic_ inside*",
+            ),
+            // Lists (unordered *, +, -, nested, ordered with custom start, task lists)
+            (
+                "* Item one\n  * Nested A\n  - Nested B\n+ Item two\n- [ ] Todo item\n- [x] Done item\n\n3. Third\n4. Fourth",
+                "3. Third\n+ Fourth",
+            ),
+            // Links (inline, balanced parens in URL, titles, autolinks, reference links)
+            (
+                "Visit [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language) \"Wiki\") or <https://typst.app> and [Docs][d].\n\n[d]: https://typst.app/docs",
+                r#"#link("https://en.wikipedia.org/wiki/Rust_(programming_language)")[Rust]"#,
+            ),
+            // Blockquotes, nested blockquotes, and GitHub alerts
+            (
+                "> Simple quote\n\n> [!NOTE]\n> Important detail\n> > Nested line",
+                "#quote(block: true)[Simple quote]",
+            ),
+            // GFM pipe tables with alignment, inline code pipes, and formatting
+            (
+                "| Feature | Syntax | Status |\n| :--- | :---: | ---: |\n| Bold | `**a**` | **Yes** |\n| Pipe | `a | b` | OK |",
+                "align: (left, center, right),",
+            ),
+            // Fenced code blocks (backticks + tildes) untouched inside
+            (
+                "```typst\n#let x = **not bold**\n```\n\n~~~python\nprint(\"hello\")\n~~~",
+                "#let x = **not bold**",
+            ),
+            // Multi-backtick inline code spans (CommonMark `` `` ``` `` `` -> `#raw("```")`)
+            (
+                "Fenced code blocks (`` ``` `` and `~~~`, plus `` `nested` ``) compile cleanly.",
+                r#"#raw("```")"#,
+            ),
+            // Footnotes, horizontal rules, hard line breaks, HTML tags
+            (
+                "Typst is fast[^1].\n\n---\n\nH<sub>2</sub>O and x<sup>2</sup> with <del>old</del> and <kbd>Ctrl+C</kbd>.\n\nLine one  \nLine two\n\n[^1]: Written in **Rust**.",
+                "#footnote[Written in *Rust*.]",
+            ),
+            // Typst-special prose characters escaped cleanly (`#tag`, `@user`, currency `$5`, `<T>`, `//`, snake_case)
+            (
+                "Email user@example.com about issue #42 for $29.99 with Vec<T>, snake_case_var, and a // b.",
+                r"user\@example.com",
+            ),
+            // Inline & display math preserved without mangling `_` / `*`
+            (
+                "For **all** $x_1 * x_2 = y$, we have:\n\n$$\na_1 + b_2 = c_3\n$$",
+                "$x_1 * x_2 = y$",
+            ),
+        ];
+
+        for &(md, expected_substr) in cases {
+            let raw = invoke_typst_function_with_peers(
+                ext.source.clone(),
+                ext.manifest.entry.clone(),
+                "on_convert".into(),
+                vec![json!({
+                    "selection": { "from": 0, "to": md.len(), "text": md }
+                })],
+                peers_off.clone(),
+                2_000,
+            )
+            .unwrap_or_else(|e| panic!("on_convert failed for {md}: {e}"));
+
+            let eff = validate_editor_effect(&raw).expect("valid effect");
+            assert_eq!(eff.edits.len(), 1, "expected edit for {md}");
+            let typst_code = &eff.edits[0].insert;
+            assert!(
+                typst_code.contains(expected_substr),
+                "for {md}\n  expected substring: {expected_substr}\n  got: {typst_code}"
+            );
+
+            if let Err(err) = compile_typst_check(typst_code) {
+                panic!(
+                    "converted Markdown->Typst failed to compile!\n  Markdown: {md}\n  Typst: {typst_code}\n  Errors: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_markdown_typst_converts_embedded_latex_via_peer_extension() {
+        let md_ext = builtin_extensions()
+            .into_iter()
+            .find(|e| e.manifest.id == "markdown-typst")
+            .expect("markdown-typst builtin exists");
+
+        let mixed = "## Quadratic Formula\n\nFor a **quadratic** equation $ax^2 + bx + c = 0$ with $x \\in \\mathbb{R}$,\n\n$$\nx = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\n\nAnd inline integral $\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}$ plus \\(\\alpha + \\beta\\).";
+
+        // 1. With `latex-math` active + custom `fraction_style = "frac"` & `differential_style = "d"`
+        let mut latex_settings = HashMap::new();
+        latex_settings.insert("fraction_style".into(), json!("frac"));
+        latex_settings.insert("differential_style".into(), json!("d"));
+        let peers_on = markdown_peers(true, latex_settings);
+
+        let raw = invoke_typst_function_with_peers(
+            md_ext.source.clone(),
+            md_ext.manifest.entry.clone(),
+            "on_paste".into(),
+            vec![json!({
+                "paste_text": mixed,
+                "cursor_context": "prose",
+                "selection": { "from": 0, "to": 0, "text": "" }
+            })],
+            peers_on.clone(),
+            2_000,
+        )
+        .expect("on_paste mixed md+latex runs");
+        let eff = validate_editor_effect(&raw).expect("valid effect");
+        assert!(eff.handled);
+        let out = &eff.edits[0].insert;
+        assert!(out.contains("== Quadratic Formula"), "got: {out}");
+        assert!(out.contains("*quadratic*"), "got: {out}");
+        assert!(out.contains("x in RR"), "got: {out}");
+        assert!(out.contains("frac(-b plus.minus sqrt(b^2 - 4 a c), 2 a)"), "got: {out}");
+        assert!(out.contains("d x"), "got: {out}");
+        assert!(out.contains("$alpha + beta$"), "got: {out}");
+        compile_typst_check(out).unwrap_or_else(|e| panic!("mixed md+latex failed to compile:\n{out}\nerr: {e}"));
+
+        // 2. With `convert_math = false`, embedded LaTeX stays untouched even when `latex-math` is active
+        let raw_no_math = invoke_typst_function_with_peers(
+            md_ext.source.clone(),
+            md_ext.manifest.entry.clone(),
+            "on_paste".into(),
+            vec![json!({
+                "paste_text": "## Math\n\n$$\\frac{1}{2}$$",
+                "cursor_context": "prose",
+                "settings": { "convert_math": false },
+                "selection": { "from": 0, "to": 0, "text": "" }
+            })],
+            peers_on,
+            2_000,
+        )
+        .expect("on_paste convert_math=false");
+        let eff_no_math = validate_editor_effect(&raw_no_math).expect("valid");
+        assert!(eff_no_math.edits[0].insert.contains(r"$$\frac{1}{2}$$"));
+
+        // 3. Real-world pasted Markdown containing `` `` ``` `` ``, backticked `$...$` / `$$...$$` / `\(...\)`, links, HTML tags, and CRLF
+        let real_paste = concat!(
+            "Added the built-in **`Markdown -> Typst`** (`markdown-typst`) extension.\r\n\r\n",
+            "### What was added\r\n\r\n",
+            "- **Blocks:** fenced code blocks (`` ``` `` and `~~~`, preserved verbatim), display math blocks (`$$`), callouts (`> [!NOTE]`), tables (`#table(...)`).\r\n",
+            "- **Inline:** nested `***`, `**`, `~~` (`#strike[...]`), HTML (`<strong>`, `<br>`, `<!-- -->`), math preservation (`$...$`, `$$...$$`, `\\(...\\)`, `\\[...\\]`), escaping (`#tag`, `@user`/emails, currency `$`, `<label>`, `//`, `/*`).\r\n",
+            "- [markdown_typst.typ](file:///C:/repo/markdown_typst.typ)\r\n"
+        );
+        for enabled in [false, true] {
+            let peers = markdown_peers(enabled, HashMap::new());
+            let pasted = invoke_typst_function_with_peers(
+                md_ext.source.clone(),
+                md_ext.manifest.entry.clone(),
+                "on_paste".into(),
+                vec![json!({
+                    "paste_text": real_paste,
+                    "cursor_context": "prose",
+                    "selection": { "from": 0, "to": 0, "text": "" }
+                })],
+                peers,
+                2_000,
+            )
+            .expect("real_paste converts");
+            let eff_real = validate_editor_effect(&pasted).expect("valid");
+            assert!(eff_real.handled);
+            let out_real = &eff_real.edits[0].insert;
+            assert!(!out_real.contains('\r'), "should normalize CRLF");
+            assert!(out_real.contains(r#"#raw("```")"#), "got: {out_real}");
+            compile_typst_check(out_real).unwrap_or_else(|e| {
+                panic!("real_paste failed to compile (latex_enabled={enabled}):\n{out_real}\nerr: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn builtin_markdown_typst_settings_images_and_full_document_command() {
+        let ext = builtin_extensions()
+            .into_iter()
+            .find(|e| e.manifest.id == "markdown-typst")
+            .expect("markdown-typst builtin exists");
+        let peers_off = markdown_peers(false, HashMap::new());
+
+        // Heading offset + figure image style
+        let md = "# Intro\n\n## Details\n\n![System diagram](diagram.png)";
+        let raw = invoke_typst_function_with_peers(
+            ext.source.clone(),
+            ext.manifest.entry.clone(),
+            "on_convert".into(),
+            vec![json!({
+                "selection": { "from": 0, "to": md.len(), "text": md },
+                "settings": { "heading_offset": 1, "image_style": "figure" }
+            })],
+            peers_off.clone(),
+            2_000,
+        )
+        .expect("on_convert with settings");
+        let eff = validate_editor_effect(&raw).expect("valid effect");
+        let out = &eff.edits[0].insert;
+        assert!(out.contains("== Intro"), "got: {out}");
+        assert!(out.contains("=== Details"), "got: {out}");
+        assert!(
+            out.contains(r#"#figure(image("diagram.png"), caption: [System diagram])"#),
+            "got: {out}"
+        );
+
+        // Default image style emits `#image(..., alt: ...)`
+        let img_raw = invoke_typst_function_with_peers(
+            ext.source.clone(),
+            ext.manifest.entry.clone(),
+            "on_convert".into(),
+            vec![json!({
+                "selection": { "from": 0, "to": 28, "text": "![Logo](assets/logo.svg)" }
+            })],
+            peers_off.clone(),
+            2_000,
+        )
+        .expect("on_convert image");
+        let img_eff = validate_editor_effect(&img_raw).expect("valid");
+        assert_eq!(
+            img_eff.edits[0].insert,
+            r#"#image("assets/logo.svg", alt: "Logo")"#
+        );
+
+        // Full-document command converts entire buffer even with empty selection
+        let doc = "# Doc\n\nSome **bold** text.";
+        let doc_raw = invoke_typst_function_with_peers(
+            ext.source,
+            ext.manifest.entry,
+            "on_convert_document".into(),
+            vec![json!({
+                "text": doc,
+                "selection": { "from": 0, "to": 0, "text": "" }
+            })],
+            peers_off,
+            2_000,
+        )
+        .expect("on_convert_document");
+        let doc_eff = validate_editor_effect(&doc_raw).expect("valid");
+        assert_eq!(doc_eff.edits.len(), 1);
+        assert_eq!(doc_eff.edits[0].from, 0);
+        assert_eq!(doc_eff.edits[0].to, doc.len());
+        assert_eq!(doc_eff.edits[0].insert, "= Doc\n\nSome *bold* text.");
+    }
+
+    #[test]
+    fn builtin_markdown_typst_context_aware_paste_and_guards() {
+        let ext = builtin_extensions()
+            .into_iter()
+            .find(|e| e.manifest.id == "markdown-typst")
+            .expect("markdown-typst builtin exists");
+        let peers_off = markdown_peers(false, HashMap::new());
+
+        // 1. Pasting Markdown into prose converts cleanly
+        let pasted = "## Summary\n\nUse **Typst** and [read the docs](https://typst.app).";
+        let ok = invoke_typst_function_with_peers(
+            ext.source.clone(),
+            ext.manifest.entry.clone(),
+            "on_paste".into(),
+            vec![json!({
+                "paste_text": pasted,
+                "cursor_context": "prose",
+                "selection": { "from": 0, "to": 0, "text": "" }
+            })],
+            peers_off.clone(),
+            2_000,
+        )
+        .expect("on_paste prose");
+        let eff = validate_editor_effect(&ok).expect("valid");
+        assert!(eff.handled);
+        assert_eq!(
+            eff.edits[0].insert,
+            "== Summary\n\nUse *Typst* and #link(\"https://typst.app\")[read the docs]."
+        );
+
+        // 2. Skips non-prose contexts (raw, comment, string, math-inline, math-block, code)
+        for ctx_kind in ["raw", "comment", "string", "math-inline", "math-block", "code"] {
+            let skipped = invoke_typst_function_with_peers(
+                ext.source.clone(),
+                ext.manifest.entry.clone(),
+                "on_paste".into(),
+                vec![json!({
+                    "paste_text": pasted,
+                    "cursor_context": ctx_kind,
+                    "selection": { "from": 0, "to": 0, "text": "" }
+                })],
+                peers_off.clone(),
+                2_000,
+            )
+            .expect("on_paste non-prose");
+            assert!(
+                !validate_editor_effect(&skipped).expect("valid").handled,
+                "should ignore Markdown paste in {ctx_kind}"
+            );
+        }
+
+        // 3. Respects `auto_paste = false`
+        let disabled = invoke_typst_function_with_peers(
+            ext.source.clone(),
+            ext.manifest.entry.clone(),
+            "on_paste".into(),
+            vec![json!({
+                "paste_text": pasted,
+                "cursor_context": "prose",
+                "settings": { "auto_paste": false },
+                "selection": { "from": 0, "to": 0, "text": "" }
+            })],
+            peers_off.clone(),
+            2_000,
+        )
+        .expect("on_paste disabled");
+        assert!(!validate_editor_effect(&disabled).expect("valid").handled);
+
+        // 4. Ignores plain text, already-valid Typst code, inline-code-only Markdown mentions, CRLF plain text, and pure LaTeX math
+        for sample in [
+            "Hello world, just ordinary prose.",
+            "This is *already Typst bold* and _italic_.",
+            "#let greet(name) = [Hello, *#name*!]\n= Heading\n- Item 1",
+            "Use `**pow**` for exponentiation.\r\nSecond plain line.",
+            r"$$\int_0^\infty \frac{\alpha}{x^2 + 1} dx$$",
+            r"\frac{1}{2}",
+            "```rust\nfn main() {}\n```",
+        ] {
+            let raw = invoke_typst_function_with_peers(
+                ext.source.clone(),
+                ext.manifest.entry.clone(),
+                "on_paste".into(),
+                vec![json!({
+                    "paste_text": sample,
+                    "cursor_context": "prose",
+                    "selection": { "from": 0, "to": 0, "text": "" }
+                })],
+                peers_off.clone(),
+                2_000,
+            )
+            .expect("on_paste guard");
+            let eff_guard = validate_editor_effect(&raw).expect("valid");
+            assert!(
+                !eff_guard.handled,
+                "markdown-typst should NOT hijack paste: {sample:?}"
+            );
+        }
+
+        // 5. Multi-byte UTF-8 / emoji / CJK paste stays well within the 350ms passive paste budget
+        let unicode_md = "# こんにちは **世界** 🎉\r\n\r\nSee [Typst — ドキュメント](https://typst.app) and <strong>café</strong>.";
+        let uni = invoke_typst_function_with_peers(
+            ext.source,
+            ext.manifest.entry,
+            "on_paste".into(),
+            vec![json!({
+                "paste_text": unicode_md,
+                "cursor_context": "prose",
+                "selection": { "from": 0, "to": 0, "text": "" }
+            })],
+            peers_off,
+            350,
+        )
+        .expect("on_paste unicode within 350ms");
+        let eff_uni = validate_editor_effect(&uni).expect("valid unicode");
+        assert!(eff_uni.handled);
+        assert_eq!(
+            eff_uni.edits[0].insert,
+            "= こんにちは *世界* 🎉\n\nSee #link(\"https://typst.app\")[Typst — ドキュメント] and *café*."
+        );
+    }
+
+    #[test]
+    fn paste_pipeline_markdown_and_latex_work_hand_in_hand_in_both_orders() {
+        use crate::extensions::{run_paste_pipeline, PasteCandidate};
+
+        let all = builtin_extensions();
+        let md_ext = all
+            .iter()
+            .find(|e| e.manifest.id == "markdown-typst")
+            .expect("markdown-typst exists");
+        let latex_ext = all
+            .iter()
+            .find(|e| e.manifest.id == "latex-math")
+            .expect("latex-math exists");
+
+        let make_cand = |id: &str, convert_math: bool| -> PasteCandidate {
+            if id == "markdown-typst" {
+                let mut settings = HashMap::new();
+                settings.insert("auto_paste".into(), json!(true));
+                settings.insert("convert_math".into(), json!(convert_math));
+                settings.insert("heading_offset".into(), json!(0));
+                settings.insert("image_style".into(), json!("image"));
+                PasteCandidate {
+                    id: md_ext.manifest.id.clone(),
+                    name: md_ext.manifest.name.clone(),
+                    source: md_ext.source.clone(),
+                    entry: md_ext.manifest.entry.clone(),
+                    handler: "on_paste".into(),
+                    settings,
+                    peers: markdown_peers(true, HashMap::new()),
+                }
+            } else {
+                let mut settings = HashMap::new();
+                settings.insert("auto_paste".into(), json!(true));
+                settings.insert("fraction_style".into(), json!("slash"));
+                settings.insert("differential_style".into(), json!("dif"));
+                PasteCandidate {
+                    id: latex_ext.manifest.id.clone(),
+                    name: latex_ext.manifest.name.clone(),
+                    source: latex_ext.source.clone(),
+                    entry: latex_ext.manifest.entry.clone(),
+                    handler: "on_paste".into(),
+                    settings,
+                    peers: Vec::new(),
+                }
+            }
+        };
+
+        let run_order = |order: &[&str], convert_math: bool, paste_text: &str| {
+            let cands: Vec<PasteCandidate> = order
+                .iter()
+                .map(|id| make_cand(id, convert_math))
+                .collect();
+            let mut errors: Vec<String> = Vec::new();
+            let eff = run_paste_pipeline(
+                cands,
+                json!({
+                    "paste_text": paste_text,
+                    "cursor_context": "prose",
+                    "selection": { "from": 0, "to": 0, "text": "" }
+                }),
+                4_000,
+                2_000,
+                |cand, arg, timeout_ms| {
+                    Ok(invoke_typst_function_with_peers(
+                        cand.source.clone(),
+                        cand.entry.clone(),
+                        cand.handler.clone(),
+                        vec![arg],
+                        cand.peers.clone(),
+                        timeout_ms,
+                    )
+                    .unwrap_or_else(|e| panic!("order={order:?} stage={} error: {e}", cand.id)))
+                },
+                |ext_id, err| errors.push(format!("{ext_id}: {err}")),
+            );
+            assert!(errors.is_empty(), "validation errors for {order:?}: {errors:?}");
+            eff
+        };
+
+        let scenarios: &[(&str, &str, &[&str], &[&str])] = &[
+            // 1. Mixed ChatGPT-style Markdown + inline/display LaTeX + indented list math + currency + code
+            (
+                "chatgpt_mixed",
+                concat!(
+                    "## Quadratic Formula\r\n\r\n",
+                    "For a **quadratic** equation $ax^2 + bx + c = 0$ with $x \\in \\mathbb{R}$,\r\n\r\n",
+                    "$$\r\n",
+                    "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\r\n",
+                    "$$\r\n\r\n",
+                    "- Given \\(f(x) = \\alpha x + \\beta\\), compute:\r\n",
+                    "  \\[\r\n",
+                    "  \\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}\r\n",
+                    "  \\]\r\n",
+                    "- Note: costs $29.99 and raw `$$not math$$` stays untouched."
+                ),
+                &[
+                    "== Quadratic Formula",
+                    "*quadratic*",
+                    "x in RR",
+                    "(-b plus.minus sqrt(b^2 - 4 a c))/(2 a)",
+                    "integral_0^infinity",
+                    "\\$29.99",
+                    "`$$not math$$`",
+                ],
+                &["\\$ x =", "p l u s", "\\frac", "$$\n"],
+            ),
+            // 2. Multiline `\begin{align*}...\end{align*}` inside Markdown
+            (
+                "align_env_in_markdown",
+                "### Derivation\n\n\\begin{align*}\na &= b + c \\\\\nd &= e \\otimes f\n\\end{align*}\n\nTherefore **done**.",
+                &["=== Derivation", "times.o", "*done*"],
+                &["\\$ a", "\\begin{align*}", "t i m e s"],
+            ),
+            // 3. GFM table containing LaTeX pipes (`$|x|$`, `\left| x \right|`) and half-open interval `[0, 1)`
+            (
+                "table_with_math_pipes_and_intervals",
+                "| Expr | Domain | Note |\n| --- | :---: | --- |\n| $|x|$ | [0, 1) | **Abs** |\n| $\\left| y \\right|$ | (0, 1] | Norm |",
+                &["#table(", "*Abs*", "lr(| y |)"],
+                &["\\left|", "\\$"],
+            ),
+            // 4. Bold and link wrapping math with `*` and `]`
+            (
+                "emphasis_and_link_wrapping_math",
+                "See **where $a * b > 0$** and [interval $[0, 1]$](https://example.com) for $\\alpha \\le \\beta$.",
+                &["*where $a * b > 0$*", "#link(\"https://example.com\")[interval $[0, 1]$]", "$alpha <= beta$"],
+                &["\\alpha", "\\le"],
+            ),
+            // 5. Blockquote containing multiline `$$...$$` LaTeX math
+            (
+                "blockquote_with_multiline_math",
+                "> **Theorem:** For all $n \\ge 1$:\n> $$\n> \\sum_{k=1}^n k = \\frac{n(n+1)}{2}\n> $$",
+                &["#quote(block: true)[", "*Theorem:*", "sum_(k = 1)^n", "(n (n + 1))/(2)"],
+                &["\\sum", "\\frac", "\\$ sum"],
+            ),
+            // 6. Pure LaTeX paste with both extensions active
+            (
+                "pure_latex",
+                "$$\\int_0^\\infty \\frac{\\alpha}{x^2 + 1} dx$$",
+                &["integral_0^infinity", "(alpha)/(x^2 + 1)", "dif x"],
+                &["\\int", "\\frac", "\\$"],
+            ),
+            // 7. Pure Markdown with backticked math delimiters and multi-backtick raw
+            (
+                "pure_markdown_with_code_delimiters",
+                "## Docs\n\nUse `` ``` `` for code blocks and `$...$` / `$$...$$` / `\\(...\\)` for math.",
+                &["== Docs", r#"#raw("```")"#, "`$$...$$`"],
+                &["\\$"],
+            ),
+        ];
+
+        for &(label, input, must_contain, must_not_contain) in scenarios {
+            for &(order, convert_math) in &[
+                (&["markdown-typst", "latex-math"][..], true),
+                (&["markdown-typst", "latex-math"][..], false),
+                (&["latex-math", "markdown-typst"][..], true),
+            ] {
+                let eff = run_order(order, convert_math, input);
+                assert!(
+                    eff.handled && eff.edits.len() == 1,
+                    "[{label}] order={order:?} convert_math={convert_math} was not handled"
+                );
+                let out = &eff.edits[0].insert;
+                for needle in must_contain {
+                    assert!(
+                        out.contains(needle),
+                        "[{label}] order={order:?} convert_math={convert_math}\n  missing: {needle}\n  got:\n{out}"
+                    );
+                }
+                for forbidden in must_not_contain {
+                    assert!(
+                        !out.contains(forbidden),
+                        "[{label}] order={order:?} convert_math={convert_math}\n  forbidden: {forbidden}\n  got:\n{out}"
+                    );
+                }
+                if let Err(err) = compile_typst_check(out) {
+                    panic!(
+                        "[{label}] order={order:?} convert_math={convert_math} FAILED typst::compile!\nOutput:\n{out}\nErrors: {err}"
+                    );
+                }
+            }
+        }
+
+        // 8. Idempotency: pasting ALREADY-converted Typst display + inline math through `latex-math` never corrupts it
+        let already_typst = "$ x = (-b plus.minus sqrt(b^2 - 4 a c))/(2 a) $. Then $y = 2 x$ and $integral_0^infinity dif x$.";
+        let idem_raw = invoke_typst_function(
+            latex_ext.source.clone(),
+            latex_ext.manifest.entry.clone(),
+            "on_paste".into(),
+            vec![json!({
+                "paste_text": already_typst,
+                "cursor_context": "prose",
+                "selection": { "from": 0, "to": 0, "text": "" }
+            })],
+            2_000,
+        )
+        .expect("idempotency run");
+        let idem_eff = validate_editor_effect(&idem_raw).expect("valid");
+        assert!(
+            !idem_eff.handled,
+            "latex-math should leave already-converted Typst math untouched, got: {:?}",
+            idem_eff.edits
+        );
+
+        // 9. `stop: true` halts downstream paste hooks in the pipeline
+        let mut stop_files = HashMap::new();
+        stop_files.insert(
+            "main.typ".into(),
+            r#"#let on_paste(ctx) = (handled: true, stop: true, replace: "STOPPED:" + ctx.paste_text)"#.into(),
+        );
+        let stop_cand = PasteCandidate {
+            id: "stopper".into(),
+            name: "Stopper".into(),
+            source: crate::extensions::world::ExtensionSource::from_strings(stop_files),
+            entry: "main.typ".into(),
+            handler: "on_paste".into(),
+            settings: HashMap::new(),
+            peers: Vec::new(),
+        };
+        let stopped = run_paste_pipeline(
+            vec![stop_cand, make_cand("markdown-typst", true)],
+            json!({
+                "paste_text": "## Title",
+                "cursor_context": "prose",
+                "selection": { "from": 0, "to": 0, "text": "" }
+            }),
+            2_000,
+            1_000,
+            |cand, arg, timeout_ms| {
+                invoke_typst_function_with_peers(
+                    cand.source.clone(),
+                    cand.entry.clone(),
+                    cand.handler.clone(),
+                    vec![arg],
+                    cand.peers.clone(),
+                    timeout_ms,
+                )
+                .map_err(|e| e.to_string())
+            },
+            |_, _| {},
+        );
+        assert!(stopped.handled);
+        assert_eq!(stopped.edits[0].insert, "STOPPED:## Title");
+    }
+
+    #[test]
+    fn exact_user_repro_both_orders() {
+        use crate::extensions::{run_paste_pipeline, PasteCandidate};
+
+        let input = r#"Added the built-in **`Markdown -> Typst`** (`markdown-typst`) extension to both **desktop** and **mobile**, following the same architecture, paste-hook flow, settings, and command structure as `latex-math`.
+
+### What was added
+
+- **Pure-Typst Markdown → Typst converter:**
+  - [markdown_typst.typ](file:///C:/Users/adeal/Documents/Repos/typwriter/apps/typwriter-desktop/src-tauri/src/extensions/builtin_scripts/markdown_typst.typ) (mirrored in [apps/typwriter-mobile/src-tauri/src/extensions/builtin_scripts/markdown_typst.typ](file:///C:/Users/adeal/Documents/Repos/typwriter/apps/typwriter-mobile/src-tauri/src/extensions/builtin_scripts/markdown_typst.typ))
+  - **Blocks:** ATX & Setext headings (with configurable level offset), fenced code blocks (`` ``` `` and `~~~`, preserved verbatim), display math blocks (`$$`), nested blockquotes + GitHub/Obsidian callouts (`> [!NOTE]`, etc.), GFM pipe tables with column alignment (`#table(..., table.header(...))`), unordered/ordered/task lists (preserving nesting and custom start numbers), horizontal rules (`#line(length: 100%)`), hard line breaks, and reference link / footnote definitions.
+  - **Inline:** nested `***`, `**`, `__`, `*`, `_`, `~~` (`#strike[...]`), `==` (`#highlight[...]`), inline code spans, inline/reference links (including balanced parentheses in URLs), images (`#image(...)` or `#figure(...)`), inline footnotes (`#footnote[...]`), common inline HTML tags (`<strong>`, `<em>`, `<del>`, `<sup>`, `<sub>`, `<u>`, `<code>`, `<kbd>`, `<br>`, `<!-- -->`) and autolinks, math preservation (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`), and safe escaping of Typst-special prose tokens (`#tag`, `@user`/emails, currency `$`, `<label>`, `//`, `/*`).
+  - **Context-aware `on_paste`:** Only converts when pasting into Typst prose (skips `raw`, `comment`, `string`, `math-inline`, `math-block`, `code`), uses a high-precision Markdown detector that ignores plain text, inline-code-only mentions, pure LaTeX math (so `latex-math` can handle it when both are enabled), and already-valid Typst code, and shows a toast with the existing **Keep raw** undo action.
+- **Built-in registration & manifest:**
+  - Registered `markdown-typst` in desktop [builtins.rs](file:///C:/Users/adeal/Documents/Repos/typwriter/apps/typwriter-desktop/src-tauri/src/extensions/builtins.rs) and mobile [builtins.rs](file:///C:/Users/adeal/Documents/Repos/typwriter/apps/typwriter-mobile/src-tauri/src/extensions/builtins.rs) (disabled by default like other built-ins; enable it in **Settings → Extensions**).
+  - **Settings:** `auto_paste` (bool, default `true`), `heading_offset` (number `0..=5`, default `0`), `image_style` (`image` or `figure`, default `image`).
+  - **Commands:** `Convert Markdown to Typst` (`Mod-Shift-m`, selection) and `Convert entire document from Markdown to Typst` (full buffer).
+- **Search keywords & extension docs (all 3 surfaces synced):**
+  - [registry.ts](file:///C:/Users/adeal/Documents/Repos/typwriter/apps/typwriter-desktop/src/lib/commands/registry.ts) and [extensions.svelte](file:///C:/Users/adeal/Documents/Repos/typwriter/apps/typwriter-desktop/src/lib/components/settings/groups/extensions.svelte)
+  - [docs/extensions/README.md](file:///C:/Users/adeal/Documents/Repos/typwriter/docs/extensions/README.md), [01-how-extensions-work.md](file:///C:/Users/adeal/Documents/Repos/typwriter/docs/extensions/01-how-extensions-work.md), [02-creating-extensions.md](file:///C:/Users/adeal/Documents/Repos/typwriter/docs/extensions/02-creating-extensions.md), [04-distributing-on-github.md](file:///C:/Users/adeal/Documents/Repos/typwriter/docs/extensions/04-distributing-on-github.md)
+  - [apps/typwriter-web/src/routes/docs/extensions/+page.svelte](file:///C:/Users/adeal/Documents/Repos/typwriter/apps/typwriter-web/src/routes/docs/extensions/+page.svelte)
+  - [.agents/skills/typwriter-extension-author/SKILL.md](file:///C:/Users/adeal/Documents/Repos/typwriter/.agents/skills/typwriter-extension-author/SKILL.md) and [.claude/skills/typwriter-extension-author/SKILL.md](file:///C:/Users/adeal/Documents/Repos/typwriter/.claude/skills/typwriter-extension-author/SKILL.md)
+
+### Verification
+
+- `cargo test --lib extensions::` in `apps/typwriter-desktop/src-tauri`: **27 passed, 0 failed** (including full `typst::compile` checks on converted outputs, settings, commands, non-prose/Typst/LaTeX paste guards, CRLF, and UTF-8/emoji paste within the 350 ms budget).
+- `cargo test --lib extensions::` in `apps/typwriter-mobile/src-tauri`: **15 passed, 0 failed**.
+- `bun run check-types`: **0 errors, 0 warnings** across all 3 apps.
+- `bun run lint`: **0 errors** across all 3 apps."#;
+
+        let all = builtin_extensions();
+        let md_ext = all.iter().find(|e| e.manifest.id == "markdown-typst").unwrap();
+        let latex_ext = all.iter().find(|e| e.manifest.id == "latex-math").unwrap();
+
+        let mk = |id: &str| {
+            if id == "markdown-typst" {
+                PasteCandidate {
+                    id: md_ext.manifest.id.clone(),
+                    name: md_ext.manifest.name.clone(),
+                    source: md_ext.source.clone(),
+                    entry: md_ext.manifest.entry.clone(),
+                    handler: "on_paste".into(),
+                    settings: HashMap::new(),
+                    peers: markdown_peers(true, HashMap::new()),
+                }
+            } else {
+                PasteCandidate {
+                    id: latex_ext.manifest.id.clone(),
+                    name: latex_ext.manifest.name.clone(),
+                    source: latex_ext.source.clone(),
+                    entry: latex_ext.manifest.entry.clone(),
+                    handler: "on_paste".into(),
+                    settings: HashMap::new(),
+                    peers: Vec::new(),
+                }
+            }
+        };
+
+        let input_crlf = input.replace('\n', "\r\n");
+
+        for (label, sample) in [("LF", input), ("CRLF", input_crlf.as_str())] {
+            for convert_math in [true, false] {
+                for order in [
+                    ["latex-math", "markdown-typst"],
+                    ["markdown-typst", "latex-math"],
+                ] {
+                    let eff = run_paste_pipeline(
+                        order
+                            .iter()
+                            .map(|id| {
+                                let mut c = mk(id);
+                                if *id == "markdown-typst" {
+                                    c.settings
+                                        .insert("convert_math".into(), json!(convert_math));
+                                }
+                                c
+                            })
+                            .collect(),
+                        json!({
+                            "paste_text": sample,
+                            "cursor_context": "prose",
+                            "selection": { "from": 0, "to": 0, "text": "" }
+                        }),
+                        4_000,
+                        2_000,
+                        |cand, arg, timeout_ms| {
+                            invoke_typst_function_with_peers(
+                                cand.source.clone(),
+                                cand.entry.clone(),
+                                cand.handler.clone(),
+                                vec![arg],
+                                cand.peers.clone(),
+                                timeout_ms,
+                            )
+                            .map_err(|e| e.to_string())
+                        },
+                        |id, err| panic!("validation error {id}: {err}"),
+                    );
+                    assert!(eff.handled, "{label} convert_math={convert_math} order={order:?}");
+                    let out = &eff.edits[0].insert;
+                    assert!(
+                        out.contains("display math blocks (`$$`), nested blockquotes"),
+                        "{label} convert_math={convert_math} order={order:?} mangled output:\n{out}"
+                    );
+                    assert!(
+                        out.contains("math preservation (`$...$`, `$$...$$`, `\\(...\\)`, `\\[...\\]`)"),
+                        "{label} convert_math={convert_math} order={order:?} mangled math preservation:\n{out}"
+                    );
+                    assert!(
+                        !out.contains("n e s t e d"),
+                        "{label} convert_math={convert_math} order={order:?} spaced prose as math:\n{out}"
+                    );
+                    compile_typst_check(out).unwrap_or_else(|e| {
+                        panic!("{label} convert_math={convert_math} order={order:?} failed to compile!\n{out}\nerr: {e}")
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crlf_comments_unclosed_backticks_boxed_and_symbol_idempotency() {
+        use crate::extensions::{run_paste_pipeline, PasteCandidate};
+
+        let all = builtin_extensions();
+        let md_ext = all.iter().find(|e| e.manifest.id == "markdown-typst").unwrap();
+        let latex_ext = all.iter().find(|e| e.manifest.id == "latex-math").unwrap();
+
+        // 1. Direct LaTeX `%` comment with Windows CRLF must ONLY strip to `\r\n`,
+        //    never eating subsequent lines because `\r\n` is a single Unicode grapheme cluster.
+        let crlf_math = "$$\r\na = 1 % comment on line 1\r\n\\\\\r\nb = 2\r\n$$";
+        let conv = invoke_typst_function(
+            latex_ext.source.clone(),
+            latex_ext.manifest.entry.clone(),
+            "convert_latex".into(),
+            vec![json!(crlf_math)],
+            2_000,
+        )
+        .expect("convert_latex CRLF comment");
+        let conv_str = conv.as_str().unwrap();
+        assert!(
+            conv_str.contains("a = 1") && conv_str.contains("b = 2"),
+            "CRLF `%` comment ate line 2: {conv_str:?}"
+        );
+        assert!(
+            !conv_str.contains("comment"),
+            "CRLF `%` comment was not stripped: {conv_str:?}"
+        );
+        compile_typst_check(conv_str).expect("CRLF comment math compiles");
+
+        // 2. Both pipeline orders on tricky mixed Markdown + LaTeX edge cases:
+        //    - Stray unclosed backtick in paragraph 1 before ``display math (`$$`)`` in paragraph 2
+        //    - Typst symbols emitted by latex-math (`times`, `approx`, `equiv`, `subset`, `quad`)
+        //    - `\boxed{...}` and `\textcolor{red}{...}` nested Typst wrappers
+        //    - Currency rates (`$50/month ($600/year)`) alongside real LaTeX (`$\alpha + \beta$`)
+        let tricky = concat!(
+            "# Edge Cases\r\n\r\n",
+            "Paragraph with an accidental `stray backtick and **bold** text.\r\n\r\n",
+            "Next paragraph mentions display math (`$$`) and pricing $50/month ($600/year) alongside $\\alpha + \\beta$.\r\n\r\n",
+            "Math symbols: $a \\times b \\approx c \\equiv d$, $x \\subset y \\quad z$, and boxed $\\boxed{x + 1}$ with $\\textcolor{red}{y}$.\r\n\r\n",
+            "```tex\r\n",
+            "$$\\frac{1}{2}$$\r\n",
+            "````\r\n",
+            "Closed with 4 ticks? Wait — 4-tick fence closes 3-tick fence cleanly!\r\n",
+        );
+
+        let mk = |id: &str| {
+            if id == "markdown-typst" {
+                PasteCandidate {
+                    id: md_ext.manifest.id.clone(),
+                    name: md_ext.manifest.name.clone(),
+                    source: md_ext.source.clone(),
+                    entry: md_ext.manifest.entry.clone(),
+                    handler: "on_paste".into(),
+                    settings: HashMap::new(),
+                    peers: markdown_peers(true, HashMap::new()),
+                }
+            } else {
+                PasteCandidate {
+                    id: latex_ext.manifest.id.clone(),
+                    name: latex_ext.manifest.name.clone(),
+                    source: latex_ext.source.clone(),
+                    entry: latex_ext.manifest.entry.clone(),
+                    handler: "on_paste".into(),
+                    settings: HashMap::new(),
+                    peers: Vec::new(),
+                }
+            }
+        };
+
+        let mut outputs = Vec::new();
+        for order in [
+            ["latex-math", "markdown-typst"],
+            ["markdown-typst", "latex-math"],
+        ] {
+            let eff = run_paste_pipeline(
+                order.iter().map(|id| mk(id)).collect(),
+                json!({
+                    "paste_text": tricky,
+                    "cursor_context": "prose",
+                    "selection": { "from": 0, "to": 0, "text": "" }
+                }),
+                4_000,
+                2_000,
+                |cand, arg, timeout_ms| {
+                    Ok(invoke_typst_function_with_peers(
+                        cand.source.clone(),
+                        cand.entry.clone(),
+                        cand.handler.clone(),
+                        vec![arg],
+                        cand.peers.clone(),
+                        timeout_ms,
+                    )
+                    .unwrap_or_else(|e| panic!("order={order:?} stage={} error: {e}", cand.id)))
+                },
+                |id, err| panic!("validation error {id}: {err}"),
+            );
+            assert!(eff.handled, "order={order:?}");
+            let out = eff.edits[0].insert.clone();
+            assert!(out.contains("= Edge Cases"), "order={order:?}\n{out}");
+            assert!(out.contains("display math (`$$`)"), "order={order:?}\n{out}");
+            assert!(out.contains("\\$50/month (\\$600/year)"), "order={order:?}\n{out}");
+            assert!(out.contains("$alpha + beta$"), "order={order:?}\n{out}");
+            assert!(
+                out.contains("$a times b approx c equiv d$"),
+                "order={order:?} mangled Typst math symbols:\n{out}"
+            );
+            assert!(
+                out.contains("$x subset y quad z$"),
+                "order={order:?} mangled subset/quad:\n{out}"
+            );
+            assert!(
+                out.contains("$#box(stroke: 0.5pt, inset: 3pt)[$x + 1$]$"),
+                "order={order:?} mangled \\boxed:\n{out}"
+            );
+            assert!(
+                out.contains("$#text(fill: red)[$y$]$"),
+                "order={order:?} mangled \\textcolor:\n{out}"
+            );
+            assert!(
+                out.contains("```tex\n$$\\frac{1}{2}$$\n```"),
+                "order={order:?} modified fenced code:\n{out}"
+            );
+            compile_typst_check(&out).unwrap_or_else(|e| {
+                panic!("order={order:?} failed to compile!\n{out}\nerr: {e}")
+            });
+            outputs.push(out);
+        }
+        assert_eq!(
+            outputs[0], outputs[1],
+            "both pipeline orders should produce identical output"
         );
     }
 }

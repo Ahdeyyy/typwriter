@@ -105,6 +105,17 @@ pub async fn extensions_reset_settings(
 }
 
 #[tauri::command]
+pub async fn extensions_set_paste_order(
+    order: Vec<String>,
+    mgr: State<'_, Arc<ExtensionManager>>,
+) -> Result<(), String> {
+    let mgr = mgr.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.set_paste_order(order))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn extensions_get_source(
     id: String,
     mgr: State<'_, Arc<ExtensionManager>>,

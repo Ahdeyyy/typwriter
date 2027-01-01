@@ -18,6 +18,8 @@ This document mirrors the exact validation logic in `apps/typwriter-desktop/src-
 | `author` | string | no | `""` | Author name or handle |
 | `entry` | string | no | `"main.typ"` | Relative `.typ` path inside the extension folder (no leading `/` or `..`) |
 | `permissions` | string[] | no | `[]` | Unique subset of the 4 allowed permissions below |
+| `uses` | string[] | no | `[]` | Up to `16` unique peer extension IDs importable via `@ext/<id>:0.1.0` (no self-dependency) |
+| `api` | table | no | `{}` | `[api]` public export table (`exports = [...]`, up to `32` Typst identifiers) |
 | `requires_renderer` | `"png" \| "svg"` | no | `none` | Set `"svg"` with `"preview.svg"` for animated presentations |
 | `commands` | array | no | `[]` | `[[commands]]` entries |
 | `hooks` | table | no | `{}` | `[hooks]` handler names |
@@ -49,10 +51,19 @@ This document mirrors the exact validation logic in `apps/typwriter-desktop/src-
 
 | Field | Signature | Timeout |
 |---|---|---|
-| `on_paste` | `(ctx) => effect \| none` | 350 ms |
+| `on_paste` | `(ctx) => effect \| none` (runs in composable pipeline; `stop: true` halts downstream stages) | 350 ms / stage (1000 ms total) |
+| `paste_priority` | optional integer `-1000..=1000` (default `50`; lower runs earlier unless reordered in Settings) | — |
 | `slide_plan` | `(deck) => plan \| none` | 2000 ms |
 | `transition` | `(req) => transition_spec \| none` | 350 ms |
 | `animate_element` | `(req) => array<element_anim> \| element_anim \| none` | 350 ms |
+
+### `[api]` & `uses` (Cross-Extension Calls)
+
+Extensions can compose safely through the `@ext/<id>:0.1.0` virtual package namespace:
+
+- **Provider (`[api]`):** Declare `exports = ["fn_a", "fn_b"]` (up to `32` unique Typst identifiers; `"available"` and `"settings"` are reserved). Only listed symbols are exposed.
+- **Consumer (`uses`):** Declare `uses = ["peer-id"]` (up to `16` unique slugs; no self-reference or cycles) and import `#import "@ext/peer-id:0.1.0" as peer`.
+- **Availability:** When the peer is active, trusted, and not quarantined, `peer.available` is `true`, `peer.settings` holds its resolved settings dictionary, and every declared export is callable. Otherwise, `peer.available` is `false` and `peer.settings` is `(:)`.
 
 ### `[presentation]`
 
@@ -114,7 +125,8 @@ Import inside any extension with `#import "@typwriter/ext:0.1.0": *`.
   "file_path": "chapter1.typ",
   "cursor_context": "prose",
   "text": "...full document (commands only; omitted in on_paste)...",
-  "paste_text": "...clipboard text (on_paste only)...",
+  "paste_text": "...clipboard text (or previous stage's output in on_paste)...",
+  "transformed_by": ["markdown-typst"],
   "selection": { "from": 12, "to": 24, "text": "selected text" },
   "settings": { "my_key": true }
 }

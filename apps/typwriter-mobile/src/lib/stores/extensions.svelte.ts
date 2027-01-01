@@ -20,6 +20,7 @@ import {
   extensionsRunCommand,
   extensionsRunPaste,
   extensionsSetEnabled,
+  extensionsSetPasteOrder,
   extensionsSetSetting,
   extensionsTrustWorkspace,
   extensionsUninstall,
@@ -162,6 +163,15 @@ class ExtensionsStore {
     await this.refresh();
   }
 
+  async setPasteOrder(order: string[]): Promise<void> {
+    const res = await extensionsSetPasteOrder(order);
+    if (res.isErr()) {
+      toast.error(`Could not save paste order: ${res.error}`);
+      return;
+    }
+    await this.refresh();
+  }
+
   async getSource(id: string): Promise<ExtensionSourcePreview | null> {
     const res = await extensionsGetSource(id);
     if (res.isErr()) {
@@ -243,13 +253,14 @@ class ExtensionsStore {
     const effUtf16 = translateEffectToUtf16(res.value, docBefore.toString());
     if (!effUtf16.handled || effUtf16.edits.length === 0) return "unhandled";
 
+    const normalizedRawPaste = pasteText.replace(/\r\n?/g, "\n");
     const rawFallback =
       effUtf16.edits.length === 1
         ? {
             from: Math.max(0, Math.min(effUtf16.edits[0]!.from, docBefore.length)),
             insertedLen: effUtf16.edits[0]!.insert.length,
             insertedText: effUtf16.edits[0]!.insert,
-            rawText: pasteText,
+            rawText: normalizedRawPaste,
           }
         : null;
 

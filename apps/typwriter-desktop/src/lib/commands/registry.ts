@@ -484,7 +484,7 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
             id: 'app.manageExtensions',
             title: 'Manage extensions…',
             group: 'Application',
-            keywords: ['plugins', 'addons', 'latex', 'powertyp', 'slides', 'animations'],
+            keywords: ['plugins', 'addons', 'latex', 'markdown', 'powertyp', 'slides', 'animations'],
             run: () => void openSettingsWindow('extensions'),
         },
         {

@@ -94,7 +94,7 @@
     {#if spellIssue.suggestions === null}
       <span class="text-muted-foreground flex shrink-0 items-center px-2 text-sm">Looking up “{spellIssue.word}”…</span>
     {:else}
-      {#each spellIssue.suggestions as suggestion, i (suggestion)}
+      {#each spellIssue.suggestions as suggestion, i (i)}
         <button
           class="bg-muted active:bg-foreground/10 flex shrink-0 items-center rounded-full border px-3 text-sm whitespace-nowrap shadow-sm {i === 0 ? 'border-foreground/40' : ''}"
           onmousedown={keepEditorFocus}

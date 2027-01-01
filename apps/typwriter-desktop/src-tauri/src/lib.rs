@@ -35,7 +35,7 @@ use commands::{
         extensions_presentation_animate, extensions_presentation_plan,
         extensions_presentation_transition, extensions_reload, extensions_reset_settings,
         extensions_run_command, extensions_run_paste, extensions_set_enabled,
-        extensions_set_setting, extensions_trust_workspace,
+        extensions_set_paste_order, extensions_set_setting, extensions_trust_workspace,
     },
     format::{
         format_typst_cursor_virtual, format_typst_file, format_typst_source,
@@ -449,6 +449,7 @@ pub fn run() {
             extensions_open_dir,
             extensions_set_setting,
             extensions_reset_settings,
+            extensions_set_paste_order,
             extensions_create_scaffold,
             extensions_fork_builtin,
             extensions_get_source,

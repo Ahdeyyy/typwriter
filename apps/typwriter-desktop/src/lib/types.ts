@@ -203,6 +203,7 @@ export interface ExtensionCommandDef {
 
 export interface ExtensionHooksDef {
     on_paste?: string | null;
+    paste_priority?: number | null;
     slide_plan?: string | null;
     transition?: string | null;
     animate_element?: string | null;
@@ -239,9 +240,12 @@ export interface ExtensionInfo {
     quarantined: boolean;
     last_error: string | null;
     permissions: string[];
+    uses: string[];
+    api_exports: string[];
     requires_renderer: PreviewRenderer | null;
     commands: ExtensionCommandDef[];
     hooks: ExtensionHooksDef;
+    paste_rank?: number | null;
     settings_schema: ExtensionSettingDef[];
     settings_values: Record<string, unknown>;
     dir_path: string | null;

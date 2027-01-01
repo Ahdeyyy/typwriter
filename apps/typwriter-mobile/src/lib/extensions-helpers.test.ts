@@ -51,6 +51,15 @@ describe("extensions-helpers", () => {
       changes: [{ from: 0, to: 5, insert: "hi" }],
       newDocLen: 2,
     });
+
+    const state = EditorState.create({ doc: "hi " });
+    const crlf = computeSafeChanges([{ from: 3, to: 3, insert: "a\r\nb\r\nc" }], state.doc.length);
+    expect(crlf).not.toBeNull();
+    const tr = state.update({
+      changes: crlf!.changes,
+      selection: { anchor: crlf!.newDocLen },
+    });
+    expect(tr.state.doc.length).toBe(crlf!.newDocLen);
   });
 
   test("detects Typst cursor contexts", () => {
