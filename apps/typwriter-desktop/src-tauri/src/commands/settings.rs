@@ -29,6 +29,9 @@ const KEY_UI_SETTINGS: &str = "settings.ui";
 /// Settings page round-tripping the whole struct through `set_app_settings`
 /// can't accidentally reset it via serde defaults.
 const KEY_ONBOARDING_COMPLETED: &str = "settings.onboarding_completed";
+/// Last app version the user has seen (used to display What's New after an
+/// upgrade). Stored under its own key so `set_app_settings` never overwrites it.
+const KEY_LAST_SEEN_VERSION: &str = "settings.last_seen_version";
 /// Grammar-checker configuration. Kept out of `AppSettings` for the same
 /// reason as the key above — it's a nested structure with rule maps and word
 /// lists, and `set_app_settings` round-trips the whole struct.
@@ -64,6 +67,9 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     pub default_preview_zoom: f64,
     pub default_preview_visible: bool,
+    /// Preview rendering backend: `"png"` (rasterized bitmap) or `"svg"`
+    /// (resolution-independent vector, also used for presentation animations).
+    pub preview_renderer: String,
     /// Display to project onto in presentation mode, as an OS display id
     /// (`\\.\DISPLAY2`). `None` means auto — pick whichever display the main
     /// editor window isn't on. A pinned display that is no longer connected
@@ -132,6 +138,7 @@ impl Default for AppSettings {
             auto_check_updates: true,
             default_preview_zoom: 2.0,
             default_preview_visible: true,
+            preview_renderer: "png".to_string(),
             presentation_display: None,
             show_line_numbers: false,
             show_indentation_markers: true,
@@ -300,7 +307,7 @@ pub fn get_app_settings(handle: AppHandle) -> AppSettings {
     read_settings(&handle)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_onboarding_completed(handle: AppHandle) -> bool {
     let Ok(store) = handle.store(STORE_FILE) else {
         warn!("settings: could not open {STORE_FILE}");
@@ -312,13 +319,42 @@ pub fn get_onboarding_completed(handle: AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_onboarding_completed(handle: AppHandle, completed: bool) {
     let Ok(store) = handle.store(STORE_FILE) else {
         warn!("settings: could not open {STORE_FILE}");
         return;
     };
     store.set(KEY_ONBOARDING_COMPLETED, json!(completed));
+    if let Err(err) = store.save() {
+        warn!("settings: failed to save store: {err}");
+    }
+}
+
+#[tauri::command(async)]
+pub fn get_last_seen_version(handle: AppHandle) -> Option<String> {
+    let Ok(store) = handle.store(STORE_FILE) else {
+        warn!("settings: could not open {STORE_FILE}");
+        return None;
+    };
+    store
+        .get(KEY_LAST_SEEN_VERSION)
+        .and_then(|v: JsonValue| serde_json::from_value::<String>(v).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[tauri::command(async)]
+pub fn set_last_seen_version(handle: AppHandle, version: String) {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(store) = handle.store(STORE_FILE) else {
+        warn!("settings: could not open {STORE_FILE}");
+        return;
+    };
+    store.set(KEY_LAST_SEEN_VERSION, json!(trimmed));
     if let Err(err) = store.save() {
         warn!("settings: failed to save store: {err}");
     }
@@ -444,7 +480,7 @@ fn scan_system_font_families() -> Vec<SystemFontFamily> {
         .into_iter()
         .map(|(name, monospace)| SystemFontFamily { name, monospace })
         .collect();
-    out.sort_unstable_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_cached_key(|f| f.name.to_lowercase());
 
     info!(
         "scan_system_font_families: {} families ({:.1}ms)",

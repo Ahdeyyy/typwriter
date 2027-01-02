@@ -16,6 +16,7 @@
   import { workspace } from "#lib/stores/workspace.svelte.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { FiletreeController } from "./filetree-controller.svelte";
+  import { clampMenuPosition } from "./filetree-root.ts";
 
   const controller = new FiletreeController({
     contextMenuTriggerMode: "right-click",
@@ -88,12 +89,33 @@
       cancelRootCreate();
     }
   }
+
+  let menuHeight = $state(0);
+  let menuWidth = $state(0);
+  const menuPosition = $derived.by(() => {
+    const state = controller.menuState;
+    if (!state) return null;
+    const viewport =
+      typeof window !== "undefined"
+        ? { width: window.innerWidth, height: window.innerHeight }
+        : { width: Number.POSITIVE_INFINITY, height: Number.POSITIVE_INFINITY };
+    return clampMenuPosition(state.rect, { width: menuWidth, height: menuHeight }, viewport);
+  });
+
+  function handleWindowKeyDown(e: KeyboardEvent) {
+    if (e.key === "Escape" && controller.menuState) {
+      e.preventDefault();
+      controller.closeMenu();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeyDown} />
 
 <!-- ─── Toolbar ────────────────────────────────────────────────────── -->
 <h2 class="sr-only">Files</h2>
 <div
-  class="flex h-9 shrink-0 items-center justify-between border-b border-sidebar-border px-2 mb-1.5"
+  class="flex h-9 shrink-0 items-center justify-between border-b border-sidebar-border/60 px-2 mb-1"
 >
   <div class="flex items-center gap-0.5 shrink-0">
     <Tooltip.Root>
@@ -199,14 +221,16 @@
 {/if}
 
 <!-- ─── Pierre tree mount ──────────────────────────────────────────── -->
-<!-- Doubles as the external-drop target: the controller attaches the file /
-     folder drop handlers to this element (see its "External drag & drop"
-     section) and flips `externalDropActive` while a drag hovers. -->
+<!-- Doubles as the root drop target for both external OS drops and internal
+     empty-space drops: the controller attaches the handlers here and flips
+     `externalDropActive` / `rootDropActive` while a drop hovers. The ring sits
+     on `::after` so it paints above `<file-tree-container>`'s opaque fill. -->
 <div
   bind:this={treeMount}
-  class="trees-host flex-1 min-h-0 rounded-sm ring-inset transition-shadow {controller.externalDropActive
-    ? 'ring-2 ring-sidebar-ring'
-    : 'ring-0'}"
+  class="trees-host relative flex-1 min-h-0 rounded-sm after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-sm after:ring-inset after:transition-shadow {controller.externalDropActive ||
+  controller.rootDropActive
+    ? 'after:ring-2 after:ring-sidebar-ring'
+    : 'after:ring-0'}"
   style:--trees-theme-sidebar-bg="var(--sidebar)"
   style:--trees-theme-sidebar-fg="var(--sidebar-foreground)"
   style:--trees-theme-sidebar-header-fg="var(--sidebar-foreground)"
@@ -225,7 +249,7 @@
 ></div>
 
 <!-- ─── Custom context menu ────────────────────────────────────────── -->
-{#if controller.menuState}
+{#if controller.menuState && menuPosition}
   <div
     class="fixed inset-0 z-40"
     onclick={() => controller.closeMenu()}
@@ -236,13 +260,43 @@
     role="presentation"
   ></div>
   <div
+    bind:offsetHeight={menuHeight}
+    bind:offsetWidth={menuWidth}
     data-file-tree-context-menu-root="true"
     class="popover-surface fixed z-50 w-40 rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
-    style:top="{controller.menuState.rect.y + controller.menuState.rect.height}px"
-    style:left="{controller.menuState.rect.x}px"
+    style:top="{menuPosition.top}px"
+    style:left="{menuPosition.left}px"
     role="menu"
   >
-    {#if controller.menuIsDir}
+    {#if controller.menuIsRoot}
+      <Button
+        variant="ghost"
+        class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
+        onclick={() => {
+          controller.closeMenu(false);
+          startRootCreate("file");
+        }}
+      >
+        New File
+      </Button>
+      <Button
+        variant="ghost"
+        class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
+        onclick={() => {
+          controller.closeMenu(false);
+          startRootCreate("folder");
+        }}
+      >
+        New Folder
+      </Button>
+      <Button
+        variant="ghost"
+        class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
+        onclick={() => controller.menuImport()}
+      >
+        Import Files…
+      </Button>
+    {:else if controller.menuIsDir}
       <Button
         variant="ghost"
         class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
@@ -265,6 +319,20 @@
         Import Files…
       </Button>
       <div class="-mx-1 my-1 h-px bg-border"></div>
+      <Button
+        variant="ghost"
+        class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
+        onclick={() => controller.menuRename()}
+      >
+        Rename
+      </Button>
+      <Button
+        variant="destructive"
+        class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
+        onclick={() => controller.menuDelete()}
+      >
+        Delete
+      </Button>
     {:else}
       <Button
         variant="ghost"
@@ -297,20 +365,20 @@
         Set as Main File
       </Button>
       <div class="-mx-1 my-1 h-px bg-border"></div>
+      <Button
+        variant="ghost"
+        class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
+        onclick={() => controller.menuRename()}
+      >
+        Rename
+      </Button>
+      <Button
+        variant="destructive"
+        class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
+        onclick={() => controller.menuDelete()}
+      >
+        Delete
+      </Button>
     {/if}
-    <Button
-      variant="ghost"
-      class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
-      onclick={() => controller.menuRename()}
-    >
-      Rename
-    </Button>
-    <Button
-      variant="destructive"
-      class="h-auto w-full justify-start rounded-sm px-2 py-1.5 text-xs font-normal"
-      onclick={() => controller.menuDelete()}
-    >
-      Delete
-    </Button>
   </div>
 {/if}

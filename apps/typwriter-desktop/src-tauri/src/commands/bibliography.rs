@@ -7,22 +7,24 @@
 //! compiler accepts is exactly a file completions can serve. A file that
 //! fails to parse returns an error; it simply contributes no keys.
 
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, UNIX_EPOCH};
 
 use hayagriva::io::{from_biblatex_str, from_yaml_str};
 use hayagriva::types::Person;
-use log::info;
+use log::{debug, info};
+use parking_lot::Mutex;
 use serde::Serialize;
 use tauri::State;
 
-use crate::workspace::WorkspaceState;
 use crate::vcs::VcsState;
+use crate::workspace::WorkspaceState;
 
 /// One citation target: what `@key` has to match, plus the few fields worth
 /// showing in a completion row.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BibEntryDto {
     pub key: String,
@@ -98,10 +100,29 @@ fn first_biblatex_error(errs: &[hayagriva::io::BibLaTeXError]) -> String {
         .unwrap_or_else(|| "invalid bibliography".to_string())
 }
 
+/// Stat-keyed bibliography parse cache (`path -> (len, mtime_nanos, entries)`).
+/// Avoids re-reading and re-parsing unchanged `.bib`/`.yml` files on every
+/// file-tree refresh.
+type BibCacheKey = (u64, u128);
+static BIB_CACHE: OnceLock<Mutex<HashMap<PathBuf, (BibCacheKey, Vec<BibEntryDto>)>>> =
+    OnceLock::new();
+
+fn bib_stat_key(path: &Path) -> Option<BibCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), modified))
+}
+
 /// Parse a bibliography file into completion entries.
 ///
 /// Reads route through the workspace's [`WorkingTreeFs`] like every other
-/// file read.
+/// file read. Results are cached by `(len, mtime)` so unchanged bibliographies
+/// return immediately on workspace tree refreshes.
 #[tauri::command(async)]
 pub fn parse_bibliography(
     path: String,
@@ -111,6 +132,21 @@ pub fn parse_bibliography(
     let t = Instant::now();
 
     let abs = Path::new(&path);
+    let stat_key = bib_stat_key(abs);
+    let cache = BIB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(key) = stat_key {
+        if let Some((cached_key, entries)) = cache.lock().get(abs) {
+            if *cached_key == key {
+                debug!(
+                    "parse_bibliography: cache hit path={path:?} entries={} ({:.2}ms)",
+                    entries.len(),
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+                return Ok(entries.clone());
+            }
+        }
+    }
+
     let ext = abs
         .extension()
         .and_then(|e| e.to_str())
@@ -124,6 +160,13 @@ pub fn parse_bibliography(
     let content = String::from_utf8(bytes).map_err(|e| e.to_string())?;
 
     let entries = parse_content(&ext, &content)?;
+    if let Some(key) = stat_key {
+        let mut guard = cache.lock();
+        if guard.len() > 128 {
+            guard.clear();
+        }
+        guard.insert(abs.to_path_buf(), (key, entries.clone()));
+    }
     info!(
         "parse_bibliography: path={path:?} entries={} ({:.1}ms)",
         entries.len(),

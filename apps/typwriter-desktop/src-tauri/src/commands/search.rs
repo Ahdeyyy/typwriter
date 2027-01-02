@@ -112,34 +112,88 @@ pub fn build_matcher(query: &SearchQuery) -> Result<Regex, String> {
 }
 
 /// UTF-16 length of a string slice — the unit the frontend counts in.
+/// Fast-paths pure ASCII (O(1)) before falling back to UTF-16 decoding.
+#[inline]
 fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
+/// Cap on stored preview line length for minified/giant lines so a single
+/// 2 MB minified JSON line with 10,000 hits can never OOM the process.
+const MAX_PREVIEW_BYTES: usize = 2048;
+
 /// Find every match in `text`, as hits with UTF-16 coordinates.
+#[allow(dead_code)]
 pub fn hits_in_text(matcher: &Regex, path: &str, text: &str) -> Vec<SearchHit> {
+    hits_in_text_limited(matcher, path, text, usize::MAX)
+}
+
+fn hits_in_text_limited(
+    matcher: &Regex,
+    path: &str,
+    text: &str,
+    max_hits: usize,
+) -> Vec<SearchHit> {
+    // Whole-buffer SIMD literal prefilter: skip files with 0 matches without
+    // splitting lines or counting UTF-16 lengths at all.
+    if max_hits == 0 || !matcher.is_match(text) {
+        return Vec::new();
+    }
+
     let mut hits = Vec::new();
-    // Running UTF-16 offset of the line start, so converting a match position
-    // to a document offset never rescans the file from the top.
     let mut line_start_utf16 = 0usize;
 
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
 
+        // Advance UTF-16 column incrementally across matches on the same line
+        // (O(line_len) instead of O(K * line_len)).
+        let mut prev_byte = 0usize;
+        let mut prev_utf16 = 0usize;
         for found in matcher.find_iter(trimmed) {
-            let start_utf16 = utf16_len(&trimmed[..found.start()]);
-            let end_utf16 = start_utf16 + utf16_len(found.as_str());
+            prev_utf16 += utf16_len(&trimmed[prev_byte..found.start()]);
+            let start_utf16 = prev_utf16;
+            let match_utf16 = utf16_len(found.as_str());
+            prev_utf16 += match_utf16;
+            prev_byte = found.end();
+
+            let (preview, match_start, match_end) = if trimmed.len() <= MAX_PREVIEW_BYTES {
+                (trimmed.to_string(), start_utf16, start_utf16 + match_utf16)
+            } else {
+                // Window around the match on valid UTF-8 char boundaries.
+                let mut win_start = found.start().saturating_sub(120);
+                while win_start > 0 && !trimmed.is_char_boundary(win_start) {
+                    win_start -= 1;
+                }
+                let mut win_end = (found.end() + 120).min(trimmed.len());
+                while win_end < trimmed.len() && !trimmed.is_char_boundary(win_end) {
+                    win_end += 1;
+                }
+                let snippet = &trimmed[win_start..win_end];
+                let rel_start = utf16_len(&trimmed[win_start..found.start()]);
+                (snippet.to_string(), rel_start, rel_start + match_utf16)
+            };
+
             hits.push(SearchHit {
                 path: path.to_string(),
                 line: index + 1,
-                preview: trimmed.to_string(),
-                match_start: start_utf16,
-                match_end: end_utf16,
+                preview,
+                match_start,
+                match_end,
                 offset: line_start_utf16 + start_utf16,
             });
+            if hits.len() >= max_hits {
+                return hits;
+            }
         }
 
-        line_start_utf16 += utf16_len(line);
+        // CodeMirror 6 normalizes `\r\n` to `\n` (1 UTF-16 code unit per line
+        // break), so count only the trimmed content plus a single newline unit.
+        line_start_utf16 += utf16_len(trimmed) + usize::from(line.ends_with('\n'));
     }
 
     hits
@@ -184,9 +238,10 @@ pub(crate) fn collect_candidates(root: &Path, extensions: &[String]) -> Vec<Path
                 continue;
             }
 
-            let name = entry.file_name().to_string_lossy().to_string();
             if file_type.is_dir() {
-                if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') || IGNORED_DIRS.contains(&name_str.as_ref()) {
                     continue;
                 }
                 stack.push((path, depth + 1));
@@ -232,31 +287,38 @@ pub fn search_workspace(
     let candidates = collect_candidates(&root, &query.extensions);
     let files_searched = candidates.len();
 
-    // Reading and matching are independent per file, and a large project is
-    // hundreds of files — the same reason workspace diagnostics run on rayon.
-    let mut hits: Vec<SearchHit> = candidates
-        .par_iter()
-        .flat_map_iter(|path| {
-            let text = match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                // Unreadable or non-UTF-8: not an error, just nothing to match.
-                Err(_) => return Vec::new().into_iter(),
-            };
-            let rel = rel_path(&root, path);
-            hits_in_text(&matcher, &rel, &text).into_iter()
-        })
-        .collect();
+    // Process sorted candidates in parallel batches so we preserve deterministic
+    // file order AND stop early once `MAX_HITS` is exceeded (instead of
+    // collecting hundreds of thousands of matches on a 1-char query).
+    const SEARCH_BATCH: usize = 64;
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut truncated = false;
 
-    // `par_iter` finishes out of order; sort so results read in file order.
-    hits.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then(a.line.cmp(&b.line))
-            .then(a.match_start.cmp(&b.match_start))
-    });
+    for chunk in candidates.chunks(SEARCH_BATCH) {
+        let remaining = (MAX_HITS + 1).saturating_sub(hits.len());
+        let batch_hits: Vec<Vec<SearchHit>> = chunk
+            .par_iter()
+            .map(|path| {
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    return Vec::new();
+                };
+                let rel = rel_path(&root, path);
+                hits_in_text_limited(&matcher, &rel, &text, remaining)
+            })
+            .collect();
 
-    let truncated = hits.len() > MAX_HITS;
-    hits.truncate(MAX_HITS);
+        for file_hits in batch_hits {
+            hits.extend(file_hits);
+            if hits.len() > MAX_HITS {
+                truncated = true;
+                hits.truncate(MAX_HITS);
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
 
     info!(
         "search_workspace: {} hits in {} files truncated={} ({:.1}ms)",
@@ -306,6 +368,51 @@ pub fn replace_in_workspace(
     let matcher = build_matcher(&query)?;
     let candidates = collect_candidates(&root, &query.extensions);
 
+    // Scan and prepare replacements in parallel in a single regex pass per
+    // matching file, so we skip creating a restore point completely when 0
+    // files match.
+    struct CountingReplacer<'a> {
+        replacement: &'a str,
+        regex_mode: bool,
+        count: usize,
+    }
+    impl regex::Replacer for &mut CountingReplacer<'_> {
+        fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
+            self.count += 1;
+            if self.regex_mode {
+                caps.expand(self.replacement, dst);
+            } else {
+                dst.push_str(self.replacement);
+            }
+        }
+    }
+
+    let is_regex = query.regex;
+    let prepared: Vec<(PathBuf, String, usize)> = candidates
+        .par_iter()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            if !matcher.is_match(&text) {
+                return None;
+            }
+            let mut replacer = CountingReplacer {
+                replacement: replacement.as_str(),
+                regex_mode: is_regex,
+                count: 0,
+            };
+            let updated = matcher.replace_all(&text, &mut replacer).into_owned();
+            (replacer.count > 0).then_some((path.clone(), updated, replacer.count))
+        })
+        .collect();
+
+    if prepared.is_empty() {
+        return Ok(ReplaceOutcome {
+            files_changed: 0,
+            replacements: 0,
+            restore_point: None,
+        });
+    }
+
     // Snapshot before touching anything. A failure here aborts the replace:
     // proceeding would leave the user with a bulk edit and no way back.
     let restore_point = vcs
@@ -314,29 +421,7 @@ pub fn replace_in_workspace(
 
     let mut files_changed = 0usize;
     let mut replacements = 0usize;
-
-    for path in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let count = matcher.find_iter(&text).count();
-        if count == 0 {
-            continue;
-        }
-
-        // `replace_all` expands `$1` in the replacement for regex queries,
-        // which is the point of regex replace; for a literal query the
-        // replacement is taken literally by escaping it.
-        let updated = if query.regex {
-            matcher
-                .replace_all(&text, replacement.as_str())
-                .into_owned()
-        } else {
-            matcher
-                .replace_all(&text, regex::NoExpand(replacement.as_str()))
-                .into_owned()
-        };
-
+    for (path, updated, count) in prepared {
         if let Err(err) = std::fs::write(&path, updated) {
             warn!("replace_in_workspace: write failed path={path:?} err=\"{err}\"");
             continue;
@@ -476,6 +561,16 @@ mod tests {
         let hits = hits_in_text(&matcher, "a.typ", text);
         // Line 1 is 2 UTF-16 units plus the newline.
         assert_eq!(hits[0].offset, 3);
+    }
+
+    #[test]
+    fn crlf_line_offsets_match_codemirror_lf_coordinates() {
+        let matcher = build_matcher(&query("target")).unwrap();
+        let text = "alpha\r\nbeta\r\ntarget";
+        let hits = hits_in_text(&matcher, "a.typ", text);
+        assert_eq!(hits.len(), 1);
+        // "alpha\nbeta\n" has length 11 in CodeMirror's LF-normalized doc.
+        assert_eq!(hits[0].offset, 11);
     }
 
     #[test]

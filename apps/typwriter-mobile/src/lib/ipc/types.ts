@@ -192,6 +192,10 @@ export interface AppSettings {
   lastPackageMode?: "zip" | "folder";
   /** When the launch-time update check last reached the server (epoch ms). */
   lastUpdateCheck?: number;
+  /** Last app version the user saw, used to show What's New after an update. */
+  lastSeenVersion?: string | null;
+  /** Cached release notes captured when starting an update download. */
+  pendingReleaseNotes?: PendingReleaseNotes | null;
   /** Underline misspellings (and, where the device's checker reports them,
    *  grammar slips) in Typst prose. */
   spellcheck?: boolean;
@@ -224,6 +228,24 @@ export interface UpdateInfo {
   /** The APK download, opened in the browser to install over this app. */
   url: string;
   notes: string;
+}
+
+/** Release notes fetched for an installed or upcoming version (`get_release_notes`). */
+export interface ReleaseNotes {
+  version: string;
+  title: string | null;
+  body: string;
+  publishedAt: string | null;
+  url: string | null;
+  isNightly: boolean;
+}
+
+/** Release notes cached right before downloading an update so the post-update
+ *  What's New sheet renders immediately (even offline). */
+export interface PendingReleaseNotes {
+  version: string;
+  notes: string;
+  publishedAt?: string | null;
 }
 
 // ─── Export configuration ──────────────────────────────────────────────────
@@ -260,6 +282,7 @@ export interface ExportShareConfig {
   standard?: string | null;
   title?: string | null;
   author?: string | null;
+  includeDate?: boolean;
   pretty?: boolean;
   packageMode?: "zip" | "folder";
 }
@@ -278,4 +301,106 @@ export interface SystemInsets {
   bottom: number;
   left: number;
   right: number;
+}
+
+// ─── Extensions ──────────────────────────────────────────────────────────────
+
+export type ExtensionScope = "builtin" | "user" | "workspace";
+
+export interface ExtensionCommandDef {
+  id: string;
+  title: string;
+  description: string | null;
+  keywords: string[];
+  default_shortcut: string | null;
+  when: "typst-editor" | "text-editor" | "always" | string;
+  handler: string;
+}
+
+export interface ExtensionHooksDef {
+  on_paste: string | null;
+  paste_priority?: number | null;
+  slide_plan: string | null;
+  transition: string | null;
+  animate_element: string | null;
+}
+
+export interface ExtensionSettingOption {
+  value: string;
+  label: string;
+}
+
+export interface ExtensionSettingDef {
+  key: string;
+  title: string;
+  description: string | null;
+  type: "bool" | "string" | "number" | "select" | string;
+  default: unknown;
+  options: ExtensionSettingOption[];
+  min: number | null;
+  max: number | null;
+  step: number | null;
+}
+
+export interface ExtensionInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  scope: ExtensionScope;
+  valid: boolean;
+  enabled: boolean;
+  trusted: boolean;
+  content_hash: string | null;
+  quarantined: boolean;
+  last_error: string | null;
+  permissions: string[];
+  uses: string[];
+  api_exports: string[];
+  requires_renderer: string | null;
+  commands: ExtensionCommandDef[];
+  hooks: ExtensionHooksDef;
+  paste_rank: number | null;
+  settings_schema: ExtensionSettingDef[];
+  settings_values: Record<string, unknown>;
+  dir_path: string | null;
+}
+
+export interface ExtensionSourcePreview {
+  id: string;
+  name: string;
+  manifest: string;
+  entry_name: string;
+  entry_source: string;
+}
+
+export interface ExtensionInstallResult {
+  id: string;
+  name: string;
+  version: string;
+  scope: string;
+  dir_path: string;
+  entry_path: string;
+  manifest_path: string;
+  file_count: number;
+  replaced: boolean;
+}
+
+export interface TextEditEffect {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+export interface ToastEffect {
+  level: "info" | "success" | "warning" | "error" | string;
+  message: string;
+}
+
+export interface EditorEffectPayload {
+  edits: TextEditEffect[];
+  cursor: number | null;
+  toast: ToastEffect | null;
+  handled: boolean;
 }

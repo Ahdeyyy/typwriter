@@ -61,6 +61,8 @@
   } from "#lib/codemirror/focus-mode.ts";
   import { snippetCompletionSource } from "#lib/codemirror/snippet-completion.ts";
   import { snippets } from "#lib/stores/snippets.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
+  import { normalizeChord } from "#lib/keybindings/keys.ts";
   import {
     diagnosticsMatch,
     type DiagnosticMark,
@@ -240,7 +242,7 @@
   }
 
   function isDarkMode() {
-    return mode.current === "dark" || systemPrefersMode.current === "dark";
+    return (mode.current ?? systemPrefersMode.current) === "dark";
   }
 
   // Chrome theme only (colors/gutters/etc.) — the Lezer highlight style is a
@@ -344,9 +346,9 @@
     const startLine = doc.line(sl);
     const endLine = doc.line(el);
     const from = Math.min(startLine.from + d.range.start_col, startLine.to);
-    const to = Math.max(
-      Math.min(endLine.from + d.range.end_col, endLine.to),
-      from + 1,
+    const to = Math.min(
+      doc.length,
+      Math.max(Math.min(endLine.from + d.range.end_col, endLine.to), from + 1),
     );
     return {
       from,
@@ -420,7 +422,55 @@
     const bindings = Object.entries(commands).flatMap(([id, run]) =>
       keysFor(id).map((key) => ({ key, run })),
     );
+
+    // Extension default shortcuts — strictly non-hijacking: any chord already
+    // claimed by a built-in command or user override is skipped.
+    const claimed: Record<string, true> = {};
+    for (const b of bindings) {
+      if (b.key) claimed[b.key.toLowerCase()] = true;
+    }
+    for (const { ext, cmd } of extensions.commands) {
+      if (!cmd.default_shortcut) continue;
+      if (cmd.when === "typst-editor" && !isTypst) continue;
+      const chord = normalizeChord(cmd.default_shortcut);
+      if (!chord || claimed[chord.toLowerCase()]) continue;
+      claimed[chord.toLowerCase()] = true;
+      bindings.push({
+        key: chord,
+        run: (view) => {
+          void extensions.runCommand(ext.id, cmd.id, view);
+          return true;
+        },
+      });
+    }
+
     return keymap.of(bindings);
+  }
+
+  /** Intercept plain-text paste in `.typ` tabs when an active extension
+   *  declares `on_paste` (e.g. LaTeX math -> Typst auto-conversion). Falls
+   *  back to ordinary text insertion whenever no extension handles the paste. */
+  function extensionPasteHandler() {
+    return EditorView.domEventHandlers({
+      paste(event, view) {
+        if (!extensions.hasPasteHook) return false;
+        const dt = event.clipboardData;
+        if (!dt) return false;
+        if (dt.files && dt.files.length > 0) return false;
+        const plain = dt.getData("text/plain");
+        if (!plain) return false;
+        event.preventDefault();
+        void extensions.tryTransformPaste(view, plain).then((outcome) => {
+          if (outcome === "unhandled" && view.dom.isConnected) {
+            view.dispatch(
+              view.state.replaceSelection(plain),
+              { userEvent: "input.paste" },
+            );
+          }
+        });
+        return true;
+      },
+    });
   }
 
   function makeExtensions(tabId: string) {
@@ -473,7 +523,7 @@
       ...(isTypst ? [typstCommentDecorations, keymap.of(typstListKeymap)] : []),
       // Dropping an image imports it and writes `#image(…)` — Typst-only,
       // since that call means nothing in the other file types we open.
-      ...(isTypst ? [imageDrop()] : []),
+      ...(isTypst ? [imageDrop(), extensionPasteHandler()] : []),
       indentMarkersCompartment.of(indentMarkersExt()),
       // Custom Svelte search panel — provide an empty CM panel so the
       // search extension's state is initialized but its UI is suppressed.
@@ -820,15 +870,15 @@
     };
   });
 
-  // ── Store → Editor: push externally-replaced content (e.g. format) into CM.
-  // Cursor maintenance lives on the Rust side (see commands/format.rs) so it
-  // can work in UTF-8 byte space without confusing JavaScript's UTF-16 string
-  // indexing. Here we just diff to a minimal changeset and, if the store
-  // supplied a cursor, set the selection to it.
-  watch([() => editor.contentSyncRequest, () => mountedTabId], ([req]) => {
-    if (!req) return;
-    const view = tabViews.get(req.tabId);
-    if (!view) return;
+  // ── Store → Editor: push externally-replaced content (e.g. format, VCS
+  // restore, external reload) into every mounted CM view that has a pending
+  // sync. Cursor maintenance for formatting lives on the Rust side; callers
+  // without an explicit cursor rely on CodeMirror's own changeset mapping so
+  // the selection is never double-shifted.
+  function applyContentSync(
+    view: EditorView,
+    req: { content: string; cursor?: number },
+  ) {
     const oldText = view.state.doc.toString();
     const newText = req.content;
     const cursorAlreadyMatches =
@@ -836,65 +886,65 @@
       view.state.selection.main.head === req.cursor;
     if (oldText === newText && cursorAlreadyMatches) return;
 
-    const maxLen = Math.min(oldText.length, newText.length);
-    let lcp = 0;
-    while (
-      lcp < maxLen &&
-      oldText.charCodeAt(lcp) === newText.charCodeAt(lcp)
-    ) {
-      lcp++;
-    }
-    let lcs = 0;
-    while (
-      lcs < maxLen - lcp &&
-      oldText.charCodeAt(oldText.length - 1 - lcs) ===
-        newText.charCodeAt(newText.length - 1 - lcs)
-    ) {
-      lcs++;
-    }
-
-    const oldEnd = oldText.length - lcs;
-    const newEnd = newText.length - lcs;
-
-    // Apply the content change first, with no selection — combining changes
-    // and selection in a single dispatch causes CM to map the selection
-    // through the change set (old-doc space), which corrupts positions from
-    // the Rust cursor maintenance algorithm (which are in new-doc space).
     const scrollTop = view.scrollDOM.scrollTop;
-    view.dispatch({
-      changes: { from: lcp, to: oldEnd, insert: newText.slice(lcp, newEnd) },
-      scrollIntoView: false,
-      // Not user movement — typewriter scrolling must leave the viewport
-      // alone; the scrollTop below restores whatever the dispatch displaced.
-      annotations: programmaticSync.of(true),
-    });
+    if (oldText !== newText) {
+      const maxLen = Math.min(oldText.length, newText.length);
+      let lcp = 0;
+      while (
+        lcp < maxLen &&
+        oldText.charCodeAt(lcp) === newText.charCodeAt(lcp)
+      ) {
+        lcp++;
+      }
+      // Never split a UTF-16 surrogate pair at the prefix boundary.
+      if (lcp > 0) {
+        const prev = oldText.charCodeAt(lcp - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) lcp--;
+      }
+      let lcs = 0;
+      while (
+        lcs < maxLen - lcp &&
+        oldText.charCodeAt(oldText.length - 1 - lcs) ===
+          newText.charCodeAt(newText.length - 1 - lcs)
+      ) {
+        lcs++;
+      }
+      // Never split a UTF-16 surrogate pair at the suffix boundary.
+      if (lcs > 0) {
+        const next = oldText.charCodeAt(oldText.length - lcs);
+        if (next >= 0xdc00 && next <= 0xdfff) lcs--;
+      }
 
-    // Now set the cursor in the new document. If Rust returned one, use it —
-    // the algorithm already works in the correct coordinate space. Otherwise
-    // fall back to a simple delta map for cursors outside the changed region
-    // (callers without a cursor don't need precision here).
-    const oldCursor = view.state.selection.main.head;
-    let newCursor: number;
-    if (typeof req.cursor === "number") {
-      newCursor = req.cursor;
-    } else if (oldCursor <= lcp) {
-      newCursor = oldCursor;
-    } else if (oldCursor >= oldEnd) {
-      newCursor = oldCursor + (newText.length - oldText.length);
-    } else {
-      newCursor = Math.min(oldCursor, newEnd);
+      // Apply the content change first without setting selection: CodeMirror
+      // maps the existing selection through the change automatically, and any
+      // Rust-computed cursor (in new-doc space) is applied right afterwards.
+      view.dispatch({
+        changes: {
+          from: lcp,
+          to: oldText.length - lcs,
+          insert: newText.slice(lcp, newText.length - lcs),
+        },
+        scrollIntoView: false,
+        annotations: programmaticSync.of(true),
+      });
     }
 
-    // Clamp defensively: an out-of-bounds anchor makes dispatch throw a
-    // RangeError, killing this effect mid-sync. The doc is `newText` at this
-    // point, but read the live length in case anything intervened.
-    newCursor = Math.max(0, Math.min(newCursor, view.state.doc.length));
-    view.dispatch({
-      selection: { anchor: newCursor },
-      scrollIntoView: false,
-      annotations: programmaticSync.of(true),
-    });
+    if (typeof req.cursor === "number") {
+      const newCursor = Math.max(0, Math.min(req.cursor, view.state.doc.length));
+      view.dispatch({
+        selection: { anchor: newCursor },
+        scrollIntoView: false,
+        annotations: programmaticSync.of(true),
+      });
+    }
     view.scrollDOM.scrollTop = scrollTop;
+  }
+
+  watch([() => editor.contentSyncSeq, () => mountedTabId], () => {
+    for (const [tabId, view] of tabViews) {
+      const req = editor.takeContentSync(tabId);
+      if (req) applyContentSync(view, req);
+    }
   });
 
   // ── Preview → Editor: apply cursor jump requested by preview click.
@@ -1041,7 +1091,10 @@
       // Rebinding in the settings window broadcasts on `settings:changed`, so
       // this fires there too and the editor picks up new keys without a restart.
       compartment: keybindingsCompartment,
-      track: () => void settings.keybindings,
+      track: () => {
+        void settings.keybindings;
+        void extensions.commands;
+      },
       build: (tabId) => configurableKeymap(tabId),
     },
   ];
@@ -1120,11 +1173,19 @@
   // Separate from the diagnostics path above on purpose: grammar results
   // arrive on their own (debounced, per-file) schedule and must not be cleared
   // when a compile or an LSP toggle rewrites the lint state.
-  function applyGrammarToView(tabId: string, view: EditorView) {
+  // Track the exact `GrammarReport` reference last dispatched to each mounted
+  // `EditorView` so a grammar update for Tab A never re-dispatches and rebuilds
+  // decorations on untouched background tabs.
+  const lastDispatchedGrammar = new WeakMap<EditorView, unknown>();
+
+  function applyGrammarToView(tabId: string, view: EditorView, force = false) {
     const tab = editor.tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    const report = grammar.reportFor(tab.relPath);
+    if (!force && lastDispatchedGrammar.get(view) === report) return;
+    lastDispatchedGrammar.set(view, report);
     view.dispatch({
-      effects: setGrammarLints.of(grammar.lintsFor(tab.relPath)),
+      effects: setGrammarLints.of(report?.lints ?? []),
     });
   }
 
@@ -1142,7 +1203,7 @@
     if (!id) return;
     untrack(() => {
       const view = tabViews.get(id);
-      if (view) applyGrammarToView(id, view);
+      if (view) applyGrammarToView(id, view, true);
     });
   });
 </script>

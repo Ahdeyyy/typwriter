@@ -79,15 +79,37 @@ function buildDimDecorations(view: EditorView): DecorationSet {
 const focusPlugin = ViewPlugin.fromClass(
     class {
         decorations: DecorationSet;
+        private activeFrom: number;
+        private activeTo: number;
+        private docLen: number;
 
         constructor(view: EditorView) {
+            const active = paragraphAt(view.state.doc, view.state.selection.main.head);
+            this.activeFrom = active.from;
+            this.activeTo = active.to;
+            this.docLen = view.state.doc.length;
             this.decorations = buildDimDecorations(view);
         }
 
         update(update: { view: EditorView; docChanged: boolean; selectionSet: boolean }) {
-            if (update.docChanged || update.selectionSet) {
-                this.decorations = buildDimDecorations(update.view);
+            if (!update.docChanged && !update.selectionSet) return;
+            const { state } = update.view;
+            const active = paragraphAt(state.doc, state.selection.main.head);
+            const docLen = state.doc.length;
+            // Skip rebuilding decorations when moving the caret within the same
+            // paragraph and document length hasn't changed.
+            if (
+                !update.docChanged &&
+                active.from === this.activeFrom &&
+                active.to === this.activeTo &&
+                docLen === this.docLen
+            ) {
+                return;
             }
+            this.activeFrom = active.from;
+            this.activeTo = active.to;
+            this.docLen = docLen;
+            this.decorations = buildDimDecorations(update.view);
         }
     },
     { decorations: (plugin) => plugin.decorations }

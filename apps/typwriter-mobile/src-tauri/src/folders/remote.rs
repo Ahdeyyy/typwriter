@@ -261,17 +261,28 @@ impl Remote for PathRemote {
                 }
                 let child_rel = join_rel(&rel, &name);
                 let path = entry.path();
-                if path.is_dir() {
+                let is_dir = match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => true,
+                    Ok(ft) if ft.is_symlink() => path.is_dir(),
+                    Ok(_) => false,
+                    Err(_) => path.is_dir(),
+                };
+                if is_dir {
                     out.push(RemoteEntry {
                         rel: child_rel.clone(),
                         stamp: None,
                     });
                     stack.push((path, child_rel));
-                } else if let Some(stamp) = file_stamp(&path) {
-                    out.push(RemoteEntry {
-                        rel: child_rel,
-                        stamp: Some(stamp),
-                    });
+                } else if let Ok(meta) = entry.metadata().or_else(|_| std::fs::metadata(&path)) {
+                    if meta.is_file() {
+                        out.push(RemoteEntry {
+                            rel: child_rel,
+                            stamp: Some(RemoteStamp::new(
+                                meta.len(),
+                                meta.modified().unwrap_or(UNIX_EPOCH),
+                            )),
+                        });
+                    }
                 }
             }
         }

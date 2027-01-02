@@ -152,9 +152,11 @@ fn resolve_target(
     id: Option<&str>,
 ) -> Option<usize> {
     if let Some(id) = id {
-        let pinned = monitors
-            .iter()
-            .position(|m| m.name().map(String::as_str) == Some(id));
+        let pinned = monitors.iter().enumerate().position(|(i, m)| {
+            m.name()
+                .map(String::as_str)
+                .map_or_else(|| id == format!("display-{i}"), |name| name == id)
+        });
         if pinned.is_some() {
             return pinned;
         }

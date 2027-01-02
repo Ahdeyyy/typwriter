@@ -16,7 +16,7 @@
   import { platform } from "#lib/stores/platform.svelte.ts";
 
   type Props = {
-    variant?: "workspace" | "minimal";
+    variant?: "workspace" | "minimal" | "home";
     title?: string;
     subtitle?: string;
     previewVisible?: boolean;
@@ -52,11 +52,14 @@
 
 <div
   data-tauri-drag-region
+  data-slot="titlebar"
   class="relative flex h-9 w-full shrink-0 select-none items-center
-         border-b border-border bg-background/80 backdrop-blur"
+         {variant === 'workspace' || variant === 'home'
+           ? 'bg-sidebar/95 backdrop-blur-md'
+           : 'border-b border-border/70 bg-background/85 backdrop-blur-md'}"
 >
   <!-- ─── Left: macOS traffic lights → sidebar toggle ─────────────────── -->
-  <div class="flex items-center gap-1 pl-2 pr-1">
+  <div class="flex items-center gap-0.5 pl-2 pr-1">
     {#if isMac && !hideMacControls}
       <WindowControls />
     {/if}
@@ -71,7 +74,7 @@
               size="icon"
               aria-label="Toggle sidebar"
               onclick={() => sidebarCtx.toggle()}
-              class="text-foreground/60 hover:bg-foreground/15 dark:hover:bg-foreground/15"
+              class="size-7 rounded-md text-foreground/65 hover:bg-foreground/10 hover:text-foreground dark:hover:bg-foreground/10"
             >
               {#if sidebarCtx.open}
                 <HugeiconsIcon icon={PanelLeftCloseIcon} class="size-4" />
@@ -97,7 +100,7 @@
               size="icon"
               aria-label="Return home"
               onclick={() => onReturnHome?.()}
-              class="text-foreground/60 hover:bg-foreground/15 dark:hover:bg-foreground/15"
+              class="size-7 rounded-md text-foreground/65 hover:bg-foreground/10 hover:text-foreground dark:hover:bg-foreground/10"
             >
               <HugeiconsIcon icon={Home01Icon} class="size-4" />
             </Button>
@@ -117,17 +120,17 @@
   <div
     data-tauri-drag-region
     class="pointer-events-none absolute left-1/2 top-1/2
-           flex -translate-x-1/2 -translate-y-1/2 items-center gap-2
-           text-xs text-foreground/80"
+           flex -translate-x-1/2 -translate-y-1/2 items-center gap-1.5
+           rounded-md px-2.5 py-0.5 text-xs tracking-[-0.01em] text-foreground/85"
   >
     {#if title}
-      <span class="font-medium">{title}</span>
+      <span class="font-medium text-foreground/90">{title}</span>
     {/if}
     {#if title && subtitle}
       <span class="text-foreground/30">/</span>
     {/if}
     {#if subtitle}
-      <span class="truncate max-w-[40vw] text-foreground/60">{subtitle}</span>
+      <span class="max-w-[40vw] truncate text-muted-foreground">{subtitle}</span>
     {/if}
   </div>
   {/if}
@@ -136,7 +139,7 @@
   <div data-tauri-drag-region class="flex-1"></div>
 
   <!-- ─── Right: preview toggle + pop-out + (Win/Linux) controls ─────── -->
-  <div class="flex h-full items-center gap-1 pl-1 {isMac ? 'pr-2' : ''}">
+  <div class="flex h-full items-center gap-0.5 pl-1 {isMac ? 'pr-2' : ''}">
     {#if variant === "workspace"}
       <Tooltip.Root>
         <Tooltip.Trigger>
@@ -148,7 +151,7 @@
               disabled={previewPoppedOut}
               aria-label={previewVisible ? "Hide preview" : "Show preview"}
               onclick={() => onTogglePreview?.()}
-              class="text-foreground/70 hover:bg-foreground/15 dark:hover:bg-foreground/15"
+              class="size-7 rounded-md hover:bg-foreground/10 hover:text-foreground dark:hover:bg-foreground/10 {previewVisible && !previewPoppedOut ? 'bg-foreground/8 text-foreground' : 'text-foreground/60'}"
             >
               {#if previewVisible && !previewPoppedOut}
                 <HugeiconsIcon icon={EyeIcon} class="size-4" />
@@ -177,7 +180,7 @@
               aria-label="Pop out preview to a new window"
               disabled={previewPoppedOut}
               onclick={() => onPopoutPreview?.()}
-              class="text-foreground/70 hover:bg-foreground/15 dark:hover:bg-foreground/15 {previewPoppedOut ? 'bg-accent text-accent-foreground' : ''}"
+              class="size-7 rounded-md text-foreground/65 hover:bg-foreground/10 hover:text-foreground dark:hover:bg-foreground/10 {previewPoppedOut ? 'bg-accent text-accent-foreground' : ''}"
             >
               <HugeiconsIcon icon={LinkSquare01Icon} class="size-4" />
             </Button>
@@ -188,7 +191,7 @@
         </Tooltip.Content>
       </Tooltip.Root>
 
-      <div class={[ isMac && "hidden","mx-1 h-4 w-px bg-border"]}></div>
+      <div class={[ isMac && "hidden","mx-1 h-4 w-px bg-border/70"]}></div>
     {/if}
 
     {#if !isMac}

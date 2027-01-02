@@ -8,7 +8,7 @@
 // field because block decorations can't come from a view plugin.
 
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
-import { StateField, type Extension } from "@codemirror/state";
+import { StateEffect, StateField, type Extension } from "@codemirror/state";
 
 /** The title shown for `relPath`: its base name, without a `.typ` extension. */
 export function inlineTitleFor(relPath: string): string {
@@ -49,18 +49,30 @@ const theme = EditorView.theme({
   },
 });
 
-/** Inline title extension for `title`; empty for no title. */
-export function inlineTitle(title: string): Extension {
-  if (!title) return [];
-  const decorations = Decoration.set([
+/** Update the active inline title without reconfiguring compartments or leaking StateFields. */
+export const setInlineTitle = StateEffect.define<string>();
+
+function buildTitleDecorations(title: string): DecorationSet {
+  if (!title) return Decoration.none;
+  return Decoration.set([
     Decoration.widget({ widget: new TitleWidget(title), block: true, side: -1 }).range(0),
   ]);
-  const field = StateField.define<DecorationSet>({
-    create: () => decorations,
-    // Anchored at 0 with side −1, it stays above whatever becomes the first
-    // line, including text typed at the very start.
-    update: (deco, tr) => deco.map(tr.changes),
-    provide: (f) => EditorView.decorations.from(f),
-  });
-  return [field, theme];
+}
+
+const inlineTitleField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  // Anchored at 0 with side −1, it stays above whatever becomes the first
+  // line, including text typed at the very start.
+  update(deco, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setInlineTitle)) return buildTitleDecorations(e.value);
+    }
+    return tr.docChanged ? deco.map(tr.changes) : deco;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+/** Inline title extension seeded with `title`; empty string shows no title. */
+export function inlineTitle(title: string): Extension {
+  return [inlineTitleField.init(() => buildTitleDecorations(title)), theme];
 }

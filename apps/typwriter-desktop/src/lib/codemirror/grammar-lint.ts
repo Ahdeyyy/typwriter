@@ -108,8 +108,12 @@ function applySuggestion(
   view: EditorView,
   from: number,
   to: number,
+  expectedText: string,
   suggestion: GrammarSuggestion,
-): void {
+): boolean {
+  if (!view.dom.isConnected) return false;
+  if (from < 0 || to < from || to > view.state.doc.length) return false;
+  if (view.state.doc.sliceString(from, to) !== expectedText) return false;
   const change =
     suggestion.type === "replace"
       ? { from, to, insert: suggestion.text }
@@ -118,6 +122,7 @@ function applySuggestion(
         : { from, to, insert: "" };
   view.dispatch({ changes: change });
   view.focus();
+  return true;
 }
 
 function suggestionLabel(suggestion: GrammarSuggestion): string {
@@ -175,13 +180,19 @@ function renderPanel(
     if (lint.suggestions.length > 0) {
       const fixes = document.createElement("div");
       fixes.className = "cm-grammar-fixes";
+      let applied = false;
       // More than a handful of spelling candidates is a wall of buttons; the
       // top few are the ones worth showing.
       for (const suggestion of lint.suggestions.slice(0, 5)) {
         fixes.append(
           button(
             suggestionLabel(suggestion),
-            () => applySuggestion(view, from, to, suggestion),
+            () => {
+              if (applied) return;
+              if (applySuggestion(view, from, to, lint.text, suggestion)) {
+                applied = true;
+              }
+            },
             "cm-grammar-fix",
           ),
         );

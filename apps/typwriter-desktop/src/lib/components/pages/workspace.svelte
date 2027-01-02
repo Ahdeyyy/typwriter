@@ -13,6 +13,7 @@
   import { grammar } from "#lib/stores/grammar.svelte.ts";
   import { editor } from "#lib/stores/editor.svelte.ts";
   import { preview } from "#lib/stores/preview.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { vcs } from "#lib/stores/vcs.svelte.ts";
   import { workspace, basename } from "#lib/stores/workspace.svelte.ts";
@@ -36,6 +37,8 @@
   import PresentationBanner from "#lib/components/presentation/presentation-banner.svelte";
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { listDisplays } from "#lib/ipc/commands.ts";
+
+  import { ListenerScope } from "#lib/ipc/listener-scope.ts";
 
   const PREVIEW_WINDOW_LABEL = "preview";
 
@@ -69,8 +72,7 @@
   );
 
   let popoutCloseUnlisten: (() => void) | null = null;
-  let sourceJumpUnlisten: (() => void) | null = null;
-  let restoreRequestUnlisten: (() => void) | null = null;
+  const listenerScope = new ListenerScope();
 
   // Start/stop tinymist as the setting or workspace root changes. `reconcile`
   // is idempotent and handles both toggling and root changes (tear down before
@@ -133,16 +135,30 @@
       preview.poppedOut = false;
     });
 
+    attachPopoutCloseListener(popout);
+  }
+
+  function attachPopoutCloseListener(win: WebviewWindow) {
     popoutCloseUnlisten?.();
-    popout
+    popoutCloseUnlisten = null;
+    if (listenerScope.destroyed) return;
+    win
       .onCloseRequested(() => {
         preview.poppedOut = false;
+        // The window that owned the presentation is going away; clear the
+        // shared flags or this window stays stuck presenting / in SVG mode.
         preview.presenting = false;
+        preview.blackout = false;
+        extensions.clearPresentationOverride();
         showPresenterView = false;
         popoutCloseUnlisten?.();
         popoutCloseUnlisten = null;
       })
       .then((unlisten) => {
+        if (listenerScope.destroyed) {
+          unlisten();
+          return;
+        }
         popoutCloseUnlisten = unlisten;
       })
       .catch((err) => logError("preview popout close listener failed:", err));
@@ -243,59 +259,46 @@
         .map((tab) => ({ relPath: tab.relPath, text: tab.content }));
     preview.init().catch((err) => logError("preview init failed:", err));
 
-    onPreviewSourceJump(({ path, offset }) => {
-      if (!workspace.rootPath) return;
-      const relPath = workspace.toRel(path);
-      editor
-        .openFile(relPath)
-        .map(() => editor.requestCursorJump(relPath, offset))
-        .mapErr((err) => logError("preview source-jump failed:", err));
-    })
-      .map((unlisten) => {
-        sourceJumpUnlisten = unlisten;
-      })
-      .mapErr((err) => logError("preview source-jump listener failed:", err));
+    listenerScope.listen(
+      onPreviewSourceJump,
+      ({ path, offset }) => {
+        if (!workspace.rootPath) return;
+        const relPath = workspace.toRel(path);
+        workspace
+          .openFile(relPath)
+          .map(() => editor.requestCursorJump(relPath, offset))
+          .mapErr((err) => logError("preview source-jump failed:", err));
+      },
+      (err) => logError("preview source-jump listener failed:", err),
+    );
 
     // Single-file restores initiated from the standalone diff window are
     // executed here: the editor tabs that must be flushed before — and
     // reloaded after — the restore live in this window's stores. The outcome
     // goes back over the event bus so the diff window can toast + reload.
-    onVcsRestoreFileRequest(async ({ pointId, path }) => {
-      if (workspace.isStandalone) return;
-      const result = await vcs.restoreSingleFile(pointId, path);
-      emitVcsRestoreFileResult({
-        path,
-        error: result.isErr() ? result.error : null,
-      }).mapErr((err) => logError("vcs restore-file result emit failed:", err));
-    })
-      .map((unlisten) => {
-        restoreRequestUnlisten = unlisten;
-      })
-      .mapErr((err) => logError("vcs restore-file listener failed:", err));
+    listenerScope.listen(
+      onVcsRestoreFileRequest,
+      async ({ pointId, path }) => {
+        if (workspace.isStandalone) return;
+        const result = await vcs.restoreSingleFile(pointId, path);
+        emitVcsRestoreFileResult({
+          path,
+          error: result.isErr() ? result.error : null,
+        }).mapErr((err) => logError("vcs restore-file result emit failed:", err));
+      },
+      (err) => logError("vcs restore-file listener failed:", err),
+    );
 
     WebviewWindow.getByLabel(PREVIEW_WINDOW_LABEL)
       .then((existing) => {
-        if (!existing) return;
+        if (!existing || listenerScope.destroyed) return;
         preview.poppedOut = true;
-        existing
-          .onCloseRequested(() => {
-            preview.poppedOut = false;
-            // The window that owned the presentation is going away; clear the
-            // shared flag or this window's Present button stays stuck on
-            // "exit" with nothing left to exit.
-            preview.presenting = false;
-            showPresenterView = false;
-            popoutCloseUnlisten?.();
-            popoutCloseUnlisten = null;
-          })
-          .then((unlisten) => {
-            popoutCloseUnlisten = unlisten;
-          })
-          .catch((err) => logError("preview popout close listener failed:", err));
+        attachPopoutCloseListener(existing);
       })
       .catch((err) => logError("preview popout lookup failed:", err));
   });
   onDestroy(() => {
+    listenerScope.destroy();
     lspClient.destroy();
     diagnostics.destroy();
     grammar.openBuffers = null;
@@ -303,10 +306,6 @@
     preview.destroy();
     popoutCloseUnlisten?.();
     popoutCloseUnlisten = null;
-    sourceJumpUnlisten?.();
-    sourceJumpUnlisten = null;
-    restoreRequestUnlisten?.();
-    restoreRequestUnlisten = null;
     // The diff window shows this workspace's history — it has no subject once
     // the workspace closes.
     void closeDiffWindow();
@@ -357,19 +356,21 @@
     {/if}
 
     <h1 class="sr-only">{workspaceName}</h1>
-    <div inert={workspace.hydrating} class="flex min-h-0 w-full flex-1">
+    <div inert={workspace.hydrating} class="flex min-h-0 w-full flex-1 bg-sidebar">
       <AppSidebar />
-      <main id="main-content" tabindex="-1" class="relative flex h-full min-w-0 flex-1 overflow-hidden">
+      <main id="main-content" tabindex="-1" class="relative flex h-full min-w-0 flex-1 overflow-hidden p-1.5 pt-0">
         <Resizable.PaneGroup direction="horizontal" class="h-full w-full">
           <Resizable.Pane defaultSize={paneVisible ? 60 : 100} minSize={30}>
-            <EditorPane />
+            <div class="h-full w-full overflow-hidden rounded-[10px] border border-border/75 bg-background shadow-[0_1px_3px_0_rgb(0_0_0/0.06)]">
+              <EditorPane />
+            </div>
           </Resizable.Pane>
 
           {#if paneVisible}
-            <Resizable.Handle />
+            <Resizable.Handle class="mx-0.5 w-1.5 bg-transparent" withHandle />
 
             <Resizable.Pane defaultSize={40} minSize={30} maxSize={60}>
-              <div class="h-full border-l border-border bg-background">
+              <div class="h-full w-full overflow-hidden rounded-[10px] border border-border/75 bg-background shadow-[0_1px_3px_0_rgb(0_0_0/0.06)]">
                 <Preview onPresentationMode={openPresentationMode} />
               </div>
             </Resizable.Pane>

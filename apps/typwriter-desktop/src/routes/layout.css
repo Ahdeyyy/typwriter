@@ -290,10 +290,6 @@
   --sidebar: oklch(0.985 0 0 / 0.35);
   --sidebar-accent: oklch(0.97 0 0 / 0.6);
   --sidebar-border: oklch(0.145 0 0 / 0.08);
-  /* Opaque sidebar tint for the file tree's truncation marker. The marker
-     masks the cut-off character beneath the "…"; a translucent --sidebar would
-     let that character bleed through, so the tree uses this solid fallback. */
-  --trees-marker-bg: oklch(0.985 0 0);
 }
 .dark[data-theme="glass"] {
   --card: oklch(0.205 0 0 / 0.35);
@@ -305,7 +301,6 @@
   --sidebar: oklch(0.205 0 0 / 0.35);
   --sidebar-accent: oklch(0.269 0 0 / 0.5);
   --sidebar-border: oklch(1 0 0 / 0.08);
-  --trees-marker-bg: oklch(0.205 0 0);
 }
 
 /* Shared elevation: a soft drop shadow lifts each raised surface off the
@@ -998,6 +993,54 @@
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring-bounce: cubic-bezier(0.34, 1.35, 0.64, 1);
+}
+
+/* ── Settings grouped card surface ─────────────────────────────────────────
+   Unifies consecutive setting rows into a single rounded card with hairline
+   dividers only between visible rows (so search filtering never leaves a
+   stray top border or double divider). */
+.settings-card {
+  border-radius: 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  background-color: color-mix(in srgb, var(--card) 55%, transparent);
+  box-shadow:
+    0 1px 2px 0 rgb(0 0 0 / 0.04),
+    inset 0 1px 0 0 rgb(255 255 255 / 0.03);
+  overflow: hidden;
+}
+
+.settings-card:not(:has(> :not(.hidden))) {
+  display: none;
+}
+
+.settings-card > :not(.hidden) ~ :not(.hidden) {
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.settings-card [data-slot="setting-row"],
+.settings-card [data-slot="update-card"] {
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+/* Subtle panel entrance when switching settings categories. */
+@keyframes settings-pane-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.settings-pane-enter {
+  animation: settings-pane-enter 180ms var(--ease-spring) both;
 }
 
 /* Reduced motion keeps fades and colour changes, drops movement: every
@@ -1016,5 +1059,23 @@
   }
   [data-slot="button"]:active {
     scale: none !important;
+  }
+  .settings-pane-enter {
+    animation: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-slot="titlebar"],
+  .preview-toolbar,
+  .tab-strip {
+    backdrop-filter: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .settings-card {
+    border-color: var(--border);
+    background-color: var(--card);
   }
 }

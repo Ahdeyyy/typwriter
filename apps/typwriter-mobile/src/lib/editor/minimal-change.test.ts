@@ -90,4 +90,12 @@ describe("minimalChange", () => {
     expect(apply(before, change)).toBe(after);
     expect(change!.from).toBe(3);
   });
+
+  it("does not split surrogate pairs when astral characters share a high surrogate", () => {
+    const before = "a😀b";
+    const after = "a😃b";
+    const change = minimalChange(before, after)!;
+    expect(change).toEqual({ from: 1, to: 3, insert: "😃" });
+    expect(apply(before, change)).toBe(after);
+  });
 });

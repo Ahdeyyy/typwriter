@@ -27,6 +27,7 @@ const SELF_WRITE_TTL: Duration = Duration::from_millis(2_000);
 #[derive(Default)]
 pub struct SelfWriteLog {
     entries: Mutex<HashMap<PathBuf, Instant>>,
+    trees: Mutex<HashMap<PathBuf, Instant>>,
 }
 
 impl SelfWriteLog {
@@ -40,7 +41,22 @@ impl SelfWriteLog {
         let now = Instant::now();
         let mut entries = self.entries.lock();
         entries.insert(key, now);
-        prune(&mut entries, now);
+        if entries.len() > 64 {
+            prune(&mut entries, now);
+        }
+    }
+
+    /// Record that the editor is mutating an entire directory subtree (`dir`
+    /// and everything beneath it). Matches in O(trees) without walking every
+    /// file in the directory beforehand.
+    pub fn note_tree(&self, dir: &Path) {
+        let key = normalize(dir);
+        let now = Instant::now();
+        let mut trees = self.trees.lock();
+        trees.insert(key, now);
+        if trees.len() > 16 {
+            prune(&mut trees, now);
+        }
     }
 
     /// Whether `path` was written by the editor recently enough to ignore.
@@ -52,9 +68,23 @@ impl SelfWriteLog {
     pub fn is_recent(&self, path: &Path) -> bool {
         let key = normalize(path);
         let now = Instant::now();
-        let mut entries = self.entries.lock();
-        prune(&mut entries, now);
-        entries.contains_key(&key)
+        {
+            let mut entries = self.entries.lock();
+            if !entries.is_empty() {
+                prune(&mut entries, now);
+                if entries.contains_key(&key) {
+                    return true;
+                }
+            }
+        }
+        let mut trees = self.trees.lock();
+        if !trees.is_empty() {
+            prune(&mut trees, now);
+            if trees.keys().any(|prefix| key.starts_with(prefix)) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -62,17 +92,53 @@ fn prune(entries: &mut HashMap<PathBuf, Instant>, now: Instant) {
     entries.retain(|_, noted| now.duration_since(*noted) < SELF_WRITE_TTL);
 }
 
-/// Put a path into a form both sides can agree on.
+/// Put a path into a form both sides can agree on, even when the target does
+/// not exist yet (create/rename/import) or was just removed (delete).
 ///
-/// The watcher's paths come from `notify` while the recorded ones come from the
-/// frontend, and on Windows the two can differ in case and in whether they
-/// carry the `\\?\` verbatim prefix. `canonicalize` resolves both to the same
-/// verbatim form. It fails for a path that no longer exists (a delete, or the
-/// temp file behind an atomic save), in which case the raw path is the best key
-/// available — and a mismatch there only costs an unnecessary refresh, never a
-/// missed one.
+/// Canonicalizing the longest *existing* ancestor with `dunce::canonicalize`
+/// strips Windows' `\\?\` verbatim prefix and resolves symlinks on macOS/Linux
+/// consistently before AND after a create/delete/rename, preventing key
+/// mismatches between `note()` and `is_recent()`.
 fn normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let resolved = if let Ok(canon) = dunce::canonicalize(path) {
+        canon
+    } else {
+        let mut missing = Vec::new();
+        let mut cur = path;
+        let mut found_canon = None;
+        while let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon) = dunce::canonicalize(parent) {
+                found_canon = Some(canon);
+                break;
+            }
+            cur = parent;
+        }
+        match found_canon {
+            Some(mut base) => {
+                for seg in missing.into_iter().rev() {
+                    base.push(seg);
+                }
+                base
+            }
+            None => dunce::simplified(path).to_path_buf(),
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
 }
 
 #[cfg(test)]

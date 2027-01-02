@@ -15,7 +15,7 @@ use log::info;
 use tauri::State;
 use typst::{
     introspection::PagedPosition,
-    layout::{Abs, Frame, FrameItem, Point},
+    layout::{Abs, Frame, FrameItem, Point, Transform},
     syntax::{Source, Span},
     World,
 };
@@ -42,8 +42,9 @@ pub async fn page_for_cursor(
     // Scanning every glyph of a long document is measured in tens of ms — keep
     // it off the runtime's worker threads.
     tauri::async_runtime::spawn_blocking(move || {
+        let _gate = world.session_gate.read();
         let t = Instant::now();
-        let Some(doc) = compile.document.lock().clone() else {
+        let Some(doc) = compile.doc() else {
             return Ok(None);
         };
         let id = world.rel_to_id(&rel_path)?;
@@ -123,12 +124,14 @@ fn resolve_preview_position(
 ) -> Option<PagedPosition> {
     match positions.len() {
         0 => None,
-        1 => find_caret_position(doc, source, cursor),
+        // Mobile only needs the page index; a single candidate already
+        // pinpoints the sole page rendering this span with zero glyph scans.
+        1 => Some(positions[0]),
         _ => positions
             .iter()
             .find(|position| round_trips_to_body(world, doc, source, position))
             .copied()
-            .or_else(|| find_caret_position(doc, source, cursor)),
+            .or_else(|| find_caret_position_on_pages(doc, source, cursor, &positions)),
     }
 }
 
@@ -160,19 +163,25 @@ fn round_trips_to_body(
     )
 }
 
-/// Resolve the caret to the page+point of the rendered glyph nearest it.
-///
-/// Every glyph rendered from the caret's file is scanned across the whole
-/// document; each glyph's *absolute* source byte offset is recovered (its span's
-/// node start + `glyph.span.1`) and the glyph the caret sits on wins. Because
-/// the offset is absolute, a paragraph that wraps across a page break resolves
-/// to the correct page on either side.
-fn find_caret_position(
+/// Resolve the caret to the page+point of the rendered glyph nearest it,
+/// scanning only the candidate pages reported by `jump_from_cursor` rather than
+/// every glyph across the entire document.
+fn find_caret_position_on_pages(
     doc: &PagedDocument,
     source: &Source,
     cursor: usize,
+    candidates: &[PagedPosition],
 ) -> Option<PagedPosition> {
     let file = source.id();
+    let pages = doc.pages();
+
+    let mut page_indices: Vec<usize> = candidates
+        .iter()
+        .map(|p| p.page.get() - 1)
+        .filter(|&i| i < pages.len())
+        .collect();
+    page_indices.sort_unstable();
+    page_indices.dedup();
 
     // Resolving a span to its byte range walks the syntax tree, so memoize it:
     // every glyph in a text run shares one span, making this a handful of
@@ -182,8 +191,9 @@ fn find_caret_position(
     // The rank's last element is the page index, so the winner carries its page.
     let mut best: Option<((u8, usize, usize), Point)> = None;
 
-    for (index, page) in doc.pages().iter().enumerate() {
-        for_each_glyph(&page.frame, &mut |span, span_offset, point| {
+    for index in page_indices {
+        let page = &pages[index];
+        for_each_glyph(&page.frame, Transform::identity(), &mut |span, span_offset, point| {
             // Only glyphs rendered from *this* file can carry the caret; spans
             // from imports/packages map into a different source text.
             if span.id() != Some(file) {
@@ -230,22 +240,25 @@ fn caret_rank(offset: usize, page: usize, cursor: usize) -> (u8, usize, usize) {
 }
 
 /// Walk a frame, invoking `f(span, span_offset, origin)` for every glyph it
-/// renders. Mirrors typst-ide's `find_in_frame`, but reports all glyphs rather
-/// than the first match per page — which is what lets the caller match the glyph
-/// nearest the caret across the whole document. `origin` is the glyph's left
-/// edge on the baseline.
-fn for_each_glyph(frame: &Frame, f: &mut dyn FnMut(Span, u16, Point)) {
+/// renders. Monomorphized and accumulates a single `Transform` down nested
+/// groups instead of wrapping dynamic closures per level.
+fn for_each_glyph<F: FnMut(Span, u16, Point)>(frame: &Frame, ts: Transform, f: &mut F) {
     for &(pos, ref item) in frame.items() {
         match item {
             FrameItem::Group(group) => {
-                for_each_glyph(&group.frame, &mut |span, offset, point| {
-                    f(span, offset, pos + point.transform(group.transform))
-                });
+                let child_ts = ts
+                    .pre_concat(Transform::translate(pos.x, pos.y))
+                    .pre_concat(group.transform);
+                for_each_glyph(&group.frame, child_ts, f);
             }
             FrameItem::Text(text) => {
                 let mut x = pos.x;
                 for glyph in &text.glyphs {
-                    f(glyph.span.0, glyph.span.1, Point::new(x, pos.y));
+                    f(
+                        glyph.span.0,
+                        glyph.span.1,
+                        Point::new(x, pos.y).transform(ts),
+                    );
                     x += glyph.x_advance.at(text.size);
                 }
             }

@@ -5,8 +5,10 @@
 mod commands;
 mod compiler;
 mod document;
+mod extensions;
 mod folders;
 mod fonts;
+mod package_index;
 mod renderer;
 mod spell;
 mod watcher;
@@ -58,6 +60,19 @@ pub fn run() {
                     .expect("static 404 builds")
             };
 
+            let png_response = |bytes: Vec<u8>| {
+                tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::OK)
+                    .header(tauri::http::header::CONTENT_TYPE, "image/png")
+                    .header(
+                        tauri::http::header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable",
+                    )
+                    .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(bytes)
+                    .expect("png response builds")
+            };
+
             let Some((fp, bucket)) = parse_preview_key(request.uri().path()) else {
                 responder.respond(not_found());
                 return;
@@ -70,22 +85,22 @@ pub fn run() {
                 responder.respond(not_found());
                 return;
             };
+
+            // Fast path: serve hot RAM cache hits without a blocking-pool hop.
+            // `try_get_cached` uses `try_lock()`, so it never blocks the handler thread.
+            if let Some(bytes) = renderer.try_get_cached(fp, bucket) {
+                responder.respond(png_response(bytes.to_vec()));
+                return;
+            }
+
+            let fp = fp.to_string();
             let state = state.inner().clone();
             let renderer = renderer.inner().clone();
 
             // Rendering can take 50–300 ms; never block the protocol thread.
             tauri::async_runtime::spawn_blocking(move || {
                 let response = match renderer.render(&state, &fp, bucket) {
-                    Some(bytes) => tauri::http::Response::builder()
-                        .status(tauri::http::StatusCode::OK)
-                        .header(tauri::http::header::CONTENT_TYPE, "image/png")
-                        .header(
-                            tauri::http::header::CACHE_CONTROL,
-                            "public, max-age=31536000, immutable",
-                        )
-                        .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .body(bytes)
-                        .expect("png response builds"),
+                    Some(bytes) => png_response(bytes.to_vec()),
                     None => not_found(),
                 };
                 responder.respond(response);
@@ -110,7 +125,13 @@ pub fn run() {
             // main thread — that stalled the whole app at startup whenever a
             // fonts folder had been picked. The full font set loads on a
             // background thread and is swapped in when ready.
-            let world = Arc::new(MobileWorld::new(cache, pkgdir));
+            let index_cache_dir = handle
+                .path()
+                .app_cache_dir()
+                .ok()
+                .map(|dir| dir.join("package-index"));
+            let world = Arc::new(MobileWorld::new(cache, pkgdir, index_cache_dir));
+            world.start_package_index_refresh();
             app.manage(world.clone());
             fonts::load_in_background(handle, world);
             app.manage(Arc::new(CompileState::default()));
@@ -119,6 +140,9 @@ pub fn run() {
             // Starts watching once a workspace is opened; there is
             // nothing to watch before that.
             app.manage(Arc::new(WatcherState::default()));
+            let ext_mgr = Arc::new(extensions::ExtensionManager::new(app.handle().clone()));
+            ext_mgr.load_in_background();
+            app.manage(ext_mgr);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -126,6 +150,7 @@ pub fn run() {
             document::pick_document,
             document::open_document,
             commands::app::get_typst_version,
+            commands::app::get_release_notes,
             commands::app::check_for_update,
             commands::workspace::list_workspaces,
             commands::workspace::create_workspace,
@@ -170,6 +195,18 @@ pub fn run() {
             commands::export::export_pdf_to_uri,
             commands::export::export_pdf_to_cache_file,
             commands::export::export_workspace,
+            commands::extensions::extensions_list,
+            commands::extensions::extensions_reload,
+            commands::extensions::extensions_set_enabled,
+            commands::extensions::extensions_trust_workspace,
+            commands::extensions::extensions_run_command,
+            commands::extensions::extensions_run_paste,
+            commands::extensions::extensions_set_setting,
+            commands::extensions::extensions_reset_settings,
+            commands::extensions::extensions_set_paste_order,
+            commands::extensions::extensions_get_source,
+            commands::extensions::extensions_install_from_github,
+            commands::extensions::extensions_uninstall,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

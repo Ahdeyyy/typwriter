@@ -69,7 +69,7 @@
   description="Updates, onboarding, and app information."
   keywords={["about", "misc", "other"]}
 >
-  <div class="flex flex-col gap-3">
+  <div class="settings-card flex flex-col">
     <SettingMatch
       keywords={["updates", "check for updates", "upgrade", "new version", "release notes", "download", "about", "app version", "build"]}
     >

@@ -15,7 +15,6 @@ import {
     saveWorkspaceTabs,
     setMainFile,
     triggerPreview,
-    syncPreview,
 } from '#lib/ipc/commands.ts';
 import { onWorkspaceFilesChanged, onDocumentDependenciesChanged, type UnlistenFn } from '#lib/ipc/events.ts';
 import type { FileTreeEntry, WorkspaceFileChange } from '#lib/types.ts';
@@ -204,6 +203,11 @@ class WorkspaceStore {
         }
         const normalized = normalize(absPath);
         const prefix = this.rootPath.endsWith('/') ? this.rootPath : `${this.rootPath}/`;
+        if (/^[A-Za-z]:\//.test(prefix)) {
+            return normalized.toLowerCase().startsWith(prefix.toLowerCase())
+                ? normalized.slice(prefix.length)
+                : normalized;
+        }
         return normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;
     }
 
@@ -236,7 +240,6 @@ class WorkspaceStore {
             this.hydrating = true;
             try {
                 if (this.documentPath === normalize(path) && (!root || this.rootPath === normalize(root))) return;
-                await this._persistTabsNow();
                 await editor.flushAllTabs();
                 await this._persistTabsNow();
                 const previousDocument = this.documentPath;
@@ -259,21 +262,20 @@ class WorkspaceStore {
                 this.mainFile = normalize(result.value.mainFile);
                 this.activeFilePath = null;
                 this.searchQuery = '';
-                await this._listenForChanges();
-                // Changing the root changes relative tab paths. Their contents
-                // were saved above, so reopen the main source in its new root.
-                if (previousDocument !== this.documentPath || previousRoot === this.rootPath) {
-                    await this._restoreTabs(result.value.sessionKey);
-                }
+                const shouldRestoreTabs =
+                    previousDocument !== this.documentPath || previousRoot === this.rootPath;
+                await Promise.all([
+                    this._listenForChanges(),
+                    shouldRestoreTabs ? this._restoreTabs(result.value.sessionKey) : Promise.resolve(),
+                ]);
                 if (!editor.tabs.length && this.mainFile) {
                     const opened = await this.openFile(this.mainFile);
                     if (opened.isErr()) throw new Error(opened.error);
                 }
-                await this._persistTabsNow();
-                await this.refreshTree();
+                void this._persistTabsNow();
+                void this.refreshTree();
                 const compile = await triggerPreview('main_file');
                 if (compile.isErr()) logError('Starting document preview failed:', compile.error);
-                await syncPreview();
             } finally {
                 this.opening = false;
                 this.hydrating = false;
@@ -283,17 +285,21 @@ class WorkspaceStore {
 
     private async _listenForChanges(): Promise<void> {
         const generation = this._generation;
-        const result = await onWorkspaceFilesChanged((payload) => {
-            if (generation === this._generation) void this._applyExternalChanges(payload.changes);
-        });
-        if (result.isOk()) this._filesChangedUnlisten = result.value;
-        else logError('onWorkspaceFilesChanged listener failed:', result.error);
-        if (this.isStandalone) {
-            const dependencies = await onDocumentDependenciesChanged(() => {
-                if (generation === this._generation) this._scheduleTreeRefresh();
-            });
-            if (dependencies.isOk()) this._dependenciesUnlisten = dependencies.value;
-            else logError('document dependencies listener failed:', dependencies.error);
+        const [filesResult, depsResult] = await Promise.all([
+            onWorkspaceFilesChanged((payload) => {
+                if (generation === this._generation) void this._applyExternalChanges(payload.changes);
+            }),
+            this.isStandalone
+                ? onDocumentDependenciesChanged(() => {
+                      if (generation === this._generation) this._scheduleTreeRefresh();
+                  })
+                : Promise.resolve(null),
+        ]);
+        if (filesResult.isOk()) this._filesChangedUnlisten = filesResult.value;
+        else logError('onWorkspaceFilesChanged listener failed:', filesResult.error);
+        if (depsResult) {
+            if (depsResult.isOk()) this._dependenciesUnlisten = depsResult.value;
+            else logError('document dependencies listener failed:', depsResult.error);
         }
     }
 
@@ -330,7 +336,6 @@ class WorkspaceStore {
     }
 
     private async _initCriticalPhase(root: string): Promise<void> {
-        await this._persistTabsNow();
         await editor.flushAllTabs();
         await this._persistTabsNow();
         await editor.reset();
@@ -350,10 +355,17 @@ class WorkspaceStore {
         this.mainFile = null;
         this.activeFilePath = null;
 
-        await this._listenForChanges();
-
-        const openResult = await openFolder(root);
+        // Run watcher subscription, backend `open_folder`, and persisted tab
+        // metadata lookup concurrently instead of sequentially.
+        const [, openResult, tabsResult] = await Promise.all([
+            this._listenForChanges(),
+            openFolder(root),
+            getWorkspaceTabs(root),
+        ]);
         if (openResult.isErr()) {
+            this._disposeFilesChangedListener();
+            this._generation++;
+            this.rootPath = null;
             throw new Error(openResult.error);
         }
         this._openedRoot = normalize(root);
@@ -364,9 +376,16 @@ class WorkspaceStore {
 
         // Part of the critical phase by design: when the overlay lifts, the
         // tab bar is populated and the active tab's content is already on
-        // screen. `_restoreTabs` keeps its own non-fatal error handling — an
-        // unreadable tab must never bounce the workspace open.
-        await this._restoreTabs(root);
+        // screen.
+        if (tabsResult.isErr()) {
+            logError('getWorkspaceTabs failed:', tabsResult.error);
+        } else if (tabsResult.value) {
+            const [tabPaths, activeTabId, unsaved, cursor] = tabsResult.value;
+            await editor.restoreTabs(tabPaths, activeTabId, unsaved ?? {}, cursor ?? null);
+            if (editor.activeTab) {
+                this.activeFilePath = editor.activeTab.relPath;
+            }
+        }
     }
 
     private async _initDeferredPhase(root: string): Promise<void> {
@@ -402,7 +421,6 @@ class WorkspaceStore {
     }
 
     private async _leave(): Promise<void> {
-        await this._persistTabsNow();
         await editor.flushAllTabs();
         await this._persistTabsNow();
         this._disposeFilesChangedListener();

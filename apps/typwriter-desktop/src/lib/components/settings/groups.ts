@@ -16,6 +16,7 @@ import {
   KeyboardIcon,
   CodeIcon,
   Settings01Icon,
+  Layers01Icon,
 } from "@hugeicons/core-free-icons";
 
 import Appearance from "./groups/appearance.svelte";
@@ -30,6 +31,7 @@ import Snippets from "./groups/snippets.svelte";
 import Keymaps from "./groups/keymaps.svelte";
 import General from "./groups/general.svelte";
 import Accessibility from "./groups/accessibility.svelte";
+import Extensions from "./groups/extensions.svelte";
 
 export type SettingsGroupId =
   | "accessibility"
@@ -43,38 +45,56 @@ export type SettingsGroupId =
   | "grammar"
   | "snippets"
   | "keymaps"
+  | "extensions"
   | "general";
+
+export type SettingsSectionId = "app" | "editing" | "document";
 
 export interface SettingsGroup {
   id: SettingsGroupId;
   label: string;
+  section: SettingsSectionId;
   icon: IconSvgElement;
   component: Component;
 }
 
+export interface SettingsSection {
+  id: SettingsSectionId;
+  label?: string;
+}
+
+export const SETTINGS_SECTIONS: SettingsSection[] = [
+  { id: "app" },
+  { id: "editing", label: "Editing" },
+  { id: "document", label: "Document" },
+];
+
 export const SETTINGS_GROUPS: SettingsGroup[] = [
-  { id: "accessibility", label: "Accessibility", icon: KeyboardIcon, component: Accessibility },
+  { id: "general", label: "General", section: "app", icon: Settings01Icon, component: General },
   {
     id: "appearance",
     label: "Appearance",
+    section: "app",
     icon: PaintBrush01Icon,
     component: Appearance,
   },
-  { id: "editor", label: "Editor", icon: FileCodeIcon, component: Editor },
+  { id: "accessibility", label: "Accessibility", section: "app", icon: KeyboardIcon, component: Accessibility },
+  { id: "editor", label: "Editor", section: "editing", icon: FileCodeIcon, component: Editor },
   {
     id: "formatting",
     label: "Formatting",
+    section: "editing",
     icon: MagicWand01Icon,
     component: Formatting,
   },
-  { id: "saving", label: "Saving", icon: FloppyDiskIcon, component: Saving },
-  { id: "history", label: "History", icon: GitCommitIcon, component: History },
-  { id: "preview", label: "Preview", icon: EyeIcon, component: Preview },
-  { id: "typst", label: "Typst", icon: TextFontIcon, component: Typst },
-  { id: "grammar", label: "Grammar", icon: TextCheckIcon, component: Grammar },
-  { id: "snippets", label: "Snippets", icon: CodeIcon, component: Snippets },
-  { id: "keymaps", label: "Keymaps", icon: KeyboardIcon, component: Keymaps },
-  { id: "general", label: "General", icon: Settings01Icon, component: General },
+  { id: "saving", label: "Saving", section: "editing", icon: FloppyDiskIcon, component: Saving },
+  { id: "snippets", label: "Snippets", section: "editing", icon: CodeIcon, component: Snippets },
+  { id: "keymaps", label: "Keymaps", section: "editing", icon: KeyboardIcon, component: Keymaps },
+  { id: "extensions", label: "Extensions", section: "app", icon: Layers01Icon, component: Extensions },
+  { id: "preview", label: "Preview", section: "document", icon: EyeIcon, component: Preview },
+  { id: "typst", label: "Typst", section: "document", icon: TextFontIcon, component: Typst },
+  { id: "grammar", label: "Grammar", section: "document", icon: TextCheckIcon, component: Grammar },
+  { id: "history", label: "History", section: "document", icon: GitCommitIcon, component: History },
 ];
 
 export const DEFAULT_SETTINGS_GROUP: SettingsGroupId = "appearance";

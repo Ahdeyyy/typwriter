@@ -22,15 +22,19 @@ export type Overlay =
   | "preview"
   | "diagnostics"
   | "settings"
+  | "extensions"
   | "licenses"
   | "dictionary"
   | "quickswitcher"
+  | "commands"
   | "tabswitcher"
   | "export";
 
 interface HistoryState {
   screen?: Screen;
   overlay?: Overlay;
+  /** How many stacked overlay entries sit above the screen base entry. */
+  overlayDepth?: number;
   /** How many layer entries sit above the base entry, counting this one. */
   layer?: number;
 }
@@ -60,6 +64,8 @@ class AppStore {
   private layers: Layer[] = [];
   /** Layer depth of the current history entry. */
   private depth = 0;
+  /** Stacked overlay depth of the current history entry (0 when overlay === "none"). */
+  private overlayDepth = 0;
   /** Traversals we started to retire layer entries. They land on an entry
    *  whose screen and overlay are already applied, so their popstate is
    *  swallowed. */
@@ -106,6 +112,7 @@ class AppStore {
     for (const done of this.pendingHistory) done();
     this.layers = [];
     this.depth = 0;
+    this.overlayDepth = 0;
     this.selfPops = 0;
     if (this.selfPopTimer !== null) clearTimeout(this.selfPopTimer);
     this.selfPopTimer = null;
@@ -199,22 +206,27 @@ class AppStore {
     }
     this.screen = nextScreen;
     this.overlay = nextOverlay;
+    this.overlayDepth = state?.overlayDepth ?? (nextOverlay === "none" ? 0 : 1);
     this.closingOverlay = false;
     if (nextOverlay === "none") scheduleBodyLockRelease();
   }
 
   /** Enter the editor screen (pushes a history entry so back returns home).
    *  Re-entering from the editor — switching workspace without going home —
-   *  replaces the current entry instead, so back still lands on home. */
+   *  replaces the current entry (or pops any stacked overlays back to the
+   *  editor base entry), so back still lands on home. */
   openEditor() {
     const entering = this.screen !== "editor";
+    const overlaysToPop = !entering ? this.overlayDepth : 0;
     this.collapseLayers();
     this.screen = "editor";
     this.overlay = "none";
+    this.overlayDepth = 0;
     this.closingOverlay = false;
     const state = { screen: "editor", overlay: "none" } satisfies HistoryState;
     this.whenSettled(() => {
       if (entering) history.pushState(state, "");
+      else if (overlaysToPop > 0) history.go(-overlaysToPop);
       else history.replaceState(state, "");
     });
     // Re-entering (a workspace switch from the file tree) closes the sheet and
@@ -225,8 +237,12 @@ class AppStore {
   openOverlay(o: Overlay) {
     this.collapseLayers();
     this.overlay = o;
+    this.overlayDepth++;
     this.closingOverlay = false;
-    const state = { screen: this.screen, overlay: o } satisfies HistoryState;
+    const state: HistoryState =
+      this.overlayDepth > 1
+        ? { screen: this.screen, overlay: o, overlayDepth: this.overlayDepth }
+        : { screen: this.screen, overlay: o };
     this.whenSettled(() => history.pushState(state, ""));
   }
 
@@ -236,6 +252,17 @@ class AppStore {
     this.closingOverlay = true;
     this.collapseLayers();
     this.whenSettled(() => history.back());
+  }
+
+  /** Close all stacked overlays and return directly to the underlying screen
+   *  (e.g. jumping to a diagnostic from Preview -> Diagnostics, or running an
+   *  extension command from Settings -> Extensions). */
+  closeAllOverlays() {
+    if (this.overlay === "none" || this.closingOverlay) return;
+    const steps = Math.max(1, this.overlayDepth);
+    this.closingOverlay = true;
+    this.collapseLayers();
+    this.whenSettled(() => history.go(-steps));
   }
 
   /** Close the current overlay and resolve once the history state has been
@@ -279,9 +306,13 @@ class AppStore {
   goHome() {
     if (this.screen !== "editor") return;
     this.collapseLayers();
-    // If an overlay is open, close it first, then the editor entry.
-    // A close already in flight has taken care of the overlay entry.
-    const steps = this.overlay !== "none" && !this.closingOverlay ? 2 : 1;
+    // Close any stacked overlays first, then the editor entry.
+    // A close already in flight has taken care of the top overlay entry.
+    const overlaySteps =
+      this.overlay !== "none"
+        ? Math.max(0, this.overlayDepth - (this.closingOverlay ? 1 : 0))
+        : 0;
+    const steps = overlaySteps + 1;
     this.whenSettled(() => history.go(-steps));
   }
 }

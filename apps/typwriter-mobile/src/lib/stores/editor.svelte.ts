@@ -6,7 +6,7 @@ import { ResultAsync, errAsync, okAsync } from "neverthrow";
 import type { EditorView } from "@codemirror/view";
 import * as ipc from "#lib/ipc/commands.ts";
 import type { WorkspaceFileChange } from "#lib/ipc/types.ts";
-import { basename, remapPath } from "#lib/paths.ts";
+import { basename, isTypstPath, remapPath } from "#lib/paths.ts";
 import { minimalChange } from "#lib/editor/minimal-change.ts";
 import { settings } from "./settings.svelte";
 import { compileStore } from "./compile.svelte";
@@ -30,12 +30,15 @@ class EditorStore {
   loading = $state(false);
 
   /** Open editor tabs (workspace-relative file paths), Obsidian-style. */
-  tabs = $state<string[]>([]);
+  tabs = $state.raw<string[]>([]);
   /** True when the active tab is an empty "new tab" (no file selected yet). */
   newTabOpen = $state(false);
 
   /** Text most recently loaded from disk; the editor screen seeds CM with it. */
   loadedText = $state("");
+  /** Incremented whenever a new file is loaded into the editor (drives in-place
+   *  EditorView state swaps without destroying and recreating the view). */
+  docLoadSeq = $state(0);
   /** Set by the screen component once the EditorView exists. */
   view = $state.raw<EditorView | null>(null);
 
@@ -61,9 +64,28 @@ class EditorStore {
   private loadRequest = 0;
   private editVersion = 0;
   // Saves can finish after the screen has unmounted its CodeMirror view.
-  // Retain the latest text so a coalesced save can still drain newer edits.
+  // Retain the latest immutable CM Text rope (O(1) ref, no per-keystroke
+  // toString flattening) plus fallback string so coalesced saves still drain.
+  private lastDoc: EditorView["state"]["doc"] | null = null;
   private buffer = "";
   private documentVersion = 0;
+
+  /** Precomputed set of basenames shared by 2+ open tabs for O(1) tabLabel. */
+  private duplicateBasenames = $derived.by(() => {
+    // Ephemeral lookup tables built inside $derived.by — never mutated externally.
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const counts = new Map<string, number>();
+    for (const tab of this.tabs) {
+      const name = basename(tab);
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const dupes = new Set<string>();
+    for (const [name, count] of counts) {
+      if (count > 1) dupes.add(name);
+    }
+    return dupes;
+  });
 
   /** Run a programmatic CM mutation (e.g. loading a file) without marking the
    *  buffer dirty — `setState`/`dispatch` fire the updateListener synchronously. */
@@ -95,8 +117,7 @@ class EditorStore {
   /** Label for any open tab, disambiguated the same way as `displayName`. */
   tabLabel(relPath: string): string {
     const name = basename(relPath);
-    const duplicated = this.tabs.filter((t) => basename(t) === name).length > 1;
-    if (!duplicated) return name;
+    if (!this.duplicateBasenames.has(name)) return name;
     const parts = relPath.split("/");
     return parts.length > 1 ? `${parts[parts.length - 2]}/${name}` : name;
   }
@@ -108,7 +129,7 @@ class EditorStore {
       // Keep the previous identity until the read succeeds. The host unmounts
       // while loading, so also retain the saved text for a failed switch.
       if (this.fileKind === "text") {
-        this.buffer = this.view?.state.doc.toString() ?? this.buffer;
+        this.buffer = this.view?.state.doc.toString() ?? this.lastDoc?.toString() ?? this.buffer;
         this.loadedText = this.buffer;
       }
       this.loading = true;
@@ -125,6 +146,7 @@ class EditorStore {
             this.fileKind = "text";
             this.loadedText = content.content;
             this.buffer = content.content;
+            this.lastDoc = null;
             this.dirty = false;
             this.externallyChanged = false;
             // The buffer this caret was recorded against is now the one the
@@ -135,6 +157,7 @@ class EditorStore {
             } else {
               this.pendingCursor = null;
             }
+            this.docLoadSeq++;
           } else if (content.type === "image") {
             this.fileKind = "image";
             this.imageDataUrl = content.data;
@@ -333,21 +356,36 @@ class EditorStore {
       } else if (change.kind === "gone") {
         // Never write a deleted file back out: drop the buffer and everything
         // scheduled against it, then fall back the way closing its tab would.
-        this.discardPendingWrites();
-        if (this.tabs.length) {
-          // Deliberately no `persistTabsNow()` on this path. `loadFile` moves
-          // `relPath` in a microtask, so a persist here would still see the
-          // *deleted* path and write it out as the active tab — over the
-          // metadata the backend just remapped correctly. That metadata is
-          // already right; `loadFile` refreshes it once the switch lands.
-          void this.loadFile(this.tabs[Math.min(survivorsBeforeActive, this.tabs.length - 1)]);
-          return;
-        }
-        this.newTabOpen = true;
-        this.clearFile();
+        this._closeDeletedActiveTab(active, survivorsBeforeActive);
+        return;
       }
     }
 
+    this.persistTabsNow();
+  }
+
+  /** Drop the deleted active tab's buffer and either load the surviving
+   *  neighbor at `fallbackIndex` or open an empty new tab. */
+  private _closeDeletedActiveTab(deletedPath: string, fallbackIndex: number) {
+    this.discardPendingWrites();
+    if (this.tabs.length) {
+      // Deliberately no `persistTabsNow()` on this path. `loadFile` moves
+      // `relPath` in a microtask, so a persist here would still see the
+      // *deleted* path and write it out as the active tab — over the
+      // metadata the backend just remapped correctly. That metadata is
+      // already right; `loadFile` refreshes it once the switch lands.
+      const fallback = this.tabs[Math.min(fallbackIndex, this.tabs.length - 1)]!;
+      void this.loadFile(fallback).mapErr(() => {
+        if (this.relPath === deletedPath) {
+          this.newTabOpen = true;
+          this.clearFile();
+          this.persistTabsNow();
+        }
+      });
+      return;
+    }
+    this.newTabOpen = true;
+    this.clearFile();
     this.persistTabsNow();
   }
 
@@ -370,21 +408,47 @@ class EditorStore {
    */
   applyExternalChanges(changes: WorkspaceFileChange[]) {
     const active = this.newTabOpen ? null : this.relPath;
+    const removedPaths = changes
+      .filter((c) => c.kind === "removed")
+      .map((c) => c.relPath);
+
+    // Process every removal in a single pass before loading a fallback tab so a
+    // batch deleting both the active file and its neighbor never starts a
+    // doomed `loadFile` or persists the deleted path as active.
+    if (removedPaths.length > 0) {
+      const isRemoved = (path: string) =>
+        removedPaths.some((rem) => remapPath(path, rem, null).kind === "gone");
+      let survivorsBeforeActive = 0;
+      let reachedActive = false;
+      const kept: string[] = [];
+      let tabsChanged = false;
+      for (const tab of this.tabs) {
+        if (tab === active) reachedActive = true;
+        if (isRemoved(tab)) {
+          tabsChanged = true;
+          continue;
+        }
+        kept.push(tab);
+        if (!reachedActive) survivorsBeforeActive++;
+      }
+      if (this.pendingCursor && isRemoved(this.pendingCursor.relPath)) {
+        this.pendingCursor = null;
+        this.pendingCursorReady = false;
+      }
+      const activeGone = active !== null && isRemoved(active);
+      if (tabsChanged || activeGone) {
+        this.tabs = kept;
+        if (activeGone) {
+          this._closeDeletedActiveTab(active, survivorsBeforeActive);
+        } else {
+          this.persistTabsNow();
+        }
+      }
+      if (activeGone) return;
+    }
 
     for (const change of changes) {
-      if (change.kind === "removed") {
-        // `applyEntryChange` already drops the tabs a deleted path took with it,
-        // moves the active buffer somewhere sensible and cancels its pending
-        // writes — exactly what an external delete needs too. It matches by
-        // whole path segments, so a deleted folder takes its children.
-        const hitsUs =
-          this.tabs.some((tab) => remapPath(tab, change.relPath, null).kind === "gone") ||
-          (active !== null && remapPath(active, change.relPath, null).kind === "gone");
-        if (hitsUs) {
-          this.applyEntryChange(change.relPath, null);
-        }
-        continue;
-      }
+      if (change.kind === "removed") continue;
       if (change.isDir || change.relPath !== active) {
         // Nothing to reload: a folder has no buffer, and an inactive tab holds
         // no text to go stale.
@@ -452,6 +516,7 @@ class EditorStore {
   private applyTextFromDisk(text: string) {
     this.loadedText = text;
     this.buffer = text;
+    this.lastDoc = null;
     this.dirty = false;
     const view = this.view;
     if (!view) return;
@@ -518,6 +583,7 @@ class EditorStore {
     this.fileKind = null;
     this.loadedText = "";
     this.buffer = "";
+    this.lastDoc = null;
     this.imageDataUrl = null;
     this.dirty = false;
     this.externallyChanged = false;
@@ -581,17 +647,20 @@ class EditorStore {
   handleDocChanged() {
     if (this.suppressChange) return;
     this.editVersion++;
-    this.buffer = this.view?.state.doc.toString() ?? this.buffer;
+    // Store O(1) reference to CodeMirror's immutable Text rope instead of
+    // flattening the whole document to a JS string on every keystroke.
+    if (this.view) this.lastDoc = this.view.state.doc;
     this.dirty = true;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => void this.flush(), settings.autosaveMs);
-    // Keep diagnostics live: debounce a compile that follows a save. This does
-    // NOT render the preview (renderer stays lazy) — it only refreshes
-    // errors/warnings. Debounced so it never runs on the per-keystroke hot path.
+    // Keep diagnostics live: debounce a compile that follows a save without
+    // overriding the user's autosave delay or firing a duplicate compile when
+    // `flush()` → `compileStore.onSaved()` already started one.
     if (this.liveTimer) clearTimeout(this.liveTimer);
+    const liveDelay = Math.max(LIVE_COMPILE_MS, settings.autosaveMs);
     this.liveTimer = setTimeout(() => {
-      void this.flush().andThen(() => compileStore.run());
-    }, LIVE_COMPILE_MS);
+      void this.flush().andThen(() => compileStore.ensureFresh());
+    }, liveDelay);
   }
 
   /**
@@ -602,8 +671,7 @@ class EditorStore {
    */
   formatActive(): ResultAsync<void, string> {
     const view = this.view;
-    if (this.fileKind !== "text" || !this.relPath || !view) return okAsync(undefined);
-    if (!this.relPath.endsWith(".typ")) return okAsync(undefined);
+    if (this.fileKind !== "text" || !isTypstPath(this.relPath) || !view) return okAsync(undefined);
 
     const original = view.state.doc.toString();
     const cursor = view.state.selection.main.head;
@@ -639,7 +707,8 @@ class EditorStore {
     }
     const relPath = this.relPath;
     const version = this.documentVersion;
-    const content = this.view?.state.doc.toString() ?? this.buffer;
+    const savedDoc = this.view?.state.doc ?? null;
+    const content = savedDoc ? savedDoc.toString() : (this.lastDoc ? this.lastDoc.toString() : this.buffer);
     this.buffer = content;
     this.saving = true;
     this.saveError = null;
@@ -650,11 +719,14 @@ class EditorStore {
       .map(() => {
         // A save acknowledges only the bytes it sent. Keep newer edits dirty
         // and drain them before file/workspace switches are allowed to finish.
-        if (
-          version === this.documentVersion &&
-          !this.externallyChanged &&
-          (this.view?.state.doc.toString() ?? this.buffer) === content
-        ) {
+        // Fast path: for real CodeMirror immutable `Text` ropes, reference
+        // equality proves no edits landed without re-flattening to a string.
+        const currentDoc = this.view?.state.doc ?? null;
+        const unchanged =
+          savedDoc && currentDoc === savedDoc && typeof savedDoc.eq === "function"
+            ? true
+            : (currentDoc?.toString() ?? this.lastDoc?.toString() ?? this.buffer) === content;
+        if (version === this.documentVersion && !this.externallyChanged && unchanged) {
           this.dirty = false;
           this.externallyChanged = false;
         }

@@ -2,12 +2,15 @@ import { describe, expect, it } from 'bun:test';
 import {
     computeDocumentScope,
     extractBibliographySources,
+    extractFileFacts,
+    extractFileFactsWithLabels,
     extractImports,
     extractLetValues,
     extractModuleRefs,
     resolveModulePath,
     type FileScopeFacts,
 } from './module-graph';
+import { extractLabels } from './references';
 
 const str = (value: string) => ({ kind: 'str' as const, value });
 const ident = (value: string) => ({ kind: 'ident' as const, value });
@@ -415,5 +418,29 @@ describe('computeDocumentScope', () => {
         expect(scope.scopedBibPaths).toEqual(new Set(['refs.bib']));
         // chapter.typ is reachable even though its facts are unknown.
         expect(scope.reachableFiles.has('chapter.typ')).toBe(true);
+    });
+});
+
+describe('extractFileFacts / extractFileFactsWithLabels (single-pass parity)', () => {
+    it('matches the five individual extractors across imports, lets, bibs, includes, and labels', () => {
+        const src = [
+            '#import "template.typ": conf, refs as bibRefs',
+            '#import "helpers.typ": *',
+            '#include "chapters/intro.typ"',
+            '#let extra = ("a.bib", "b.yml")',
+            '= Heading <sec-intro>',
+            '#bibliography(bibRefs, style: "ieee")',
+            '#figure(rect(), caption: [Demo]) <fig-demo>',
+        ].join('\n');
+
+        const single = extractFileFactsWithLabels(src, 'main.typ');
+        expect(single.labels).toEqual(extractLabels(src, 'main.typ'));
+        expect(single.facts).toEqual({
+            moduleRefs: extractModuleRefs(src),
+            bibSources: extractBibliographySources(src),
+            letValues: extractLetValues(src),
+            imports: extractImports(src),
+        });
+        expect(extractFileFacts(src)).toEqual(single.facts);
     });
 });

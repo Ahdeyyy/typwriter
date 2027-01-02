@@ -32,6 +32,12 @@ export function minimalChange(oldText: string, newText: string): MinimalChange |
   while (lcp < maxLen && oldText.charCodeAt(lcp) === newText.charCodeAt(lcp)) {
     lcp++;
   }
+  // Never split a UTF-16 surrogate pair when two astral characters share a
+  // high surrogate (e.g. "😀" -> "😃").
+  if (lcp > 0) {
+    const prev = oldText.charCodeAt(lcp - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) lcp--;
+  }
 
   let lcs = 0;
   while (
@@ -39,6 +45,11 @@ export function minimalChange(oldText: string, newText: string): MinimalChange |
     oldText.charCodeAt(oldText.length - 1 - lcs) === newText.charCodeAt(newText.length - 1 - lcs)
   ) {
     lcs++;
+  }
+  // Never split a UTF-16 surrogate pair at the suffix boundary either.
+  if (lcs > 0) {
+    const next = oldText.charCodeAt(oldText.length - lcs);
+    if (next >= 0xdc00 && next <= 0xdfff) lcs--;
   }
 
   return {

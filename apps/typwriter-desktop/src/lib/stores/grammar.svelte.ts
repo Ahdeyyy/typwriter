@@ -64,11 +64,11 @@ export function grammarSeverity(lint: GrammarLint): GrammarSeverity {
 class GrammarStore {
   config = $state<GrammarConfig>({ ...DEFAULT_CONFIG });
   /** The full rule catalog, loaded lazily by the settings pane. */
-  rules = $state<GrammarRuleInfo[]>([]);
+  rules = $state.raw<GrammarRuleInfo[]>([]);
   rulesLoading = $state(false);
 
   /** Latest report per workspace-relative path. */
-  reports = $state<Record<string, GrammarReport>>({});
+  reports = $state.raw<Record<string, GrammarReport>>({});
   /** Paths with a check in flight, so the UI can show progress. */
   checking = $state<string[]>([]);
 

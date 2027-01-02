@@ -80,7 +80,7 @@
   description="How the code editor looks and behaves while you type."
   keywords={["code", "typing", "text area", "writing"]}
 >
-  <div class="flex flex-col gap-3">
+  <div class="settings-card flex flex-col">
     <SettingRow
       title="Editor font"
       description="Font used in the code editor. Fonts installed on this device are listed alongside the bundled ones."

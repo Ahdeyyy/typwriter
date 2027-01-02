@@ -45,9 +45,9 @@ export type WritableScope = Exclude<SnippetScope, 'builtin'>;
 
 class SnippetStore {
     /** Editable app-wide set. */
-    appSnippets = $state<Snippet[]>([]);
+    appSnippets = $state.raw<Snippet[]>([]);
     /** Editable project set, empty when no workspace is open. */
-    projectSnippets = $state<Snippet[]>([]);
+    projectSnippets = $state.raw<Snippet[]>([]);
 
     /** Problems from the last project-file parse, surfaced in the editor. */
     errors = $state<string[]>([]);
@@ -136,10 +136,9 @@ class SnippetStore {
         for (const error of errors) logError(`snippets: ${error}`);
     }
 
-    /** Reload both scopes. What the file tree and the palette command call. */
+    /** Reload both scopes in parallel. What the file tree and the palette command call. */
     async refresh(): Promise<void> {
-        await this.loadApp();
-        await this.refreshProject();
+        await Promise.all([this.loadApp(), this.refreshProject()]);
     }
 
     // ── Writing ───────────────────────────────────────────────────────────────

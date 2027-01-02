@@ -112,9 +112,10 @@ class ImmersiveStore {
 
     const onScroll = () => {
       const top = scroller.scrollTop;
-      const maxTop = scroller.scrollHeight - scroller.clientHeight;
       const prev = this.states[surface];
-      const next = userScrolling() ? nextScrollHide(prev, top, maxTop) : syncScrollHide(prev, top);
+      const next = userScrolling()
+        ? nextScrollHide(prev, top, scroller.scrollHeight - scroller.clientHeight)
+        : syncScrollHide(prev, top);
       this.states[surface] = next;
       if (next.hidden !== prev.hidden) this.set(surface, next.hidden);
     };

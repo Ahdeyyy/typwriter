@@ -204,8 +204,8 @@
           class="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] items-start gap-3 p-3"
         >
           {#each rows as { entry, index }, position (index)}
-            {@const rest = restKey(entry)}
-            {@const reveal = revealKey(entry)}
+            {const rest = $derived(restKey(entry))}
+            {const reveal = $derived(revealKey(entry))}
             <!-- Every card opens, including ones whose thumbnail fell
                  outside the render budget: the dialog renders on demand from
                  the documents the backend still holds, so the budget only

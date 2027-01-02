@@ -31,7 +31,7 @@
   description="How typstyle rewrites your .typ files. These options apply everywhere formatting runs — the editor's format command, format-on-save, and Format workspace."
   keywords={["typstyle", "pretty print", "beautify", "style"]}
 >
-  <div class="flex flex-col gap-3">
+  <div class="settings-card flex flex-col">
     <SettingRow
       title="Indent width"
       keywords={["spaces per indentation level", "tab", "indentation"]}

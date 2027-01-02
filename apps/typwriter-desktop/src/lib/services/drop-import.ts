@@ -167,6 +167,13 @@ export async function importDroppedFiles(
         );
     }
 
+    const declaredBytes = files.reduce((sum, entry) => sum + entry.file.size, 0);
+    if (declaredBytes > MAX_TOTAL_BYTES) {
+        throw new Error(
+            `That drop is ${formatBytes(declaredBytes)}; ${formatBytes(MAX_TOTAL_BYTES)} is the most that can be imported at once.`
+        );
+    }
+
     const buffers = await Promise.all(files.map((entry) => entry.file.arrayBuffer()));
     const totalBytes = buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0);
     if (totalBytes > MAX_TOTAL_BYTES) {

@@ -78,7 +78,7 @@
   description="Checks prose for spelling, grammar, and style as you write, using Harper. Typst files are read with a parser that understands markup, so code, maths, and raw blocks are left alone. Markdown, plain text, and the data formats Typst can import — JSON, YAML, TOML, CSV, XML, BibTeX — are checked too; source code never is."
   keywords={["spelling", "proofreading", "harper", "lint", "writing style"]}
 >
-  <div class="flex flex-col gap-3">
+  <div class="settings-card flex flex-col">
     <SettingRow
       label
       title="Check grammar"
@@ -170,7 +170,7 @@
         </p>
       {:else}
         <ul>
-          {#each grammar.config.userDictionary as word, i (word)}
+          {#each grammar.config.userDictionary as word, i (i)}
             <li
               class="flex items-center gap-3 px-4 py-2 {i > 0
                 ? 'border-t border-border'
@@ -205,7 +205,7 @@
       </p>
       <div class="rounded-md border border-border">
         <ul>
-          {#each grammar.config.disabledFiles as path, i (path)}
+          {#each grammar.config.disabledFiles as path, i (i)}
             <li
               class="flex items-center gap-3 px-4 py-2 {i > 0
                 ? 'border-t border-border'

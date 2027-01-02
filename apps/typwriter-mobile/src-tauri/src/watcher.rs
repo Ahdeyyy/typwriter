@@ -273,8 +273,11 @@ fn dispatch_loop(
 
         // Before the frontend hears about it: the compiler's main file and the
         // persisted metadata are keyed by path, and neither survives a delete
-        // done by another program on its own.
-        reconcile_removals(&app, &root, &changes);
+        // done by another program on its own. Skip if the workspace has already
+        // switched away from `root`.
+        if !reconcile_and_check_active(&app, &root, &changes) {
+            continue;
+        }
 
         info!("watcher: {} external change(s)", changes.len());
         let _ = app.emit("workspace:files-changed", FilesChangedPayload { changes });
@@ -289,8 +292,25 @@ pub fn report_external(app: &AppHandle, root: &Path, changes: Vec<FileChange>) {
     if changes.is_empty() {
         return;
     }
-    reconcile_removals(app, root, &changes);
+    if !reconcile_and_check_active(app, root, &changes) {
+        return;
+    }
     let _ = app.emit("workspace:files-changed", FilesChangedPayload { changes });
+}
+
+/// Acquire `world.session_gate.read()`, verify `root` is still the active
+/// workspace, and reconcile any external removals against metadata & compiler.
+/// Returns `false` if the workspace has already switched away from `root`.
+fn reconcile_and_check_active(app: &AppHandle, root: &Path, changes: &[FileChange]) -> bool {
+    let Some(world) = app.try_state::<Arc<MobileWorld>>() else {
+        return true;
+    };
+    let _gate = world.session_gate.read();
+    if world.root().as_deref() != Some(root) {
+        return false;
+    }
+    reconcile_removals(app, &world, root, changes);
+    true
 }
 
 /// Follow the workspace metadata through paths that disappeared outside the
@@ -305,7 +325,7 @@ pub fn report_external(app: &AppHandle, root: &Path, changes: Vec<FileChange>) {
 ///
 /// Deliberately backend-side rather than routed through the frontend: the world
 /// has to stay consistent whether or not a window is listening.
-fn reconcile_removals(app: &AppHandle, root: &Path, changes: &[FileChange]) {
+fn reconcile_removals(app: &AppHandle, world: &MobileWorld, root: &Path, changes: &[FileChange]) {
     let removed: Vec<&str> = changes
         .iter()
         .filter(|change| change.kind == ChangeKind::Removed)
@@ -338,10 +358,7 @@ fn reconcile_removals(app: &AppHandle, root: &Path, changes: &[FileChange]) {
         return;
     }
 
-    let (Some(world), Some(compile)) = (
-        app.try_state::<Arc<MobileWorld>>(),
-        app.try_state::<Arc<CompileState>>(),
-    ) else {
+    let Some(compile) = app.try_state::<Arc<CompileState>>() else {
         return;
     };
 
@@ -361,8 +378,7 @@ fn reconcile_removals(app: &AppHandle, root: &Path, changes: &[FileChange]) {
         }
         // The cached document describes the file that just went away; left in
         // place, the renderer and the PDF export would keep serving it.
-        *compile.document.lock() = None;
-        compile.page_lookup.lock().clear();
+        compile.clear();
         info!("watcher: main file removed externally ({rel:?}) — compiler reset");
     }
 }

@@ -99,13 +99,23 @@ class EditorStore {
     get cursorOffset(): number {
         return this.selection.to;
     }
-    contentSyncRequest = $state<{
-        tabId: string;
-        content: string;
-        version: number;
-        cursor?: number;
-    } | null>(null);
-    private _contentSyncVersion = 0;
+    contentSyncSeq = $state(0);
+    private _pendingContentSyncs = new Map<string, { content: string; cursor?: number }>();
+
+    /** Enqueue a programmatic content sync for `tabId`. Keyed per tab so
+     *  multi-tab reloads (VCS restore, Replace All, batch watcher writes)
+     *  never overwrite earlier tabs' pending updates before Svelte flushes. */
+    private _queueContentSync(tabId: string, content: string, cursor?: number): void {
+        this._pendingContentSyncs.set(tabId, { content, cursor });
+        this.contentSyncSeq++;
+    }
+
+    /** Consume a pending sync request for `tabId`, if any. */
+    takeContentSync(tabId: string): { content: string; cursor?: number } | null {
+        const req = this._pendingContentSyncs.get(tabId) ?? null;
+        if (req) this._pendingContentSyncs.delete(tabId);
+        return req;
+    }
 
     /** Live cursor lookup registered by the editor component (maps a tab id to
      *  the head of its CodeMirror selection, in UTF-16 code units). Lets format
@@ -176,13 +186,17 @@ class EditorStore {
         if (this.activeTabId === tabId) {
             return;
         }
-        const request = ++this._navigationRequest;
         const tab = this.tabs.find((t) => t.id === tabId);
         if (!tab) return;
-        await this.flushActiveTab();
-        if (request !== this._navigationRequest || !this.tabs.includes(tab)) return;
+        const previousTabId = this.activeTabId;
+        // Switch immediately so clicking another tab never stalls behind
+        // formatting + disk I/O + VCS snapshot queueing; flush the previous
+        // dirty tab asynchronously in the background.
         this.activeTabId = tab.id;
         workspace.schedulePersistTabs();
+        if (previousTabId) {
+            void this.flushTab(previousTabId);
+        }
     }
 
     /** Restore a set of tabs at workspace-open time.
@@ -361,6 +375,7 @@ class EditorStore {
         id = tab.id;
 
         this._clearTimers(id);
+        this._pendingContentSyncs.delete(id);
         grammar.forget(tab.relPath);
         if (tab.viewMode === 'text') {
             discardShadow(tab.absPath).mapErr((err) =>
@@ -491,12 +506,7 @@ class EditorStore {
             if (formatted === original) return;
             tab.content = formatted;
             tab.hasUnsavedChanges = true;
-            this.contentSyncRequest = {
-                tabId: tab.id,
-                content: formatted,
-                version: ++this._contentSyncVersion,
-                cursor: newCursor,
-            };
+            this._queueContentSync(tab.id, formatted, newCursor);
             void this._writeShadowNow(tab);
         };
 
@@ -635,67 +645,52 @@ class EditorStore {
     }
 
     async flushAllTabs(): Promise<void> {
-        for (const tab of [...this.tabs]) {
-            await this.flushTab(tab.id);
-        }
+        await Promise.all([...this.tabs].map((tab) => this.flushTab(tab.id)));
     }
 
     /** Force every open tab to re-read its content from disk and replay that
-     *  content into CodeMirror. Used after operations that mutate the working
-     *  tree outside the editor — currently the VCS restore path.
-     *
-     *  Any in-memory unsaved edits are intentionally dropped: the user opted
-     *  into a restore. We also discard the shadow buffer per file so the next
-     *  compile sees the on-disk content, not stale shadow bytes. Tabs whose
-     *  file no longer exists are closed quietly. */
+     *  content into CodeMirror. Runs disk reads concurrently across all open
+     *  tabs instead of sequentially. */
     async reloadAllTabsFromDisk(): Promise<void> {
-        for (const tab of [...this.tabs]) {
-            this._clearTimers(tab.id);
-            // Drop the shadow buffer; disk is now the source of truth.
-            if (tab.viewMode === 'text') {
-                discardShadow(tab.absPath).mapErr((err) =>
-                    logError('reloadAllTabsFromDisk: discardShadow:', err)
-                );
-            }
-            const response = await this._readTab(tab);
-            if (!response) continue;
-            if (response.isErr()) {
-                // File is gone (e.g. restore deleted it). Close the tab.
-                await this.closeTab(tab.id, { flush: false });
-                continue;
-            }
-
-            if (tab.viewMode === 'unsupported') {
-                // Nothing to re-render, but the info card's size/timestamps
-                // describe the file the restore just rewrote.
-                if (response.value.type === 'unsupported') {
-                    tab.fileMeta = response.value.meta;
+        await Promise.all(
+            [...this.tabs].map(async (tab) => {
+                this._clearTimers(tab.id);
+                if (tab.viewMode === 'text') {
+                    discardShadow(tab.absPath).mapErr((err) =>
+                        logError('reloadAllTabsFromDisk: discardShadow:', err)
+                    );
                 }
-                continue;
-            }
-
-            if (tab.viewMode === 'image') {
-                if (response.value.type === 'image') {
-                    tab.imageSrc = imageAssetSrc(response.value.path);
+                const response = await this._readTab(tab);
+                if (!response) return;
+                if (response.isErr()) {
+                    await this.closeTab(tab.id, { flush: false });
+                    return;
                 }
+
+                if (tab.viewMode === 'unsupported') {
+                    if (response.value.type === 'unsupported') {
+                        tab.fileMeta = response.value.meta;
+                    }
+                    return;
+                }
+
+                if (tab.viewMode === 'image') {
+                    if (response.value.type === 'image') {
+                        tab.imageSrc = imageAssetSrc(response.value.path);
+                    }
+                    tab.hasUnsavedChanges = false;
+                    return;
+                }
+
+                if (response.value.type !== 'text') {
+                    return;
+                }
+                const content = response.value.content;
+                tab.content = content;
                 tab.hasUnsavedChanges = false;
-                continue;
-            }
-
-            if (response.value.type !== 'text') {
-                continue;
-            }
-            const content = response.value.content;
-            tab.content = content;
-            tab.hasUnsavedChanges = false;
-            // Push the new content through the regular sync channel so the
-            // CodeMirror updateListener doesn't fight us.
-            this.contentSyncRequest = {
-                tabId: tab.id,
-                content,
-                version: ++this._contentSyncVersion,
-            };
-        }
+                this._queueContentSync(tab.id, content);
+            })
+        );
     }
 
     // ─── External (on-disk) changes ──────────────────────────────────────────
@@ -876,11 +871,7 @@ class EditorStore {
         // The sync channel diffs against the live document and applies a
         // minimal changeset, so CodeMirror maps the caret through the edit
         // instead of dropping it at the top of the file.
-        this.contentSyncRequest = {
-            tabId: tab.id,
-            content,
-            version: ++this._contentSyncVersion
-        };
+        this._queueContentSync(tab.id, content);
         void grammar.checkNow(tab.relPath, content);
     }
 
@@ -930,6 +921,7 @@ class EditorStore {
         }
         this.activeTabId = null;
         this.cursorJumpRequest = null;
+        this._pendingContentSyncs.clear();
     }
 
     updateTabPath(oldId: string, newRelPath: string): void {
@@ -958,13 +950,10 @@ class EditorStore {
             }
         }
 
-        this._moveTimerKey(this._idleSaveTimers, oldId, newId);
-        this._moveTimerKey(this._typingPreviewTimers, oldId, newId);
-        const shadowVersion = this._shadowWriteVersions.get(oldId);
-        if (shadowVersion !== undefined) {
-            this._shadowWriteVersions.delete(oldId);
-            this._shadowWriteVersions.set(newId, shadowVersion);
-        }
+        this._moveMapKey(this._idleSaveTimers, oldId, newId);
+        this._moveMapKey(this._typingPreviewTimers, oldId, newId);
+        this._moveMapKey(this._shadowWriteVersions, oldId, newId);
+        this._moveMapKey(this._pendingContentSyncs, oldId, newId);
 
         tab.id = newId;
         tab.relPath = newId;
@@ -1078,17 +1067,11 @@ class EditorStore {
         this._clearIdleSave(id);
     }
 
-    private _moveTimerKey(
-        map: Map<string, ReturnType<typeof setTimeout>>,
-        oldId: string,
-        newId: string,
-    ): void {
-        const timer = map.get(oldId);
-        if (timer === undefined) {
-            return;
-        }
+    private _moveMapKey<V>(map: Map<string, V>, oldId: string, newId: string): void {
+        const value = map.get(oldId);
+        if (value === undefined) return;
         map.delete(oldId);
-        map.set(newId, timer);
+        map.set(newId, value);
     }
 
     /** Called by the editor view when the caret moves without the document

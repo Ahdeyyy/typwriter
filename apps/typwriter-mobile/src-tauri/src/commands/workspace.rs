@@ -26,7 +26,7 @@ use crate::{
     },
     watcher::WatcherState,
     workspace::{
-        build_tree, detect_main_file, read_meta, remap_meta, resolve_in_root, update_meta,
+        build_tree, detect_main_file_in_tree, read_meta, remap_meta, resolve_in_root, update_meta,
         workspaces_root, EntryChange, FileNode, MetaRemap, WorkspaceInfo, WorkspaceMeta,
         WorkspaceState,
     },
@@ -91,8 +91,7 @@ fn finish_entry_change(
         // in place it outlives the file: `export_pdf` would still write out the
         // document the user just deleted, and the renderer would keep serving
         // its pages. Same reasoning as the reset in `open_workspace`.
-        *compile.document.lock() = None;
-        compile.page_lookup.lock().clear();
+        compile.clear();
     }
     info!(
         "entry change: {from:?} -> {to:?} (main={:?}, main_changed={main_changed})",
@@ -122,10 +121,16 @@ fn join_rel(parent: &str, name: &str) -> String {
 
 /// Reject names that are unsafe as a single path segment.
 fn validate_workspace_name(name: &str) -> Result<(), String> {
-    if name.trim().is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return Err("Workspace name cannot be empty".into());
     }
-    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+    if trimmed == "." || trimmed == ".." {
+        return Err("Workspace name cannot be '.' or '..'".into());
+    }
+    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+    {
         return Err("Workspace name contains invalid characters".into());
     }
     Ok(())
@@ -176,37 +181,48 @@ fn folder_meta(entry: &FolderEntry) -> WorkspaceMeta {
 
 #[tauri::command]
 pub async fn list_workspaces(app: AppHandle) -> Result<Vec<WorkspaceMeta>, String> {
-    let root = root_dir(&app);
-    let system = system_dir(&app);
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = root_dir(&app);
+        let system = system_dir(&app);
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+                Ok(_) => false,
+                Err(_) => entry.path().is_dir(),
+            };
+            if !is_dir {
+                continue;
+            }
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let meta = read_meta(&path);
+            out.push(WorkspaceMeta {
+                id: app_id(name),
+                name: name.to_string(),
+                path: path.to_string_lossy().into_owned(),
+                kind: "app",
+                last_opened_ms: meta.last_opened_ms,
+                system: system.as_deref() == Some(path.as_path()),
+            });
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        let meta = read_meta(&path);
-        out.push(WorkspaceMeta {
-            id: app_id(name),
-            name: name.to_string(),
-            path: path.to_string_lossy().into_owned(),
-            kind: "app",
-            last_opened_ms: meta.last_opened_ms,
-            system: system.as_deref() == Some(path.as_path()),
+        out.extend(registry::read(&app).folders.iter().map(folder_meta));
+        out.sort_by(|a, b| {
+            b.last_opened_ms
+                .cmp(&a.last_opened_ms)
+                .then(a.name.cmp(&b.name))
         });
-    }
-    out.extend(registry::read(&app).folders.iter().map(folder_meta));
-    out.sort_by(|a, b| {
-        b.last_opened_ms
-            .cmp(&a.last_opened_ms)
-            .then(a.name.cmp(&b.name))
-    });
-    Ok(out)
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Where "New workspace" will create the next one, as a readable label, or
@@ -322,31 +338,40 @@ pub async fn delete_workspace(
     id: String,
     app: AppHandle,
     workspace: State<'_, Arc<WorkspaceState>>,
+    world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<(), String> {
-    match resolve_target(&app, &id)? {
-        Target::App { name, dir } => {
-            if system_dir(&app).as_deref() == Some(dir.as_path()) {
-                return Err("The package store is managed by the app and can't be deleted".into());
+    let workspace = workspace.inner().clone();
+    let world = world.inner().clone();
+    let compile = compile.inner().clone();
+    let watcher = watcher.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match resolve_target(&app, &id)? {
+            Target::App { name, dir } => {
+                if system_dir(&app).as_deref() == Some(dir.as_path()) {
+                    return Err(
+                        "The package store is managed by the app and can't be deleted".into(),
+                    );
+                }
+                release_root(&app, &workspace, &world, &compile, &watcher, &dir);
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+                }
+                info!("delete_workspace: {name:?}");
             }
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+            Target::Folder { entry, mirror } => {
+                release_root(&app, &workspace, &world, &compile, &watcher, &mirror);
+                registry::update(&app, |r| r.folders.retain(|f| f.id != entry.id))?;
+                let _ = std::fs::remove_dir_all(&mirror);
+                folders::release_unused_grant(&app, &entry.remote);
+                info!("remove folder workspace: {:?}", entry.name);
             }
-            info!("delete_workspace: {name:?}");
         }
-        Target::Folder { entry, mirror } => {
-            if workspace.root.read().as_deref() == Some(mirror.as_path()) {
-                workspace.replace_sync(None);
-                watcher.stop();
-                *workspace.root.write() = None;
-            }
-            registry::update(&app, |r| r.folders.retain(|f| f.id != entry.id))?;
-            let _ = std::fs::remove_dir_all(&mirror);
-            folders::release_unused_grant(&app, &entry.remote);
-            info!("remove folder workspace: {:?}", entry.name);
-        }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -380,14 +405,13 @@ fn open_workspace_blocking(
 ) -> Result<WorkspaceInfo, String> {
     let t = Instant::now();
     let target = resolve_target(app, id)?;
-    // Whatever was syncing is being left: say "stopped" for it before this
-    // workspace says "started", so the announcements read in order.
-    workspace.replace_sync(None);
     let (id, name, dir, sync) = match target {
         Target::App { name, dir } => {
             if !dir.is_dir() {
                 return Err(format!("Workspace \"{name}\" not found"));
             }
+            // Only stop the previous sync once the target is confirmed valid.
+            workspace.replace_sync(None);
             (app_id(&name), name, dir, None)
         }
         Target::Folder { entry, mirror } => {
@@ -401,20 +425,30 @@ fn open_workspace_blocking(
                     location.clone(),
                 ),
             );
-            // Syncing starts now, and the UI says so (progress included).
-            sync.announce();
             if has_synced(&mirror) {
+                workspace.replace_sync(None);
+                // Syncing starts now, and the UI says so (progress included).
+                sync.announce();
                 // The fastest open: straight from the last synced copy. The
                 // frontend asks for a rescan as soon as the editor is up, and
                 // whatever changed meanwhile arrives like any external edit.
                 info!("open_workspace: opening {location} from its last synced copy");
             } else {
                 // Nothing to show yet: the first copy has to finish first.
-                let changed = sync.pull().map_err(|e| {
-                    format!(
-                        "Can't reach the folder {location}. It may have been moved or deleted, or access to it was revoked. ({e})"
-                    )
-                })?;
+                // Keep any previous workspace's sync undisturbed if the folder
+                // is unreachable; stop the new sync if it fails so no stray
+                // state lingers.
+                sync.announce();
+                let changed = match sync.pull() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        sync.stop();
+                        return Err(format!(
+                            "Can't reach the folder {location}. It may have been moved or deleted, or access to it was revoked. ({e})"
+                        ));
+                    }
+                };
+                workspace.replace_sync(None);
                 info!(
                     "open_workspace: first sync copied {} entries from {location}",
                     changed.len()
@@ -425,39 +459,23 @@ fn open_workspace_blocking(
         }
     };
 
+    // Build the file tree once before taking `session_gate` so we reuse it for
+    // both main-file detection and the returned WorkspaceInfo, keeping the
+    // session write lock as brief as possible.
+    let tree = build_tree(&dir);
+
     // Record last-opened and persist the resolved main file in one pass.
     let mut main_file = None;
     let meta = update_meta(&dir, |meta| {
-        main_file = detect_main_file(&dir, meta.main_file.as_deref());
+        main_file = detect_main_file_in_tree(&dir, &tree, meta.main_file.as_deref());
         meta.main_file = main_file.clone();
         meta.last_opened_ms = Some(now_ms());
     })?;
 
-    let _gate = world.session_gate.write();
-    *workspace.document.lock() = None;
-    // Stops the previous folder's polling, if any.
-    workspace.replace_sync(sync.clone());
-    *workspace.root.write() = Some(dir.clone());
-    world.set_root(dir.clone());
-    // Follow the new root. This also tears down the previous workspace's
-    // watcher, whose paths mean nothing here. A folder workspace needs none:
-    // nothing but the folder sync writes to its private mirror, and the sync
-    // reports what it brings in itself — no second poll, no extra latency.
-    match &sync {
-        None => watcher.start(dir.clone(), app.clone()),
-        Some(sync) => {
-            watcher.stop();
-            sync.set_hot(meta.active_tab.clone());
-            sync.start_polling(false);
-        }
-    }
-    // Drop the previous workspace's compiled document so the preview (and PDF
-    // export) can never serve the old workspace's pages after a switch.
-    *compile.document.lock() = None;
-    compile.page_lookup.lock().clear();
-    if let Some(rel) = &main_file {
-        world.set_main(world.rel_to_id(rel)?);
-    }
+    let main_id = match &main_file {
+        Some(rel) => Some(world.rel_to_id(rel)?),
+        None => None,
+    };
 
     let still_exists = |rel: &str| {
         resolve_in_root(&dir, rel)
@@ -483,6 +501,36 @@ fn open_workspace_blocking(
     // file it falls back to.
     let cursor = meta.cursor.filter(|_| active_tab.is_some());
 
+    {
+        let _gate = world.lock_session_for_change();
+        *workspace.document.lock() = None;
+        // Stops the previous folder's polling, if any.
+        workspace.replace_sync(sync.clone());
+        *workspace.root.write() = Some(dir.clone());
+        world.set_root(dir.clone());
+        // Drop the previous workspace's compiled document so the preview (and PDF
+        // export) can never serve the old workspace's pages after a switch.
+        compile.clear();
+        if let Some(id) = main_id {
+            world.set_main(id);
+        }
+    }
+
+    // Start watching / polling after releasing `session_gate` so frontend reads
+    // and compilation can begin immediately.
+    match &sync {
+        None => watcher.start(dir.clone(), app.clone()),
+        Some(sync) => {
+            watcher.stop();
+            sync.set_hot(meta.active_tab.clone());
+            sync.start_polling(false);
+        }
+    }
+
+    if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
+        ext_mgr.set_workspace_root(Some(dir.clone()));
+    }
+
     info!(
         "open_workspace: {name:?} main={main_file:?} tabs={} ({:.1}ms)",
         open_tabs.len(),
@@ -492,7 +540,7 @@ fn open_workspace_blocking(
         id,
         name,
         root: dir.to_string_lossy().into_owned(),
-        tree: build_tree(&dir),
+        tree,
         main_file,
         last_file,
         open_tabs,
@@ -549,12 +597,26 @@ pub struct MovedWorkspace {
 
 /// Let go of `dir` if the backend still has it open (Home keeps the last
 /// workspace loaded): its watcher or sync would otherwise write into a copy
-/// that is about to be deleted.
-fn release_root(workspace: &WorkspaceState, watcher: &WatcherState, dir: &Path) {
+/// that is about to be deleted, and its compiler state would keep serving a
+/// document from a removed workspace.
+fn release_root(
+    app: &AppHandle,
+    workspace: &WorkspaceState,
+    world: &MobileWorld,
+    compile: &CompileState,
+    watcher: &WatcherState,
+    dir: &Path,
+) {
     if workspace.root.read().as_deref() == Some(dir) {
+        let _gate = world.lock_session_for_change();
         workspace.replace_sync(None);
         watcher.stop();
         *workspace.root.write() = None;
+        world.clear_session();
+        compile.clear();
+        if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
+            ext_mgr.set_workspace_root(None);
+        }
     }
 }
 
@@ -570,9 +632,13 @@ pub async fn move_workspace_to_folder(
     id: String,
     app: AppHandle,
     workspace: State<'_, Arc<WorkspaceState>>,
+    world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<Option<MovedWorkspace>, String> {
     let workspace = workspace.inner().clone();
+    let world = world.inner().clone();
+    let compile = compile.inner().clone();
     let watcher = watcher.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Target::App { name, dir } = resolve_target(&app, &id)? else {
@@ -589,7 +655,7 @@ pub async fn move_workspace_to_folder(
         };
         // Offered as the default for the next one.
         set_last_parent(&app, dest.clone())?;
-        release_root(&workspace, &watcher, &dir);
+        release_root(&app, &workspace, &world, &compile, &watcher, &dir);
         let t = Instant::now();
         let parent = open_remote(&app, &dest);
         let to = migrate_one(&app, &*parent, &name, &dir)?;
@@ -616,15 +682,19 @@ pub async fn move_workspace_to_app(
     id: String,
     app: AppHandle,
     workspace: State<'_, Arc<WorkspaceState>>,
+    world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<MovedWorkspace, String> {
     let workspace = workspace.inner().clone();
+    let world = world.inner().clone();
+    let compile = compile.inner().clone();
     let watcher = watcher.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Target::Folder { entry, mirror } = resolve_target(&app, &id)? else {
             return Err("This workspace is already stored in the app".into());
         };
-        release_root(&workspace, &watcher, &mirror);
+        release_root(&app, &workspace, &world, &compile, &watcher, &mirror);
         let location = entry.remote.display();
         // Take the newest version along. Saves are written to the folder
         // first, so a mirror that synced before is never ahead of it: if the
@@ -824,9 +894,12 @@ pub async fn rescan_workspace(
                 warn!("rescan: folder sync failed: {e}");
             }
         }
-        let _gate = world.session_gate.write();
+        let _gate = world.session_gate.read();
         crate::document::refresh(&app, &workspace)?;
-        world.clear_cache();
+        // Content-verified revalidation catches even same-length/same-mtime
+        // external replacements while keeping immutable package files and
+        // unchanged `Source` trees warm for incremental compilation.
+        world.revalidate_for_resume();
         tree_of(&workspace)
     })
     .await
@@ -1015,7 +1088,11 @@ pub async fn rename_entry(
     compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<EntryChange, String> {
-    if new_name.contains(['/', '\\']) {
+    let trimmed_new = new_name.trim();
+    if trimmed_new.is_empty() || trimmed_new == "." || trimmed_new == ".." {
+        return Err("Invalid name".into());
+    }
+    if new_name.contains(['/', '\\']) || new_name.chars().any(char::is_control) {
         return Err("Name cannot contain path separators".into());
     }
     let workspace = workspace.inner().clone();
@@ -1024,7 +1101,7 @@ pub async fn rename_entry(
     let watcher = watcher.inner().clone();
     blocking(move || {
         let root = current_root(&workspace)?;
-        let abs = resolve_in_root(&root, &rel_path)?;
+        let abs = crate::workspace::resolve_entry_in_root(&root, &rel_path)?;
         let parent = abs
             .parent()
             .ok_or_else(|| "Cannot rename the workspace root".to_string())?;
@@ -1067,7 +1144,7 @@ pub async fn move_entry(
     let watcher = watcher.inner().clone();
     blocking(move || {
         let root = current_root(&workspace)?;
-        let abs = resolve_in_root(&root, &rel_path)?;
+        let abs = crate::workspace::resolve_entry_in_root(&root, &rel_path)?;
         // Empty new_parent_rel means the workspace root.
         let new_parent = if new_parent_rel.is_empty() {
             root.clone()
@@ -1118,7 +1195,7 @@ pub async fn delete_entry(
     let watcher = watcher.inner().clone();
     blocking(move || {
         let root = current_root(&workspace)?;
-        let abs = resolve_in_root(&root, &rel_path)?;
+        let abs = crate::workspace::resolve_entry_in_root(&root, &rel_path)?;
         // A delete that removed nothing must not be reported as one: the caller
         // fans the change out, closing tabs and clearing the main file for a
         // path that was never there.

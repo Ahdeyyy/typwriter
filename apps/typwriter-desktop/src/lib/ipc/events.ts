@@ -198,6 +198,15 @@ export function emitSnippetsChanged(scope: SnippetScopeChanged) {
     return ResultAsync.fromPromise(emit('snippets:changed', scope), toErrString);
 }
 
+// ─── Cross-window extension sync ─────────────────────────────────────────────
+
+export function onExtensionsChanged(handler: () => void) {
+    return ResultAsync.fromPromise(
+        listen<void>('extensions:changed', () => handler()),
+        toErrString
+    );
+}
+
 // ─── Cross-window light/dark mode sync ───────────────────────────────────────
 //
 // The mode lives in mode-watcher's own per-window state, so a change made from

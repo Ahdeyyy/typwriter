@@ -1,6 +1,6 @@
 [package]
 name = "typwriter-mobile"
-version = "0.9.5"
+version = "0.10.0"
 edition = "2021"
 
 [profile.dev]
@@ -32,7 +32,15 @@ notify = { version = "9", default-features = false, features = ["macos_kqueue"] 
 lru = "0.19"
 thiserror = "2"
 chrono = "0.4"
+dunce = "1"
+url = "2"
+sha2 = "0.11"
+toml = "1"
 typst = "0.15.1"
+# Direct Typst script evaluator for the extension runtime (already in the tree
+# via `typst`; declared directly so `extensions/` can evaluate `.typ` modules
+# without running page layout).
+typst-eval = "0.15.1"
 # `Page` / `PagedDocument` moved out of the `typst` facade into `typst-layout`
 # in 0.15; depend on it directly for the document/page types.
 typst-layout = "0.15.1"
@@ -45,11 +53,14 @@ typst-html = "0.15.1"
 typst-kit = { version = "0.15.1", features = ["embedded-fonts", "scan-fonts", "system-packages", "universe-packages", "system-downloader"] }
 typstyle-core = "0.15"
 ecow = { version = "0.2", features = ["serde"] }
+ureq = { version = "2", default-features = false, features = ["native-tls", "gzip"] }
+native-tls = "0.2"
+env_proxy = "0.4"
 png = "0.18"
-zip = { version = "=9.8.1", default-features = false, features = ["deflate"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 base64 = "0.23"
 # `custom_file_provider`: content URIs for handing exports to the share sheet.
-tauri-plugin-android-fs = { version = "=30.2.0", features = ["legacy_storage_permission", "custom_file_provider"] }
+tauri-plugin-android-fs = { version = "=31.0.1", features = ["legacy_storage_permission", "custom_file_provider"] }
 # Local: status bar hide/show, bar icon style and real window insets for the
 # edge-to-edge, immersive editor and preview.
 tauri-plugin-system-bars = { path = "plugins/system-bars" }

@@ -104,8 +104,10 @@ export class TabBarController {
     }
   }
 
+  activeIndex = $derived(editor.tabs.findIndex((t) => t.id === editor.activeTabId));
+
   isAdjacentToActive(index: number): boolean {
-    const activeIdx = editor.tabs.findIndex((t) => t.id === editor.activeTabId);
+    const activeIdx = this.activeIndex;
     return index === activeIdx || index === activeIdx - 1 || index === activeIdx + 1;
   }
 

@@ -161,12 +161,8 @@ class EditorSearchStore {
                 current = count;
             }
             if (count >= MAX_MATCH_COUNT) {
-                // Keep scanning a tiny bit further only if we still need to
-                // locate the current selection's match index; otherwise stop.
-                if (current > 0) {
-                    capped = true;
-                    break;
-                }
+                capped = true;
+                break;
             }
             item = cursor.next();
         }

@@ -13,6 +13,7 @@
 
 use lru::LruCache;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use super::diff::PageFingerprint;
 
@@ -36,7 +37,12 @@ pub fn zoom_to_bucket(zoom: f32) -> ZoomBucket {
 /// so the capacity is bumped accordingly.
 const DEFAULT_CAPACITY: usize = 512;
 
-pub struct PageCache(LruCache<PageCacheKey, Vec<u8>>);
+/// Stores exact-sized `Arc<[u8]>` buffers so:
+///   * Zero slack capacity from PNG encoding is retained in RAM.
+///   * `get()` only bumps a refcount under the mutex (no multi-hundred-KB
+///     `memcpy` while holding the lock), and the same buffer can be handed to
+///     the background disk-cache writer without copying.
+pub struct PageCache(LruCache<PageCacheKey, Arc<[u8]>>);
 
 impl PageCache {
     pub fn new(capacity: usize) -> Self {
@@ -46,17 +52,17 @@ impl PageCache {
     }
 
     /// Retrieve cached PNG bytes (promotes entry to most-recent).
-    pub fn get(&mut self, key: PageCacheKey) -> Option<&Vec<u8>> {
-        self.0.get(&key)
+    pub fn get(&mut self, key: PageCacheKey) -> Option<Arc<[u8]>> {
+        self.0.get(&key).cloned()
     }
 
     /// Look up cached PNG bytes without touching LRU ordering.
-    pub fn peek(&self, key: PageCacheKey) -> Option<&Vec<u8>> {
+    pub fn peek(&self, key: PageCacheKey) -> Option<&Arc<[u8]>> {
         self.0.peek(&key)
     }
 
     /// Store PNG bytes in the cache.
-    pub fn insert(&mut self, key: PageCacheKey, png: Vec<u8>) {
+    pub fn insert(&mut self, key: PageCacheKey, png: Arc<[u8]>) {
         self.0.put(key, png);
     }
 
@@ -93,4 +99,39 @@ pub fn parse_key(s: &str) -> Option<PageCacheKey> {
     let fp = u128::from_str_radix(hex, 16).ok()?;
     let zoom = zoom.parse::<ZoomBucket>().ok()?;
     Some((fp, zoom))
+}
+
+/// Parse an SVG preview URL path into its `PageFingerprint`.
+///
+/// Accepts `<hex>.svg` or `<hex>-<zoom>.svg` (discarding any zoom suffix since
+/// SVG rendering is resolution-independent).
+pub fn parse_svg_key(s: &str) -> Option<PageFingerprint> {
+    let body = s.strip_suffix(".svg")?;
+    let hex = body.split_once('-').map_or(body, |(h, _)| h);
+    u128::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_key, parse_svg_key};
+
+    #[test]
+    fn parse_svg_key_accepts_plain_and_zoom_suffixed_paths() {
+        let fp: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let plain = format!("{fp:032x}.svg");
+        let with_zoom = format!("{fp:032x}-2000.svg");
+        assert_eq!(parse_svg_key(&plain), Some(fp));
+        assert_eq!(parse_svg_key(&with_zoom), Some(fp));
+        assert_eq!(parse_svg_key("not-hex.svg"), None);
+        assert_eq!(parse_svg_key(&format!("{fp:032x}.png")), None);
+    }
+
+    #[test]
+    fn parse_key_keeps_png_zoom_parsing() {
+        let fp: u128 = 0xdead_beef;
+        assert_eq!(
+            parse_key(&format!("{fp:032x}-2000.png")),
+            Some((fp, 2000))
+        );
+    }
 }

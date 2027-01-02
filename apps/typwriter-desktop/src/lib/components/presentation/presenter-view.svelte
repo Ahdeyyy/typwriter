@@ -13,10 +13,12 @@
   import { Button } from "#lib/components/ui/button/index.ts";
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { preview } from "#lib/stores/preview.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { previewController } from "#lib/components/sidebar/preview-controller.svelte.ts";
   import { buildPreviewUrl } from "#lib/preview-url.ts";
   import { matchesCommand } from "#lib/keybindings/index.ts";
   import WindowControls from "#lib/components/titlebar/window-controls.svelte";
+  import PresentationStage from "#lib/components/presentation/presentation-stage.svelte";
   import { platform } from "#lib/stores/platform.svelte.ts";
 
   type Props = {
@@ -68,9 +70,23 @@
 
   const currentPageIndex = $derived(ctrl.visiblePage);
   const totalPages = $derived(preview.totalPages);
+  const currentSlideEntry = $derived(extensions.slideEntry(currentPageIndex));
+  const currentNotes = $derived(currentSlideEntry?.notes ?? null);
+  const planWarnings = $derived(extensions.presentationPlan?.warnings ?? []);
+  const currentTotalSteps = $derived(currentSlideEntry?.steps ?? 0);
+  const currentStep = $derived(extensions.slideStep);
+  const hasNextStep = $derived(currentTotalSteps > 0 && currentStep < currentTotalSteps);
   const hasNextSlide = $derived(currentPageIndex + 1 < totalPages);
+  const canAdvance = $derived(hasNextStep || hasNextSlide);
+  const canGoBack = $derived(currentStep > 0 || currentPageIndex > 0);
   const currentFingerprint = $derived(preview.pages[currentPageIndex] ?? null);
   const nextFingerprint = $derived(hasNextSlide ? (preview.pages[currentPageIndex + 1] ?? null) : null);
+
+  $effect(() => {
+    void preview.lastCompileRevision;
+    void extensions.hasPresentationHook;
+    void extensions.refreshPresentationPlan();
+  });
 
   const slideAspectRatio = $derived.by(() => {
     if (ctrl.lastDims && ctrl.lastDims.h > 0 && ctrl.lastDims.w > 0) {
@@ -339,18 +355,31 @@
           <span class="rounded bg-neutral-800 px-2 py-0.5 font-mono text-xs font-medium text-neutral-200">
             {currentPageIndex + 1} / {totalPages || 1}
           </span>
+          {#if currentTotalSteps > 0}
+            <span class="rounded bg-primary/20 px-2 py-0.5 font-mono text-xs font-medium text-primary">
+              Step {currentStep} / {currentTotalSteps}
+            </span>
+          {/if}
+          {#if currentSlideEntry?.transition_hint}
+            <span class="rounded border border-neutral-700 bg-neutral-800/80 px-2 py-0.5 font-mono text-[0.6875rem] text-neutral-300">
+              {currentSlideEntry.transition_hint}
+            </span>
+          {/if}
         </div>
       </div>
 
       <!-- Slide Viewport -->
       <div class="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-neutral-800/80 bg-black/60 p-2">
         {#if currentFingerprint}
-          <img
-            src={buildPreviewUrl(currentFingerprint)}
-            alt="Current Slide {currentPageIndex + 1}"
-            class="max-h-full max-w-full rounded shadow-2xl object-contain"
-            draggable="false"
-          />
+          <div class="flex h-full w-full items-center justify-center overflow-hidden rounded shadow-2xl">
+            <PresentationStage
+              pageIndex={currentPageIndex}
+              fingerprint={currentFingerprint}
+              pointerHidden={false}
+              managePlan={false}
+              onPointerActivity={() => {}}
+            />
+          </div>
         {:else}
           <div class="flex flex-col items-center justify-center text-neutral-500">
             <span class="size-6 animate-spin rounded-full border-2 border-neutral-600 border-t-transparent mb-2"></span>
@@ -389,7 +418,7 @@
             variant="outline"
             size="sm"
             class="h-9 gap-1.5 border-neutral-700 bg-neutral-800 text-neutral-200 hover:bg-neutral-700 disabled:opacity-40"
-            disabled={currentPageIndex === 0}
+            disabled={!canGoBack}
             onclick={prevSlide}
           >
             <HugeiconsIcon icon={ArrowLeft01Icon} class="size-4" />
@@ -400,10 +429,10 @@
             variant="default"
             size="sm"
             class="h-9 gap-1.5 font-medium disabled:opacity-40"
-            disabled={!hasNextSlide}
+            disabled={!canAdvance}
             onclick={nextSlide}
           >
-            <span>Next</span>
+            <span>{hasNextStep ? "Next Step" : "Next"}</span>
             <HugeiconsIcon icon={ArrowRight01Icon} class="size-4" />
           </Button>
         </div>
@@ -460,39 +489,70 @@
       </div>
     </section>
 
-    <!-- Right: Next Slide Preview -->
-    <section class="flex flex-[2] min-w-0 flex-col rounded-xl border border-neutral-800 bg-neutral-900/50 p-4 shadow-xl">
-      <div class="mb-3 flex items-center justify-between">
-        <span class="text-xs font-semibold tracking-wider text-neutral-400 uppercase">Next Slide</span>
-        {#if hasNextSlide}
-          <span class="rounded bg-neutral-800 px-2 py-0.5 font-mono text-xs font-medium text-neutral-400">
-            Slide {currentPageIndex + 2}
-          </span>
-        {/if}
-      </div>
+    <!-- Right: Next Slide Preview + Speaker Notes -->
+    <div class="flex flex-[2] min-w-0 flex-col gap-4">
+      <section class="flex min-h-0 flex-1 flex-col rounded-xl border border-neutral-800 bg-neutral-900/50 p-4 shadow-xl">
+        <div class="mb-3 flex items-center justify-between">
+          <span class="text-xs font-semibold tracking-wider text-neutral-400 uppercase">Next Slide</span>
+          {#if hasNextSlide}
+            <span class="rounded bg-neutral-800 px-2 py-0.5 font-mono text-xs font-medium text-neutral-400">
+              Slide {currentPageIndex + 2}
+            </span>
+          {/if}
+        </div>
 
-      <div class="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-neutral-800/80 bg-black/40 p-2">
-        {#if hasNextSlide && nextFingerprint}
-          <img
-            src={buildPreviewUrl(nextFingerprint)}
-            alt="Next Slide {currentPageIndex + 2}"
-            class="max-h-full max-w-full rounded opacity-90 shadow-md object-contain"
-            draggable="false"
-          />
-        {:else if hasNextSlide}
-          <div class="flex flex-col items-center justify-center text-neutral-500">
-            <span class="size-5 animate-spin rounded-full border-2 border-neutral-600 border-t-transparent mb-2"></span>
-            <span class="text-xs">Preparing next slide…</span>
-          </div>
-        {:else}
-          <div class="flex flex-col items-center justify-center text-neutral-500 p-6 text-center">
-            <HugeiconsIcon icon={PresentationBarChart01Icon} class="size-8 mb-2 opacity-50" />
-            <p class="text-sm font-medium text-neutral-300">End of Presentation</p>
-            <p class="text-xs text-neutral-500 mt-1">This is the final slide of your document.</p>
-          </div>
-        {/if}
-      </div>
-    </section>
+        <div class="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-neutral-800/80 bg-black/40 p-2">
+          {#if hasNextSlide && nextFingerprint}
+            <img
+              src={buildPreviewUrl(nextFingerprint, preview.effectiveRenderer)}
+              alt="Next Slide {currentPageIndex + 2}"
+              class="max-h-full max-w-full rounded opacity-90 shadow-md object-contain"
+              draggable="false"
+            />
+          {:else if hasNextSlide}
+            <div class="flex flex-col items-center justify-center text-neutral-500">
+              <span class="size-5 animate-spin rounded-full border-2 border-neutral-600 border-t-transparent mb-2"></span>
+              <span class="text-xs">Preparing next slide…</span>
+            </div>
+          {:else}
+            <div class="flex flex-col items-center justify-center text-neutral-500 p-6 text-center">
+              <HugeiconsIcon icon={PresentationBarChart01Icon} class="size-8 mb-2 opacity-50" />
+              <p class="text-sm font-medium text-neutral-300">End of Presentation</p>
+              <p class="text-xs text-neutral-500 mt-1">This is the final slide of your document.</p>
+            </div>
+          {/if}
+        </div>
+      </section>
+
+      <section class="flex min-h-0 flex-1 flex-col rounded-xl border border-neutral-800 bg-neutral-900/50 p-4 shadow-xl">
+        <div class="mb-2 flex items-center justify-between">
+          <span class="text-xs font-semibold tracking-wider text-neutral-400 uppercase">Speaker Notes</span>
+          <span class="font-mono text-[0.625rem] text-neutral-500">
+            {preview.effectiveRenderer.toUpperCase()}
+          </span>
+        </div>
+
+        <div class="min-h-0 flex-1 overflow-y-auto rounded-lg border border-neutral-800/80 bg-neutral-950/60 p-3 text-sm leading-relaxed text-neutral-200 whitespace-pre-wrap">
+          {#if currentNotes}
+            {currentNotes}
+          {:else}
+            <p class="text-xs text-neutral-500">
+              No speaker notes on this slide. Add
+              <code class="rounded bg-neutral-800 px-1 py-0.5 font-mono text-[0.6875rem] text-neutral-300">#speaker-note[...]</code>
+              (run <span class="text-neutral-300">PowerTyp: Insert helper functions</span> from the Command Palette).
+            </p>
+          {/if}
+          {#if planWarnings.length > 0}
+            <div class="mt-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[0.6875rem] text-amber-300">
+              <p class="font-medium">PowerTyp hints</p>
+              {#each planWarnings as warning, i (i)}
+                <p class="mt-1 opacity-90">{warning}</p>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      </section>
+    </div>
   </div>
 
   <!-- ── Bottom Slide Filmstrip ───────────────────────────────────────────── -->
@@ -521,8 +581,10 @@
         >
           {#if fp}
             <img
-              src={buildPreviewUrl(fp)}
+              src={buildPreviewUrl(fp, preview.effectiveRenderer)}
               alt="Slide {idx + 1}"
+              loading="lazy"
+              decoding="async"
               class="h-full w-full object-contain block pointer-events-none"
               draggable="false"
             />
@@ -586,8 +648,10 @@
         >
           {#if fp}
             <img
-              src={buildPreviewUrl(fp)}
+              src={buildPreviewUrl(fp, preview.effectiveRenderer)}
               alt="Slide {idx + 1}"
+              loading="lazy"
+              decoding="async"
               class="h-full w-full object-contain block pointer-events-none"
               draggable="false"
             />

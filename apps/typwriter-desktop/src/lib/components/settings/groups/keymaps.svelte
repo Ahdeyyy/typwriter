@@ -151,9 +151,11 @@
 
         <div class="overflow-hidden rounded-md border border-border">
           {#each section.commands as command (command.id)}
-            {@const keys = keysFor(command.id)}
-            {@const conflicts = keys.flatMap((chord) =>
-              conflictsFor(command.id, chord).map((other) => ({ chord, other })),
+            {const keys = $derived(keysFor(command.id))}
+            {const conflicts = $derived(
+              keys.flatMap((chord) =>
+                conflictsFor(command.id, chord).map((other) => ({ chord, other })),
+              ),
             )}
             <div
               class="flex items-start justify-between gap-4 px-4 py-2.5 not-first:border-t not-first:border-border"
@@ -163,7 +165,7 @@
                 {#if command.description}
                   <p class="text-xs text-muted-foreground">{command.description}</p>
                 {/if}
-                {#each conflicts as conflict (conflict.chord + conflict.other.id)}
+                {#each conflicts as conflict (`${conflict.chord}:${conflict.other.id}`)}
                   <p class="flex items-center gap-1 text-xs text-destructive">
                     <HugeiconsIcon icon={Alert02Icon} class="size-3.5 shrink-0" />
                     Also bound to "{conflict.other.label}"

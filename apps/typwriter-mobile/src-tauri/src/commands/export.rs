@@ -52,6 +52,7 @@ pub struct ExportShareOptions {
     pub standard: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
+    pub include_date: Option<bool>,
     pub pretty: Option<bool>,
     pub package_mode: Option<String>,
 }
@@ -219,22 +220,30 @@ fn parse_to_page_ranges(
 
 // ─── Rendering Core ──────────────────────────────────────────────────────────
 
+fn require_doc(state: &CompileState) -> Result<Arc<typst_layout::PagedDocument>, String> {
+    state
+        .doc()
+        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())
+}
+
 fn render_pdf_bytes(
     state: &CompileState,
     options: &PdfExportOptions,
 ) -> Result<Vec<u8>, String> {
-    let orig_doc = state
-        .document
-        .lock()
-        .as_ref()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?
-        .clone();
+    let orig_doc = require_doc(state)?;
 
-    let mut doc = (*orig_doc).clone();
+    let has_title = options
+        .title
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_author = options
+        .author
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty());
 
     let page_ranges = if let Some(range_str) = &options.page_range {
         if !range_str.trim().is_empty() {
-            let ranges = parse_to_page_ranges(range_str, doc.pages().len())?;
+            let ranges = parse_to_page_ranges(range_str, orig_doc.pages().len())?;
             Some(typst_library::layout::PageRanges::new(ranges))
         } else {
             None
@@ -243,16 +252,19 @@ fn render_pdf_bytes(
         None
     };
 
-    if let Some(title) = &options.title {
-        if !title.trim().is_empty() {
-            doc.info_mut().title = Some(title.trim().into());
+    let owned_doc = if has_title || has_author {
+        let mut cloned = (*orig_doc).clone();
+        if let Some(title) = options.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            cloned.info_mut().title = Some(title.into());
         }
-    }
-    if let Some(author) = &options.author {
-        if !author.trim().is_empty() {
-            doc.info_mut().author = vec![author.trim().into()];
+        if let Some(author) = options.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            cloned.info_mut().author = vec![author.into()];
         }
-    }
+        Some(cloned)
+    } else {
+        None
+    };
+    let doc: &typst_layout::PagedDocument = owned_doc.as_ref().unwrap_or(&*orig_doc);
 
     let standards = match &options.standard {
         Some(s) if !s.trim().is_empty() => parse_pdf_standard(s)?,
@@ -261,7 +273,7 @@ fn render_pdf_bytes(
 
     let timestamp = if options.include_date.unwrap_or(false) {
         use chrono::{Datelike, Timelike};
-        let now = chrono::Local::now();
+        let now = chrono::Utc::now();
         typst::foundations::Datetime::from_ymd_hms(
             now.year(),
             now.month() as u8,
@@ -285,7 +297,7 @@ fn render_pdf_bytes(
         pretty: false,
     };
 
-    typst_pdf::pdf(&doc, &pdf_options).map_err(|diags| {
+    typst_pdf::pdf(doc, &pdf_options).map_err(|diags| {
         diags
             .iter()
             .map(|d| d.message.to_string())
@@ -300,12 +312,7 @@ fn render_png_pages(
     scale: f32,
     prefix: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let doc = state
-        .document
-        .lock()
-        .as_ref()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?
-        .clone();
+    let doc = require_doc(state)?;
 
     let total = doc.pages().len();
     if total == 0 {
@@ -317,18 +324,39 @@ fn render_png_pages(
         _ => (0..total).collect(),
     };
 
-    let mut pages = Vec::with_capacity(indices.len());
-    for &i in &indices {
-        let page = &doc.pages()[i];
-        let bytes = render_page(page, scale)?;
-        let name = if indices.len() == 1 && total == 1 {
-            format!("{prefix}.png")
-        } else {
-            format!("{prefix}-{}.png", i + 1)
-        };
-        pages.push((name, bytes));
+    let doc_pages = doc.pages();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    if indices.len() < 4 || workers <= 1 {
+        let mut pages = Vec::with_capacity(indices.len());
+        for &i in &indices {
+            let bytes = render_page(&doc_pages[i], scale)?;
+            let name = if indices.len() == 1 && total == 1 {
+                format!("{prefix}.png")
+            } else {
+                format!("{prefix}-{}.png", i + 1)
+            };
+            pages.push((name, bytes));
+        }
+        return Ok(pages);
     }
-    Ok(pages)
+
+    let chunk_size = indices.len().div_ceil(workers);
+    let mut results: Vec<Result<(String, Vec<u8>), String>> =
+        (0..indices.len()).map(|_| Err(String::new())).collect();
+    std::thread::scope(|scope| {
+        for (idx_chunk, out_chunk) in indices.chunks(chunk_size).zip(results.chunks_mut(chunk_size))
+        {
+            scope.spawn(move || {
+                for (&i, slot) in idx_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *slot = render_page(&doc_pages[i], scale)
+                        .map(|bytes| (format!("{prefix}-{}.png", i + 1), bytes));
+                }
+            });
+        }
+    });
+    results.into_iter().collect()
 }
 
 fn render_svg_pages(
@@ -336,12 +364,7 @@ fn render_svg_pages(
     page_range: Option<&str>,
     prefix: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let doc = state
-        .document
-        .lock()
-        .as_ref()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?
-        .clone();
+    let doc = require_doc(state)?;
 
     let total = doc.pages().len();
     if total == 0 {
@@ -353,26 +376,61 @@ fn render_svg_pages(
         _ => (0..total).collect(),
     };
 
+    let doc_pages = doc.pages();
     let svg_opts = typst_svg::SvgOptions::default();
-    let mut pages = Vec::with_capacity(indices.len());
-    for &i in &indices {
-        let page = &doc.pages()[i];
-        let svg = typst_svg::svg(page, &svg_opts);
-        let name = if indices.len() == 1 && total == 1 {
-            format!("{prefix}.svg")
-        } else {
-            format!("{prefix}-{}.svg", i + 1)
-        };
-        pages.push((name, svg.into_bytes()));
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    if indices.len() < 4 || workers <= 1 {
+        let mut pages = Vec::with_capacity(indices.len());
+        for &i in &indices {
+            let svg = typst_svg::svg(&doc_pages[i], &svg_opts);
+            let name = if indices.len() == 1 && total == 1 {
+                format!("{prefix}.svg")
+            } else {
+                format!("{prefix}-{}.svg", i + 1)
+            };
+            pages.push((name, svg.into_bytes()));
+        }
+        return Ok(pages);
     }
+
+    let chunk_size = indices.len().div_ceil(workers);
+    let mut pages: Vec<(String, Vec<u8>)> = (0..indices.len())
+        .map(|_| (String::new(), Vec::new()))
+        .collect();
+    std::thread::scope(|scope| {
+        for (idx_chunk, out_chunk) in indices.chunks(chunk_size).zip(pages.chunks_mut(chunk_size)) {
+            scope.spawn(move || {
+                let opts = typst_svg::SvgOptions::default();
+                for (&i, slot) in idx_chunk.iter().zip(out_chunk.iter_mut()) {
+                    let svg = typst_svg::svg(&doc_pages[i], &opts);
+                    *slot = (format!("{prefix}-{}.svg", i + 1), svg.into_bytes());
+                }
+            });
+        }
+    });
     Ok(pages)
 }
 
-fn render_html_bytes(world: &MobileWorld, pretty: bool) -> Result<Vec<u8>, String> {
+fn render_html_bytes(
+    app: &AppHandle,
+    workspace: &crate::workspace::WorkspaceState,
+    world: &MobileWorld,
+    compile: &CompileState,
+    pretty: bool,
+) -> Result<Vec<u8>, String> {
+    let _gate = world.session_gate.read();
+    let _compile_guard = compile.compile_lock.lock();
     if !world.has_main() {
         return Err("No main file set".to_string());
     }
+    let _ = crate::document::refresh(app, workspace);
+    world.revalidate();
     let _ = world.wait_for_fonts(std::time::Duration::from_secs(10));
+    if world.session_change_pending() {
+        return Err("Export cancelled because the workspace changed".to_string());
+    }
 
     let warned = typst::compile::<typst_html::HtmlDocument>(world);
     let doc = warned.output.map_err(|diags| {
@@ -514,13 +572,17 @@ pub async fn export_svg(
 #[tauri::command]
 pub async fn export_html(
     app: AppHandle,
+    workspace: State<'_, Arc<crate::workspace::WorkspaceState>>,
     world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     config: HtmlExportOptions,
 ) -> Result<String, String> {
+    let workspace = workspace.inner().clone();
     let world = world.inner().clone();
+    let compile = compile.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let t = Instant::now();
-        let bytes = render_html_bytes(&world, config.pretty.unwrap_or(false))?;
+        let bytes = render_html_bytes(&app, &workspace, &world, &compile, config.pretty.unwrap_or(false))?;
         let suggested = format!("{}.html", main_stem(&world));
         save_single_file(&app, &suggested, "text/html", &bytes, "HTML document", "html")?;
         info!("export_html: ok {suggested} ({:.1}ms)", t.elapsed().as_secs_f64() * 1000.0);
@@ -535,14 +597,16 @@ pub async fn export_html(
 #[tauri::command]
 pub async fn export_for_share(
     app: AppHandle,
+    workspace: State<'_, Arc<crate::workspace::WorkspaceState>>,
     world: State<'_, Arc<MobileWorld>>,
     compile: State<'_, Arc<CompileState>>,
     config: ExportShareOptions,
 ) -> Result<ExportShareResult, String> {
+    let workspace = workspace.inner().clone();
     let world = world.inner().clone();
     let compile = compile.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let res = write_share_cache(&app, &world, &compile, config)?;
+        let res = write_share_cache(&app, &workspace, &world, &compile, config)?;
         share_cached_file(&app, &res)?;
         Ok(res)
     })
@@ -598,6 +662,7 @@ fn share_cached_file(app: &AppHandle, res: &ExportShareResult) -> Result<(), Str
 /// Render an export into `<app cache>/export` for sharing.
 fn write_share_cache(
     app: &AppHandle,
+    workspace: &crate::workspace::WorkspaceState,
     world: &MobileWorld,
     compile: &CompileState,
     config: ExportShareOptions,
@@ -659,7 +724,7 @@ fn write_share_cache(
             }
         }
         "html" => {
-            let bytes = render_html_bytes(world, config.pretty.unwrap_or(false))?;
+            let bytes = render_html_bytes(app, workspace, world, compile, config.pretty.unwrap_or(false))?;
             let file_name = format!("{stem}.html");
             let path = cache_dir.join(&file_name);
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
@@ -676,7 +741,7 @@ fn write_share_cache(
                 standard: config.standard,
                 title: config.title,
                 author: config.author,
-                include_date: None,
+                include_date: config.include_date,
             };
             let bytes = render_pdf_bytes(compile, &pdf_opts)?;
             let file_name = format!("{stem}.pdf");
@@ -803,9 +868,11 @@ pub async fn export_pdf_to_uri(
 #[tauri::command]
 pub async fn export_pdf_to_cache_file(
     app: AppHandle,
+    workspace: State<'_, Arc<crate::workspace::WorkspaceState>>,
     world: State<'_, Arc<MobileWorld>>,
     compile: State<'_, Arc<CompileState>>,
 ) -> Result<String, String> {
+    let workspace = workspace.inner().clone();
     let world = world.inner().clone();
     let compile = compile.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -816,10 +883,11 @@ pub async fn export_pdf_to_cache_file(
             standard: None,
             title: None,
             author: None,
+            include_date: None,
             pretty: None,
             package_mode: None,
         };
-        write_share_cache(&app, &world, &compile, config).map(|res| res.file_path)
+        write_share_cache(&app, &workspace, &world, &compile, config).map(|res| res.file_path)
     })
     .await
     .map_err(|e| format!("export task panicked: {e}"))?

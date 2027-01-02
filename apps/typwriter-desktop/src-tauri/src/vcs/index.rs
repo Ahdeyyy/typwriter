@@ -112,9 +112,17 @@ impl TreeIndex {
 
     /// Drop entries for files the walk no longer saw, so the index can't grow
     /// without bound across renames and deletions.
+    #[allow(dead_code)]
     pub fn retain_seen(&mut self, seen: &HashSet<String>) {
+        self.retain_matching(|rel| seen.contains(rel));
+    }
+
+    /// Zero-allocation variant of [`Self::retain_seen`] that checks against an
+    /// existing map (such as the `BTreeMap` produced by `build_tree`) without
+    /// cloning every workspace path into a temporary `HashSet`.
+    pub fn retain_matching(&mut self, mut keep: impl FnMut(&str) -> bool) {
         let before = self.entries.len();
-        self.entries.retain(|rel, _| seen.contains(rel));
+        self.entries.retain(|rel, _| keep(rel));
         if self.entries.len() != before {
             self.dirty = true;
         }

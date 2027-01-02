@@ -351,7 +351,7 @@
 <Drawer.Root open={actionTarget !== null} onOpenChange={(o) => { if (!o) actionTarget = null; }}>
   <Drawer.Content>
     {#if actionTarget}
-      {@const target = actionTarget}
+      {const target = $derived(actionTarget)}
       <div class="px-4 pb-2 pt-1">
         <Drawer.Title class="truncate text-base font-semibold">{target.name}</Drawer.Title>
         <Drawer.Description class="text-muted-foreground truncate text-xs">
@@ -404,8 +404,8 @@
     >
       {#if recentOthers.length > 0}
         <div class="bg-muted/40 divide-border/60 divide-y overflow-hidden rounded-xl">
-          {#each recentOthers as meta (meta.path)}
-            {@const location = pathDisplay.location(meta.path)}
+          {#each recentOthers as meta (meta.id)}
+            {const location = $derived(pathDisplay.location(meta.path))}
             <button
               type="button"
               class="flex min-h-16 w-full items-center gap-4 px-4 py-2.5 text-left"

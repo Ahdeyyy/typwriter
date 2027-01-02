@@ -14,6 +14,7 @@
   // anchor instead of moving the caret, so a selection is built the same way it
   // is navigated. Nothing here is obscured by the hand doing it.
 
+  import { onDestroy } from "svelte";
   import {
     ArrowLeft01Icon,
     ArrowRight01Icon,
@@ -88,6 +89,10 @@
     if (holdTimer) clearTimeout(holdTimer);
     holdTimer = null;
   }
+
+  onDestroy(() => {
+    stopHold();
+  });
 
   // ── Grip scrubbing ────────────────────────────────────────────────────────
   // Distance per step. Roughly a fingertip's width, so a deliberate nudge moves
@@ -230,7 +235,7 @@
   </button>
 {/snippet}
 
-<div class="no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto" style="touch-action: pan-x;">
+<div class="no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto" style="touch-action: pan-x;" data-no-ripple>
   <!-- Extend toggle: the same controls, building a selection instead of moving. -->
   <button
     class="active:bg-foreground/10 aria-pressed:bg-primary aria-pressed:text-primary-foreground flex h-9 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium"

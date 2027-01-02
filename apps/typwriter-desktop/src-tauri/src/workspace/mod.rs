@@ -26,8 +26,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::{
-    compiler::{render_page, CompileReason, PreviewPipeline},
-    vcs::{CommitTrigger, VcsState, WorkingTreeFs},
+    compiler::{
+        fingerprint_page, open_disk_cache, render_page, CompileReason, PageFingerprint,
+        PreviewPipeline,
+    },
+    vcs::{VcsState, WorkingTreeFs},
     world::{local_file_id, EditorWorld},
 };
 use path::{ExternalPath, WorkspacePath};
@@ -87,6 +90,7 @@ pub struct WorkspaceState {
     /// Keeps the watcher alive for the process lifetime.
     _watcher: Mutex<Option<RecommendedWatcher>>,
     last_thumbnail_at: Mutex<Option<Instant>>,
+    last_thumbnail_fp: Mutex<Option<PageFingerprint>>,
     world: Arc<EditorWorld>,
     pipeline: Arc<PreviewPipeline>,
     /// Local-only version history. Bound to the current workspace via
@@ -112,6 +116,7 @@ impl WorkspaceState {
             zoom: Mutex::new(1.0),
             _watcher: Mutex::new(None),
             last_thumbnail_at: Mutex::new(None),
+            last_thumbnail_fp: Mutex::new(None),
             world,
             pipeline,
             vcs,
@@ -150,94 +155,99 @@ impl WorkspaceState {
             return Err(e);
         }
 
-        let _session = self.world.lock_session_for_change();
-        *self.document_path.write() = None;
-
-        // Stop any previous watcher.
-        *self._watcher.lock() = None;
-        *self.last_thumbnail_at.lock() = None;
-
-        // Update the EditorWorld root and flush all in-memory caches. The
-        // on-disk preview cache is rebound to the new workspace below — its
-        // contents survive across opens (per workspace), so re-opening shows
-        // the existing preview without recompiling.
-        self.world.set_root(path.clone());
-        self.pipeline.invalidate_cache();
-        self.pipeline.attach_disk_cache(&path);
-        // Page-diff thumbnails were rendered from the *previous* workspace's
-        // object store; nothing about them survives the move.
-        if let Some(engine) = self
-            .app_handle
-            .try_state::<std::sync::Arc<crate::compiler::PageDiffEngine>>()
-        {
-            engine.invalidate();
-        }
-
-        // Kick the (lazy) font search off now so the system scan overlaps the
-        // rest of the open path — watcher start, cache attach, frontend
-        // round-trips — and is usually finished by the time the first compile
-        // needs it. Idempotent, so the compile worker calling it again is free.
+        // Kick off font loading as early as possible (idempotent).
         self.world.ensure_fonts_loading();
 
-        // Bind the version-history system to this workspace. The initial
-        // restore-point seed walks the whole tree reading and hashing every
-        // file — seconds on a large workspace — so only the cheap root
-        // binding happens here and the snapshot is seeded on its own thread.
-        // Commits are mutex-serialized inside `VcsState`, so a save or
-        // compile commit landing before the seed finishes is safe.
-        self.vcs.bind_root(&path);
-        self.vcs.spawn_initial_snapshot(&path);
+        // Prepare disk I/O BEFORE taking the exclusive `session_gate.write()`
+        // lock: scanning the preview cache directory (up to 500 PNGs), parsing
+        // `preview-manifest.json` (once!), and reading the persisted main file
+        // do not mutate active session state.
+        let (prepared_disk_cache, cached_manifest) = open_disk_cache(&path);
+        let persisted_main = store::get_workspace_main_file(&self.app_handle, &path)
+            .map(PathBuf::from)
+            .filter(|p| p.exists());
 
-        // Start a new watcher for the new root.
-        let new_watcher = watcher::start_watcher(
-            path.clone(),
-            self.world.clone(),
-            self.pipeline.clone(),
-            self.app_handle.clone(),
-            self.self_writes.clone(),
-        )
-        .map_err(|e| {
-            error!("WorkspaceState::open_folder: watcher start failed err=\"{e}\" path={path:?}");
-            e.to_string()
-        })?;
+        // Pre-validate persisted main file (if any) outside the session lock.
+        let resolved_main: Option<(PathBuf, String, typst::syntax::FileId)> =
+            persisted_main.and_then(|main_path| {
+                let checked = WorkspacePath::from_absolute_inside(&path, main_path)
+                    .ok()?
+                    .into_path_buf();
+                let rel = checked.strip_prefix(&path).ok()?;
+                let id = local_file_id(rel)?;
+                let rel_str = rel.to_str()?.replace('\\', "/");
+                Some((checked, rel_str, id))
+            });
 
-        *self._watcher.lock() = Some(new_watcher);
-        *self.root.write() = Some(path.clone());
-        *self.main_file.write() = None;
+        let restored_main: Option<String>;
+        {
+            let _session = self.world.lock_session_for_change();
+            *self.document_path.write() = None;
 
-        // ── Persistence ────────────────────────────────────────────────
-        // 1. Add to the recent-workspaces list.
-        store::add_recent_workspace(&self.app_handle, &path);
+            // Stop any previous watcher.
+            *self._watcher.lock() = None;
+            *self.last_thumbnail_at.lock() = None;
+            *self.last_thumbnail_fp.lock() = None;
 
-        // 2. Ensure the .typwriter metadata directory exists.
-        let _ = store::ensure_typwriter_dir(&path);
+            // Update the EditorWorld root and flush all in-memory caches.
+            self.world.set_root(path.clone());
+            self.pipeline.invalidate_cache();
+            self.pipeline
+                .attach_prepared_disk_cache(&path, prepared_disk_cache);
 
-        // 3. Restore the previously-set main file (if it still exists).
-        let mut restored_main: Option<String> = None;
-        if let Some(main) = store::get_workspace_main_file(&self.app_handle, &path) {
-            let main_path = PathBuf::from(&main);
-            if main_path.exists() {
-                info!("WorkspaceState::open_folder: restoring main file main={main:?}");
-                let _ = self.set_main_file(main_path.clone());
-                // Compute the workspace-relative path for the frontend (forward slashes).
-                restored_main = main_path
-                    .strip_prefix(&path)
-                    .ok()
-                    .and_then(|r| r.to_str())
-                    .map(|s| s.replace('\\', "/"));
-                // Paint the previously-rendered preview from disk straight away,
-                // so the user sees pages while fonts load and the document
-                // recompiles in the background. The compile below reconciles.
-                if let Some(rel) = &restored_main {
-                    self.pipeline.restore_preview(rel);
-                }
-                self.pipeline.request_compile(CompileReason::MainFile);
-            } else {
-                warn!(
-                    "WorkspaceState::open_folder: persisted main file no longer exists main={main:?}"
+            if let Some(engine) = self
+                .app_handle
+                .try_state::<std::sync::Arc<crate::compiler::PageDiffEngine>>()
+            {
+                engine.invalidate();
+            }
+
+            // Bind VCS root cheaply; the initial walk runs on its own thread
+            // after the session lock is released.
+            self.vcs.bind_root(&path);
+
+            // Start a new watcher for the new root.
+            let new_watcher = watcher::start_watcher(
+                path.clone(),
+                self.world.clone(),
+                self.pipeline.clone(),
+                self.app_handle.clone(),
+                self.self_writes.clone(),
+            )
+            .map_err(|e| {
+                error!(
+                    "WorkspaceState::open_folder: watcher start failed err=\"{e}\" path={path:?}"
                 );
+                e.to_string()
+            })?;
+
+            *self._watcher.lock() = Some(new_watcher);
+            *self.root.write() = Some(path.clone());
+
+            if let Some((main_abs, rel_str, id)) = resolved_main {
+                info!("WorkspaceState::open_folder: restoring main file main={main_abs:?}");
+                self.world.set_main(id);
+                *self.main_file.write() = Some(main_abs);
+                restored_main = Some(rel_str);
+            } else {
+                *self.main_file.write() = None;
+                restored_main = None;
             }
         }
+
+        // Everything below runs AFTER releasing `session_gate.write()` so
+        // concurrent frontend IPC (`read_file`, `get_file_tree`, etc.) and the
+        // compile worker can proceed immediately.
+        self.vcs.spawn_initial_snapshot(&path);
+
+        if let Some(rel) = &restored_main {
+            self.pipeline
+                .restore_preview_with_manifest(rel, cached_manifest);
+            self.pipeline.request_compile(CompileReason::MainFile);
+        }
+
+        store::add_recent_workspace(&self.app_handle, &path);
+        let _ = store::ensure_typwriter_dir(&path);
 
         info!(
             "WorkspaceState::open_folder: ok restored_main={restored_main:?} ({:.1}ms)",
@@ -253,11 +263,17 @@ impl WorkspaceState {
         path: PathBuf,
         root: Option<PathBuf>,
     ) -> Result<document::DocumentSession, String> {
+        // Validate & read the document ONCE (previously `resolve_document` ran
+        // twice, reading and UTF-8 validating the entire file from disk twice).
         let (path, default_root) = document::resolve_document(&path, None)?;
         let remembered = store::document_root(&self.app_handle, &path)
             .filter(|r| r.is_dir() && path.starts_with(r));
-        let chosen_root = root.or(remembered).unwrap_or(default_root);
-        let (path, root) = document::resolve_document(&path, Some(&chosen_root))?;
+        let root = match root.or(remembered) {
+            Some(chosen) if chosen != default_root => {
+                document::validate_document_root(&path, &chosen)?
+            }
+            _ => default_root,
+        };
         let main = path.strip_prefix(&root).map_err(|e| e.to_string())?;
         let main_id = local_file_id(main).ok_or("Invalid document path")?;
         let main_rel = main.to_string_lossy().replace('\\', "/");
@@ -270,30 +286,37 @@ impl WorkspaceState {
             .join(document::document_id(&path));
         let watcher = watcher::DocumentWatcher::prepare(root.clone(), self.app_handle.clone())
             .map_err(|e| format!("Cannot watch document: {e}"))?;
-        let _session = self.world.lock_session_for_change();
-        *self._watcher.lock() = None;
-        self.world.set_root(root.clone());
-        self.pipeline.invalidate_cache();
-        self.pipeline.attach_disk_cache(&cache_root);
-        self.vcs.detach();
-        *self.root.write() = Some(root.clone());
-        *self.document_path.write() = Some(path.clone());
-        *self.main_file.write() = Some(path.clone());
-        *self.last_thumbnail_at.lock() = None;
-        if let Some(engine) = self
-            .app_handle
-            .try_state::<Arc<crate::compiler::PageDiffEngine>>()
+        let (prepared_disk_cache, _) = open_disk_cache(&cache_root);
+
         {
-            engine.invalidate();
+            let _session = self.world.lock_session_for_change();
+            *self._watcher.lock() = None;
+            self.world.set_root(root.clone());
+            self.pipeline.invalidate_cache();
+            self.pipeline
+                .attach_prepared_disk_cache(&cache_root, prepared_disk_cache);
+            self.vcs.detach();
+            *self.root.write() = Some(root.clone());
+            *self.document_path.write() = Some(path.clone());
+            *self.main_file.write() = Some(path.clone());
+            *self.last_thumbnail_at.lock() = None;
+            *self.last_thumbnail_fp.lock() = None;
+            if let Some(engine) = self
+                .app_handle
+                .try_state::<Arc<crate::compiler::PageDiffEngine>>()
+            {
+                engine.invalidate();
+            }
+            self.world.set_document_watcher(watcher.clone());
+            watcher.start(
+                self.world.clone(),
+                self.pipeline.clone(),
+                self.self_writes.clone(),
+            );
+            watcher.record(&path);
+            self.world.set_main(main_id);
         }
-        self.world.set_document_watcher(watcher.clone());
-        watcher.start(
-            self.world.clone(),
-            self.pipeline.clone(),
-            self.self_writes.clone(),
-        );
-        watcher.record(&path);
-        self.world.set_main(main_id);
+
         self.world.ensure_fonts_loading();
         store::remember_document(&self.app_handle, &path, &root);
         // Compilation is requested by the frontend after recovery buffers have
@@ -453,8 +476,47 @@ impl WorkspaceState {
     // ─── Thumbnail ─────────────────────────────────────────────────────────
 
     /// Generate a thumbnail from the first page of the last compiled document
-    /// and write it to `.typwriter/thumbnail.png` in the workspace root.
-    /// Silently does nothing if there is no compiled document or no workspace.
+    /// on a detached background thread so `save_file` and `MainFile` compiles
+    /// never block on PNG rasterization + disk I/O. Skips work completely when
+    /// page 0's fingerprint hasn't changed since the last thumbnail.
+    pub fn spawn_generate_thumbnail(self: &Arc<Self>, page0_fp: Option<PageFingerprint>) {
+        if self.is_standalone() {
+            return;
+        }
+        let Some(root) = self.root.read().clone() else {
+            return;
+        };
+        let Some(doc) = self.pipeline.last_document.lock().clone() else {
+            return;
+        };
+        if doc.pages().is_empty() {
+            return;
+        }
+
+        let ws = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("workspace-thumbnail".into())
+            .spawn(move || {
+                let fp = page0_fp.unwrap_or_else(|| fingerprint_page(&doc.pages()[0]));
+                {
+                    let mut last_fp = ws.last_thumbnail_fp.lock();
+                    if *last_fp == Some(fp) {
+                        return;
+                    }
+                    *last_fp = Some(fp);
+                }
+                match render_page(&doc.pages()[0], 1.0) {
+                    Ok(png) => {
+                        if let Err(e) = store::save_thumbnail(&root, &png) {
+                            warn!("WorkspaceState::generate_thumbnail: save failed err=\"{e}\"");
+                        }
+                    }
+                    Err(e) => error!("WorkspaceState::generate_thumbnail: render failed err=\"{e}\""),
+                }
+            });
+    }
+
+    #[allow(dead_code)]
     pub fn generate_thumbnail(&self) {
         if self.is_standalone() {
             return;
@@ -522,33 +584,40 @@ impl WorkspaceState {
         store::clear_recent_workspaces(&self.app_handle);
     }
 
-    /// Return the recent workspaces list enriched with names and, when requested, thumbnails.
+    /// Return the recent workspaces list enriched with names and, when requested,
+    /// thumbnails (loaded and base64-encoded in parallel so slow/remote paths
+    /// don't serialize the home screen list).
     pub fn get_recent_workspaces(&self, include_thumbnails: bool) -> Vec<RecentWorkspaceEntry> {
+        use rayon::prelude::*;
+
         let paths = store::get_recent_workspaces(&self.app_handle);
 
-        paths
-            .into_iter()
-            .map(|p| {
-                let path_buf = PathBuf::from(&p);
-                let name = path_buf
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| p.clone());
+        let build = |p: String| {
+            let path_buf = PathBuf::from(&p);
+            let name = path_buf
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.clone());
 
-                let thumbnail = if include_thumbnails {
-                    store::read_thumbnail(&path_buf)
-                        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes))
-                } else {
-                    None
-                };
+            let thumbnail = if include_thumbnails {
+                store::read_thumbnail(&path_buf)
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes))
+            } else {
+                None
+            };
 
-                RecentWorkspaceEntry {
-                    path: p,
-                    name,
-                    thumbnail,
-                }
-            })
-            .collect()
+            RecentWorkspaceEntry {
+                path: p,
+                name,
+                thumbnail,
+            }
+        };
+
+        if include_thumbnails && paths.len() > 1 {
+            paths.into_par_iter().map(build).collect()
+        } else {
+            paths.into_iter().map(build).collect()
+        }
     }
 
     // ─── Open tabs persistence ──────────────────────────────────────────────
@@ -712,28 +781,11 @@ impl WorkspaceState {
         Ok(self.vcs.working_tree_fs_for(&root))
     }
 
-    /// Capture a restore point recording a structural file operation so it can
-    /// be undone from the timeline. File operations are user-intentional and
-    /// infrequent, so they always snapshot (no save/compile policy gate) and
-    /// are preserved from retention. The snapshot is taken *after* the
-    /// operation, matching `save_file`: HEAD ends up matching disk, and the
-    /// recoverable prior state lives in the preceding restore point.
-    ///
-    /// Failures are logged and swallowed — versioning must never block file
-    /// management, mirroring the rest of the VCS integration.
+    /// Queue a restore point recording a structural file operation onto the VCS
+    /// background worker so create/delete/rename/move/import never block the
+    /// UI behind a full-workspace walk or an in-flight initial snapshot.
     pub(crate) fn snapshot_file_op(&self, message: &str) {
-        match self.vcs.commit_if_changed(CommitTrigger::FileOp, message) {
-            Ok(Some(id)) => {
-                let short = &id[..id.len().min(8)];
-                info!("WorkspaceState::snapshot_file_op: {short} — {message}");
-            }
-            Ok(None) => {
-                info!("WorkspaceState::snapshot_file_op: no change to snapshot — {message}");
-            }
-            Err(err) => {
-                warn!("WorkspaceState::snapshot_file_op: failed err=\"{err}\" — {message}");
-            }
-        }
+        self.vcs.request_file_op_snapshot(message);
     }
 
     // ─── FS operations ─────────────────────────────────────────────────────
@@ -776,8 +828,7 @@ impl WorkspaceState {
             e
         })?;
         // Empty directories aren't tracked by the content-addressed store, so
-        // this is typically a no-op; kept for uniformity across file ops.
-        self.snapshot_file_op(&format!("Created folder {}", basename(path)));
+        // walking the entire workspace here would always be a pure no-op.
         info!(
             "WorkspaceState::create_folder: ok ({:.1}ms)",
             t.elapsed().as_secs_f64() * 1000.0
@@ -835,9 +886,13 @@ impl WorkspaceState {
             error!("WorkspaceState::rename_file: rename failed src={src_abs:?} dst={dst_abs:?} err=\"{e}\"");
             e
         })?;
-        // Invalidate old id; new id will be cached on next access.
+        // Invalidate both old and destination ids so stale cached entries are
+        // never served after a rename or overwrite.
         if let Some(id) = self.world.path_to_id(&src_abs) {
             self.world.shadow_remove(id);
+            self.world.invalidate_file(id);
+        }
+        if let Some(id) = self.world.path_to_id(&dst_abs) {
             self.world.invalidate_file(id);
         }
         self.update_main_file_path(&src_abs, &dst_abs, false)?;
@@ -863,22 +918,11 @@ impl WorkspaceState {
         let fs = self.working_fs()?;
         info!("WorkspaceState::delete_folder: abs={abs:?}");
 
-        // Invalidate caches for every file inside the directory before removing.
-        // `collect_files_recursive` returns empty for a non-directory, so the
-        // cache walk goes through the accessor too.
-        let files = collect_files_recursive(fs.as_ref(), &abs);
-        info!(
-            "WorkspaceState::delete_folder: invalidating {} cached file(s)",
-            files.len()
-        );
-        self.note_self_write(&abs);
-        for file_path in files {
-            self.note_self_write(&file_path);
-            if let Some(id) = self.world.path_to_id(&file_path) {
-                self.world.shadow_remove(id);
-                self.world.invalidate_file(id);
-            }
-        }
+        // Claim the entire deleted subtree in O(1) and evict any cached
+        // EditorWorld entries under `path` without walking thousands of files
+        // on disk.
+        self.self_writes.note_tree(&abs);
+        self.world.invalidate_dir_rel(&path.replace('\\', "/"));
 
         fs.remove_dir_all(&abs).map_err(|e| {
             error!("WorkspaceState::delete_folder: failed abs={abs:?} err=\"{e}\"");
@@ -917,8 +961,7 @@ impl WorkspaceState {
             sources.len()
         );
 
-        // A readable directory listing confirms `dest` exists and is a folder.
-        if fs.read_dir(&dest).is_err() {
+        if !dest.is_dir() {
             let e = format!("{} is not a directory", dest.display());
             error!("WorkspaceState::import_files: err=\"{e}\"");
             return Err(e);
@@ -926,8 +969,6 @@ impl WorkspaceState {
 
         for src_str in sources {
             let src_path = ExternalPath::new(src_str).map_err(|e| e.to_string())?;
-            // Source files come from a system picker / external location and are
-            // read with std::fs; the destination write goes through the accessor.
             if !src_path.as_path().is_file() {
                 let e = format!("Source is not a file: {}", src_path.as_path().display());
                 error!("WorkspaceState::import_files: err=\"{e}\"");
@@ -948,13 +989,13 @@ impl WorkspaceState {
                 return Err(e);
             }
             self.note_self_write(&dst_path);
-            let bytes = std::fs::read(src_path.as_path()).map_err(|e| {
-                error!("WorkspaceState::import_files: read failed src={src_path:?} err=\"{e}\"");
+            // Stream directly via OS copy instead of buffering large assets
+            // completely in RAM.
+            std::fs::copy(src_path.as_path(), &dst_path).map_err(|e| {
+                error!(
+                    "WorkspaceState::import_files: copy failed src={src_path:?} dst={dst_path:?} err=\"{e}\""
+                );
                 e.to_string()
-            })?;
-            fs.write_file(&dst_path, &bytes).map_err(|e| {
-                error!("WorkspaceState::import_files: write failed dst={dst_path:?} err=\"{e}\"");
-                e
             })?;
             info!(
                 "WorkspaceState::import_files: copied {:?} -> {:?}",
@@ -1102,18 +1143,10 @@ impl WorkspaceState {
         let dst_abs = self.resolve(dst)?;
         let fs = self.working_fs()?;
         info!("WorkspaceState::move_folder: src={src_abs:?} dst={dst_abs:?}");
-        // Claimed before the move, while the source listing still resolves.
-        // Both endpoints of every file inside are claimed: the watcher sees the
-        // move as a rename per path, and either end left unclaimed would put
-        // the whole folder back through the frontend.
-        self.note_self_write(&src_abs);
-        self.note_self_write(&dst_abs);
-        for path in collect_files_recursive(fs.as_ref(), &src_abs) {
-            if let Ok(tail) = path.strip_prefix(&src_abs) {
-                self.note_self_write(&dst_abs.join(tail));
-            }
-            self.note_self_write(&path);
-        }
+        // Claim both source and destination subtrees in O(1) before the rename
+        // instead of recursively walking every file inside.
+        self.self_writes.note_tree(&src_abs);
+        self.self_writes.note_tree(&dst_abs);
         if let Some(parent) = dst_abs.parent() {
             fs.create_dir_all(parent).map_err(|e| {
                 error!("WorkspaceState::move_folder: create_dir_all failed dst_parent={parent:?} err=\"{e}\"");
@@ -1126,6 +1159,10 @@ impl WorkspaceState {
             );
             e
         })?;
+        // Watcher events for both subtrees were suppressed by `note_tree`, so
+        // evict any cached/shadowed world entries under the old and new paths.
+        self.world.invalidate_dir_rel(&src.replace('\\', "/"));
+        self.world.invalidate_dir_rel(&dst.replace('\\', "/"));
         self.update_main_file_path(&src_abs, &dst_abs, true)?;
         let message = if dirname(src) == dirname(dst) {
             format!("Renamed folder {} → {}", basename(src), basename(dst))
@@ -1175,19 +1212,29 @@ impl WorkspaceState {
                 .filter_map(|abs| abs.strip_prefix(&root).ok())
                 .map(|rel| rel.to_string_lossy().replace('\\', "/"))
                 .collect();
+        let mut seen: std::collections::HashSet<String> = paths.iter().cloned().collect();
         for path in buffers.keys() {
-            if path.ends_with(".typ") && !paths.contains(path) {
+            if path.ends_with(".typ") && seen.insert(path.clone()) {
                 paths.push(path.clone());
             }
         }
 
-        let exists = |rel: &str| root.join(rel).exists();
+        // Memoize `exists()` stat syscalls across all files in this pass.
+        let exists_cache: RwLock<HashMap<String, bool>> = RwLock::new(HashMap::new());
+        let exists = |rel: &str| {
+            if let Some(&hit) = exists_cache.read().get(rel) {
+                return hit;
+            }
+            let hit = root.join(rel).exists();
+            exists_cache.write().insert(rel.to_string(), hit);
+            hit
+        };
         let mut updates: Vec<links::FileLinkUpdate> = paths
             .par_iter()
             .filter_map(|path| {
-                let text = match buffers.get(path) {
-                    Some(text) => text.clone(),
-                    None => std::fs::read_to_string(root.join(path)).ok()?,
+                let text: std::borrow::Cow<'_, str> = match buffers.get(path) {
+                    Some(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                    None => std::borrow::Cow::Owned(std::fs::read_to_string(root.join(path)).ok()?),
                 };
                 let edits = links::plan_file(path, &text, &moves, exists);
                 (!edits.is_empty()).then(|| links::FileLinkUpdate {
@@ -1312,16 +1359,14 @@ impl WorkspaceState {
         let fs = self.vcs.working_tree_fs_for(&root);
 
         // Surface an unreadable root as an explicit error instead of silently
-        // returning an empty tree. A silent empty result is indistinguishable
-        // from a genuinely empty workspace, which is how an inaccessible root
-        // ends up looking like a workspace with no files. An empty-but-readable
-        // root is still a valid empty tree and returns Ok(vec![]).
-        fs.read_dir(&root).map_err(|e| {
+        // returning an empty tree, and reuse the root listing instead of
+        // calling `fs.read_dir(&root)` twice.
+        let root_entries = fs.read_dir(&root).map_err(|e| {
             error!("WorkspaceState::get_file_tree: cannot read root={root:?} err=\"{e}\"");
             format!("Cannot read workspace folder {}: {e}", root.display())
         })?;
 
-        Ok(read_dir_recursive(fs.as_ref(), &root, &root))
+        Ok(build_tree_from_entries(&root, root_entries))
     }
 }
 
@@ -1379,8 +1424,66 @@ impl WorkspaceState {
 /// folders. Dot-prefixed names (`.git`, `.typwriter`, `.svelte-kit`) are already
 /// filtered separately; these are the non-dotfile cases.
 const IGNORED_TREE_DIRS: &[&str] = &["node_modules", "target", "dist"];
+const MAX_TREE_DEPTH: usize = 32;
 
-fn read_dir_recursive(fs: &dyn WorkingTreeFs, root: &Path, dir: &Path) -> Vec<FileTreeEntry> {
+fn is_ignored_tree_dir(name: &str) -> bool {
+    IGNORED_TREE_DIRS
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
+fn build_tree_from_entries(
+    root: &Path,
+    entries: Vec<crate::vcs::fs::WorkingEntry>,
+) -> Vec<FileTreeEntry> {
+    use rayon::prelude::*;
+
+    let mut result: Vec<FileTreeEntry> = entries
+        .into_par_iter()
+        .filter_map(|entry| {
+            let name = entry.name;
+            if name.starts_with('.') {
+                return None;
+            }
+            let is_dir = entry.is_dir;
+            if is_dir && is_ignored_tree_dir(&name) {
+                return None;
+            }
+            let rel = entry.path.strip_prefix(root).ok()?;
+            let path_str = rel.to_str()?.to_string();
+            let children = if is_dir {
+                read_dir_recursive(&crate::vcs::fs::LocalWorkingTreeFs, root, &entry.path, 1)
+            } else {
+                vec![]
+            };
+            Some(FileTreeEntry {
+                name,
+                path: path_str,
+                is_dir,
+                children,
+            })
+        })
+        .collect();
+
+    result.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.cmp(&b.name),
+    });
+
+    result
+}
+
+fn read_dir_recursive(
+    fs: &dyn WorkingTreeFs,
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+) -> Vec<FileTreeEntry> {
+    if depth >= MAX_TREE_DEPTH {
+        warn!("read_dir_recursive: depth limit reached dir={dir:?}");
+        return vec![];
+    }
     let entries = match fs.read_dir(dir) {
         Ok(entries) => entries,
         Err(err) => {
@@ -1399,13 +1502,13 @@ fn read_dir_recursive(fs: &dyn WorkingTreeFs, root: &Path, dir: &Path) -> Vec<Fi
             }
             let is_dir = entry.is_dir;
             // Don't surface or descend into generated/dependency directories.
-            if is_dir && IGNORED_TREE_DIRS.contains(&name.as_str()) {
+            if is_dir && is_ignored_tree_dir(&name) {
                 return None;
             }
             let rel = entry.path.strip_prefix(root).ok()?;
             let path_str = rel.to_str()?.to_string();
             let children = if is_dir {
-                read_dir_recursive(fs, root, &entry.path)
+                read_dir_recursive(fs, root, &entry.path, depth + 1)
             } else {
                 vec![]
             };
@@ -1426,28 +1529,6 @@ fn read_dir_recursive(fs: &dyn WorkingTreeFs, root: &Path, dir: &Path) -> Vec<Fi
     });
 
     result
-}
-
-/// Recursively collect all file paths under `dir`, through the
-/// [`WorkingTreeFs`] accessor.
-fn collect_files_recursive(fs: &dyn WorkingTreeFs, dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let entries = match fs.read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            warn!("collect_files_recursive: failed to read dir={dir:?} err=\"{err}\"");
-            return files;
-        }
-    };
-
-    for entry in entries {
-        if entry.is_dir {
-            files.extend(collect_files_recursive(fs, &entry.path));
-        } else {
-            files.push(entry.path);
-        }
-    }
-    files
 }
 
 fn rewrite_path_prefix(path: &Path, src_prefix: &Path, dst_prefix: &Path) -> Option<PathBuf> {

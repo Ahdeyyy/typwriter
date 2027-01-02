@@ -95,7 +95,19 @@
     editor.activeTab?.viewMode === "text" ? extractOutline(editor.activeTab.content) : [],
   );
 
-  const rows = $derived(buildRows(mode, term, { files, commands, outline }));
+  // Read ONLY the active mode's derived source inside `rows` so `$derived`
+  // laziness actually prevents full-document `extractOutline()` parses when
+  // opening Quick Open (files) or Command Palette (commands).
+  const rows = $derived.by(() => {
+    if (!ui.paletteOpen) return [];
+    if (mode === "files") {
+      return buildRows(mode, term, { files, commands: [], outline: [] });
+    }
+    if (mode === "commands") {
+      return buildRows(mode, term, { files: [], commands, outline: [] });
+    }
+    return buildRows(mode, term, { files: [], commands: [], outline });
+  });
 
   /** Group headers, but only in command mode — files and headings are ranked
    *  purely by score, and grouping them would fight the ranking. */
@@ -240,9 +252,9 @@
           </div>
         {:else}
           {#each rows as row, index (index)}
-            {@const enabled = rowEnabled(row)}
-            {@const group = groupOf(row)}
-            {@const newGroup = showGroups && group !== groupOf(rows[index - 1] ?? row)}
+            {const enabled = $derived(rowEnabled(row))}
+            {const group = $derived(groupOf(row))}
+            {const newGroup = $derived(showGroups && group !== groupOf(rows[index - 1] ?? row))}
 
             {#if showGroups && (index === 0 || newGroup)}
               <div
@@ -305,8 +317,12 @@
                     >
                   {/each}
                 </span>
-                {#if row.command.shortcut}
-                  {@const label = shortcutLabel(row.command.shortcut)}
+                {#if row.command.shortcut || row.command.shortcutDisplay}
+                  {const label = $derived(
+                    row.command.shortcut
+                      ? shortcutLabel(row.command.shortcut)
+                      : row.command.shortcutDisplay,
+                  )}
                   {#if label}
                     <kbd
                       class="bg-muted text-muted-foreground ml-auto shrink-0 rounded px-1.5

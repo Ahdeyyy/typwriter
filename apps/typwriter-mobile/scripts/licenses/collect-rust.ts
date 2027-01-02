@@ -38,8 +38,10 @@ export async function crateNotices(pkg: RustPackage) {
         const path = pending.toString("utf8", 0, 100).replace(/\0.*$/, "");
         if (!path) break;
         const name = path.split("/").slice(1).join("/");
-        // Cargo archives sort root metadata and licenses before source trees.
-        if (name.includes("/") && manifest && !/^(licenses?|notices?)\//i.test(name)) {
+        // Cargo archives sort entries in ASCII byte order; only abort early
+        // once we are past both uppercase (`LICENSE`/`NOTICE`/`OFL`) and
+        // lowercase `licenses/`/`notices/` directories (e.g. `src/`, `tests/`).
+        if (name.includes("/") && manifest && name > "o" && !/^(licenses?|notices?)\//i.test(name)) {
           abort.abort();
           const result = { license: manifest.package.license ?? "License file", authors: manifest.package.authors ?? [], files };
           await Bun.write(cached, JSON.stringify(result));
@@ -50,7 +52,13 @@ export async function crateNotices(pkg: RustPackage) {
         if (pending.length < total) break;
         const content = pending.toString("utf8", 512, 512 + size);
         if (name === "Cargo.toml") manifest = Bun.TOML.parse(content) as typeof manifest;
-        if (/^(licen[cs]e|notice|copying|copyright|ofl)([._-]|$)/i.test(name)) files[name] = content;
+        const isRootNotice = /^(licen[cs]e|notice|copying|copyright|ofl)([._-]|$)/i.test(name);
+        const isSubdirNotice =
+          size > 0 &&
+          /^(licenses?|notices?)\//i.test(name) &&
+          !/\/$/.test(name) &&
+          !/\.(rs|c|h|cpp|js|ts|py|sh|toml|json|lock)$/i.test(name);
+        if (isRootNotice || isSubdirNotice) files[name] = content;
         pending = pending.subarray(total);
       }
     }

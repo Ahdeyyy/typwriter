@@ -5,6 +5,7 @@
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { preview } from "#lib/stores/preview.svelte.ts";
   import { onPresentationToggleRequest } from "#lib/ipc/events.ts";
+  import { ListenerScope } from "#lib/ipc/listener-scope.ts";
   import { matchesCommand } from "#lib/keybindings/index.ts";
   import { logError } from "#lib/logger.ts";
   import { toast } from "svelte-sonner";
@@ -12,7 +13,7 @@
   type Props = { autoPresent?: boolean; initialPage?: string | null };
   let { autoPresent = false, initialPage = null }: Props = $props();
 
-  let presentRequestUnlisten: (() => void) | null = null;
+  const listenerScope = new ListenerScope();
 
   // Seed the shared visiblePage from the URL before <Preview> mounts. The
   // cross-window ask/reply that would otherwise deliver it is asynchronous,
@@ -55,31 +56,31 @@
 
   onMount(async () => {
     await preview.init().catch((err) => logError("preview popout init failed:", err));
+    if (listenerScope.destroyed) return;
 
     // The main window's preview pane hosts the same Present button. When this
     // popout is already open it can't hand the intent over through the URL, so
     // it asks over the event bus instead — including to *end* a presentation,
     // whose Esc key only reaches this window while it has focus.
-    onPresentationToggleRequest(() => {
-      if (preview.presentationMode) {
-        preview
-          .togglePresentationMode()
-          .catch((err) => logError("preview exit presentation failed:", err));
-      } else {
-        startPresenting();
-      }
-    })
-      .map((unlisten) => {
-        presentRequestUnlisten = unlisten;
-      })
-      .mapErr((err) => logError("preview present-request listener failed:", err));
+    listenerScope.listen(
+      onPresentationToggleRequest,
+      () => {
+        if (preview.presentationMode) {
+          preview
+            .togglePresentationMode()
+            .catch((err) => logError("preview exit presentation failed:", err));
+        } else {
+          startPresenting();
+        }
+      },
+      (err) => logError("preview present-request listener failed:", err),
+    );
 
-    if (autoPresent) await startPresenting();
+    if (autoPresent && !listenerScope.destroyed) await startPresenting();
   });
 
   onDestroy(() => {
-    presentRequestUnlisten?.();
-    presentRequestUnlisten = null;
+    listenerScope.destroy();
     preview.destroy();
   });
 </script>

@@ -40,7 +40,7 @@ function collectBibFiles(nodes: readonly FileNode[], out: string[] = []): string
 }
 
 class BibliographyStore {
-    entries = $state<BibEntry[]>([]);
+    entries = $state.raw<BibEntry[]>([]);
 
     /** Guards against overlapping refreshes racing to set `entries`. */
     private generation = 0;

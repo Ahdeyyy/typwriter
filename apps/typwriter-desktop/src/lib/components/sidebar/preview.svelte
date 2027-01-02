@@ -3,6 +3,7 @@
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import { ZoomInAreaIcon, ZoomOutAreaIcon, Download01Icon, Refresh01Icon, PresentationBarChart01Icon, Cancel01Icon, ArrowLeft01Icon, ArrowRight01Icon, ArrowDown01Icon, Tick02Icon, BookOpen01Icon, ScrollVerticalIcon } from "@hugeicons/core-free-icons";
   import ExportDialog from "./export-dialog.svelte";
+  import PresentationStage from "#lib/components/presentation/presentation-stage.svelte";
 
   import { preview } from "#lib/stores/preview.svelte.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
@@ -121,7 +122,7 @@
      {#key} restarts the fade when the same page is re-highlighted. -->
 {#snippet highlightOverlay(pageIndex: number)}
   {#if preview.highlight && preview.highlight.page === pageIndex}
-    {@const hl = preview.highlight}
+    {const hl = $derived(preview.highlight)}
     {#key hl.nonce}
       <div class="pointer-events-none absolute inset-0 z-10">
         {#each hl.rects as r, i (i)}
@@ -143,11 +144,11 @@
   <div
     bind:clientWidth={ctrl.toolbarWidth}
     class={ctrl.isNarrow
-      ? "flex flex-col shrink-0 border-b border-border px-2 py-0.5"
-      : "flex h-9 shrink-0 items-center gap-0.5 border-b border-border px-2"}
+      ? "preview-toolbar flex flex-col shrink-0 border-b border-border/60 bg-background/85 px-2 py-1 backdrop-blur-md"
+      : "preview-toolbar flex h-[2.375rem] shrink-0 items-center gap-1 border-b border-border/60 bg-background/85 px-2.5 backdrop-blur-md"}
   >
     <!-- Zoom controls -->
-    <div class={ctrl.isNarrow ? "flex items-center gap-0.5 w-full" : "flex items-center gap-0.5"}>
+    <div class={ctrl.isNarrow ? "flex items-center gap-0.5 w-full" : "inline-flex items-center gap-0.5 rounded-md bg-muted/50 p-0.5 ring-1 ring-border/50"}>
       <Tooltip.Root>
         <Tooltip.Trigger>
           {#snippet child({ props })}
@@ -156,6 +157,7 @@
               {...props}
               variant="ghost"
               size="icon-sm"
+              class="size-6 rounded"
               onclick={() => ctrl.zoomOut()}
               disabled={preview.zoom <= 0.5}
             >
@@ -166,7 +168,7 @@
         <Tooltip.Content>Zoom out</Tooltip.Content>
       </Tooltip.Root>
 
-      <span class="w-12 text-center text-xs text-muted-foreground tabular-nums">
+      <span class="w-11 text-center text-[0.6875rem] font-medium text-muted-foreground tabular-nums">
         {ctrl.zoomLabel}
       </span>
 
@@ -178,6 +180,7 @@
               {...props}
               variant="ghost"
               size="icon-sm"
+              class="size-6 rounded"
               onclick={() => ctrl.zoomIn()}
               disabled={preview.zoom >= 8.0}
             >
@@ -196,7 +199,8 @@
     <!-- Status + actions -->
     <div class={ctrl.isNarrow ? "flex items-center gap-0.5 w-full" : "flex items-center gap-0.5"}>
       {#if preview.isCompiling}
-        <span class="mr-2 text-[0.6875rem] uppercase tracking-wide text-muted-foreground animate-pulse">
+        <span class="mr-1.5 inline-flex items-center gap-1.5 rounded-full bg-muted/60 px-2 py-0.5 text-[0.6875rem] font-medium text-muted-foreground">
+          <span class="size-1.5 rounded-full bg-primary motion-safe:animate-pulse" aria-hidden="true"></span>
           Compiling
         </span>
       {:else if preview.staleRender && preview.totalPages > 0}
@@ -207,8 +211,9 @@
             {#snippet child({ props })}
               <span
                 {...props}
-                class="mr-2 text-[0.6875rem] uppercase tracking-wide text-destructive"
+                class="mr-1.5 inline-flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[0.6875rem] font-medium text-destructive"
               >
+                <span class="size-1.5 rounded-full bg-destructive" aria-hidden="true"></span>
                 Stale
               </span>
             {/snippet}
@@ -240,7 +245,7 @@
       {/if}
 
       {#if preview.totalPages > 0}
-        <span class="text-xs text-muted-foreground tabular-nums">
+        <span class="rounded-md bg-muted/45 px-2 py-0.5 text-[0.6875rem] font-medium text-muted-foreground tabular-nums">
           {ctrl.visiblePage + 1} / {preview.totalPages}
         </span>
       {/if}
@@ -264,6 +269,31 @@
           <Tooltip.Content>Next page</Tooltip.Content>
         </Tooltip.Root>
       {/if}
+
+      <Tooltip.Root>
+        <Tooltip.Trigger>
+          {#snippet child({ props })}
+            <Button
+              {...props}
+              variant="ghost"
+              size="sm"
+              class="h-6 px-1.5 font-mono text-[0.625rem] uppercase text-muted-foreground"
+              disabled={preview.rendererOverride !== null}
+              aria-label="Switch preview renderer (currently {preview.effectiveRenderer.toUpperCase()})"
+              onclick={() => ctrl.toggleRenderer()}
+            >
+              {preview.effectiveRenderer}
+            </Button>
+          {/snippet}
+        </Tooltip.Trigger>
+        <Tooltip.Content>
+          {#if preview.rendererOverride}
+            Renderer locked to {preview.effectiveRenderer.toUpperCase()} by active presentation extension
+          {:else}
+            Renderer: {preview.effectiveRenderer.toUpperCase()} — click to toggle PNG / SVG
+          {/if}
+        </Tooltip.Content>
+      </Tooltip.Root>
 
       <Tooltip.Root>
         <Tooltip.Trigger>
@@ -367,7 +397,8 @@
                   {/if}
                 </DropdownMenu.Item>
                 <DropdownMenu.Separator />
-                {#each ctrl.displays as display (display.id)}
+                <!-- Keyed by index: OS monitor names are not guaranteed unique across identical displays. -->
+                {#each ctrl.displays as display, i (i)}
                   <DropdownMenu.Item onSelect={() => ctrl.chooseDisplay(display.id)}>
                     <span class="flex-1 truncate">
                       {displayLabel(display)}
@@ -393,31 +424,16 @@
 
   <!-- ── Page list ──────────────────────────────────────────────────────── -->
   {#if preview.presentationMode}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="flex flex-1 items-center justify-center overflow-hidden bg-black"
-      class:cursor-none={ctrl.pointerHidden}
-      onmousemove={() => ctrl.notePointerActivity()}
-    >
-      {#if !preview.blackout && ctrl.committedPages[ctrl.visiblePage]}
-        <Button
-          variant="ghost"
-          class="block h-full md:h-full w-full rounded-none border-0 bg-transparent p-0 hover:bg-transparent"
-          onclick={(e) => ctrl.handlePageClick(e, ctrl.visiblePage)}
-        >
-          <img
-            src={buildPreviewUrl(ctrl.committedPages[ctrl.visiblePage]!)}
-            alt="Page {ctrl.visiblePage + 1}"
-            draggable="false"
-            class="block h-full w-full object-contain"
-            onload={() => ctrl.notifyImageLoaded(ctrl.visiblePage, ctrl.committedPages[ctrl.visiblePage]!)}
-            onerror={() => ctrl.notifyImageError(ctrl.visiblePage, ctrl.committedPages[ctrl.visiblePage]!)}
-          />
-        </Button>
-      {/if}
-    </div>
+    <PresentationStage
+      pageIndex={ctrl.visiblePage}
+      fingerprint={ctrl.committedPages[ctrl.visiblePage] ?? preview.pages[ctrl.visiblePage] ?? null}
+      pointerHidden={ctrl.pointerHidden}
+      onPointerActivity={() => ctrl.notePointerActivity()}
+      onLoaded={(p, fp) => ctrl.notifyImageLoaded(p, fp)}
+      onError={(p, fp) => ctrl.notifyImageError(p, fp)}
+    />
   {:else if preview.paginated}
-    <div class="flex flex-1 flex-col items-center overflow-auto py-4 preview-scroll">
+    <div class="flex flex-1 flex-col items-center overflow-auto bg-muted/35 dark:bg-muted/15 px-4 py-5 preview-scroll">
       {#if preview.totalPages === 0}
         <div class="m-auto select-none text-xs text-muted-foreground">
           {@render emptyStateText()}
@@ -425,29 +441,30 @@
       {:else}
         <div
           id="preview-page-{ctrl.visiblePage}"
-          class="relative max-w-full shrink-0 overflow-hidden rounded shadow-md"
+          class="relative max-w-full shrink-0 overflow-hidden rounded-[3px] shadow-[0_2px_12px_-2px_rgb(0_0_0/0.14),0_0_0_1px_rgb(0_0_0/0.06)] dark:shadow-[0_4px_18px_-2px_rgb(0_0_0/0.45),0_0_0_1px_rgb(255_255_255/0.08)]"
         >
           {#if ctrl.committedPages[ctrl.visiblePage]}
-            {@const fp = ctrl.committedPages[ctrl.visiblePage]!}
-            {@const dims = ctrl.dimsFor(fp)}
-            <Button
-              variant="ghost"
-              class="block h-auto md:h-auto rounded-none border-0 bg-transparent p-0 hover:bg-transparent"
+            {const fp = $derived(ctrl.committedPages[ctrl.visiblePage]!)}
+            {const dims = $derived(ctrl.displayDims(fp))}
+            <button
+              type="button"
+              class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
               onclick={(e) => ctrl.handlePageClick(e, ctrl.visiblePage)}
             >
               <img
-                src={buildPreviewUrl(fp)}
+                src={buildPreviewUrl(fp, preview.effectiveRenderer)}
                 alt="Page {ctrl.visiblePage + 1}"
                 width={dims?.w}
                 height={dims?.h}
+                style={preview.effectiveRenderer === "svg" && dims ? `width:${dims.w}px;` : undefined}
                 draggable="false"
                 class="block h-auto max-w-full"
                 onload={() => ctrl.notifyImageLoaded(ctrl.visiblePage, fp)}
                 onerror={() => ctrl.notifyImageError(ctrl.visiblePage, fp)}
               />
-            </Button>
+            </button>
           {:else}
-            {@const sk = ctrl.skeletonDims(ctrl.visiblePage)}
+            {const sk = $derived(ctrl.skeletonDims(ctrl.visiblePage))}
             <div
               class="block h-auto max-w-full animate-pulse bg-muted"
               style="width:{sk.w}px; aspect-ratio:{sk.w} / {sk.h};"
@@ -464,7 +481,7 @@
     <div
       bind:this={ctrl.scrollEl}
       onwheel={() => (ctrl.restorePending = false)}
-      class="flex flex-1 flex-col items-center gap-4 overflow-y-auto py-4 preview-scroll"
+      class="flex flex-1 flex-col items-center gap-5 overflow-y-auto bg-muted/35 dark:bg-muted/15 px-4 py-5 preview-scroll"
     >
       {#if preview.totalPages === 0}
         <div
@@ -485,21 +502,22 @@
                flex container's definite width, so it bites for both. -->
           <div
             id="preview-page-{i}"
-            class="relative max-w-full shrink-0 overflow-hidden rounded shadow-md"
+            class="relative max-w-full shrink-0 overflow-hidden rounded-[3px] shadow-[0_2px_12px_-2px_rgb(0_0_0/0.14),0_0_0_1px_rgb(0_0_0/0.06)] dark:shadow-[0_4px_18px_-2px_rgb(0_0_0/0.45),0_0_0_1px_rgb(255_255_255/0.08)]"
           >
             {#if ctrl.committedPages[i]}
-              {@const fp = ctrl.committedPages[i]!}
-              {@const dims = ctrl.dimsFor(fp)}
-              <Button
-                variant="ghost"
-                class="block h-auto md:h-auto rounded-none border-0 bg-transparent p-0 hover:bg-transparent"
+              {const fp = $derived(ctrl.committedPages[i]!)}
+              {const dims = $derived(ctrl.displayDims(fp))}
+              <button
+                type="button"
+                class="block h-auto rounded-none border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
                 onclick={(e) => ctrl.handlePageClick(e, i)}
               >
                 <img
-                  src={buildPreviewUrl(fp)}
+                  src={buildPreviewUrl(fp, preview.effectiveRenderer)}
                   alt="Page {i + 1}"
                   width={dims?.w}
                   height={dims?.h}
+                  style={preview.effectiveRenderer === "svg" && dims ? `width:${dims.w}px;` : undefined}
                   draggable="false"
                   loading="lazy"
                   decoding="async"
@@ -507,14 +525,14 @@
                   onload={() => ctrl.notifyImageLoaded(i, fp)}
                   onerror={() => ctrl.notifyImageError(i, fp)}
                 />
-              </Button>
+              </button>
             {:else}
               <!-- Placeholder while the page renders or sits outside the decode
                    window. Laid out exactly like the image above so swapping
                    between the two never changes the page's height, which is
                    what keeps the scroll position stable as pages are decoded
                    and released around the viewport. -->
-              {@const sk = ctrl.skeletonDims(i)}
+              {const sk = $derived(ctrl.skeletonDims(i))}
               <div
                 class="block h-auto max-w-full animate-pulse bg-muted"
                 style="width:{sk.w}px; aspect-ratio:{sk.w} / {sk.h};"

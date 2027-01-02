@@ -323,11 +323,11 @@
       {:else}
         <!-- Jump back in -->
         {#if recent}
-          {@const r = recent}
+          {const r = $derived(recent)}
           <button
             class="bg-primary text-primary-foreground active:scale-[0.985] relative mb-6 flex w-full flex-col gap-6 overflow-hidden rounded-3xl p-5 text-left tablet:mb-8 tablet:gap-12 tablet:p-8 shadow-sm transition-transform duration-150 ease-(--ease-out)"
             onclick={() => openWorkspace(r)}
-            use:longpress={{ onLongpress: () => (menuTarget = r) }}
+            {@attach longpress({ onLongpress: () => (menuTarget = r) })}
           >
             <!-- Decorative oversized glyph -->
             <Icon icon={Folder01Icon} class="pointer-events-none absolute -right-5 -bottom-6 size-36 opacity-10 tablet:-right-8 tablet:-bottom-10 tablet:size-60" />
@@ -363,7 +363,7 @@
               <button
                 class="bg-card flex w-full items-center gap-3.5 rounded-2xl border p-3 text-left transition-colors tablet:p-4"
                 onclick={() => openWorkspace(meta)}
-                use:longpress={{ onLongpress: () => (menuTarget = meta) }}
+                {@attach longpress({ onLongpress: () => (menuTarget = meta) })}
               >
                 <div class="bg-muted text-muted-foreground flex size-11 shrink-0 items-center justify-center rounded-xl">
                   <!-- A synced workspace is told apart by its icon alone. -->
@@ -391,7 +391,7 @@
             <button
               class="bg-muted/40 flex w-full items-center gap-3.5 rounded-2xl border border-dashed p-3 text-left transition-colors tablet:p-4"
               onclick={() => openWorkspace(meta)}
-              use:longpress={{ onLongpress: () => (menuTarget = meta) }}
+              {@attach longpress({ onLongpress: () => (menuTarget = meta) })}
             >
               <div class="bg-primary/10 text-primary flex size-11 shrink-0 items-center justify-center rounded-xl">
                 <Icon icon={Package01Icon} class="size-6" />

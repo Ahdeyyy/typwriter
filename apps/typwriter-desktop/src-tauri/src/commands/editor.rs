@@ -395,22 +395,26 @@ pub fn read_file(
             | "psd"
     );
 
-    // Unknown extension: sniff the bytes. Plenty of text files carry no
-    // recognizable extension (Makefile, LICENSE, dotfiles, niche languages) —
-    // anything reasonably sized that decodes as UTF-8 without NUL bytes opens
-    // as plain text; real binaries fail fast on the NUL check.
-    const SNIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
+    /// Unknown extension: sniff the bytes. Check file size BEFORE reading so
+    /// clicking a large binary file (`.dat`, `.parquet`, `.iso`, etc.) never
+    /// loads hundreds of megabytes into RAM only to discard it.
+    const SNIFF_MAX_BYTES: u64 = 8 * 1024 * 1024;
     if !is_binary {
-        if let Ok(bytes) = fs.read_file(abs) {
-            let has_nul = bytes.iter().take(8192).any(|&b| b == 0);
-            if bytes.len() <= SNIFF_MAX_BYTES && !has_nul {
-                if let Ok(content) = String::from_utf8(bytes) {
-                    info!(
-                        "read_file: ok sniffed text ext={ext:?} bytes={} ({:.1}ms)",
-                        content.len(),
-                        t.elapsed().as_secs_f64() * 1000.0
-                    );
-                    return Ok(FileContentResponse::Text { content });
+        let within_limit = std::fs::metadata(abs)
+            .map(|m| m.len() <= SNIFF_MAX_BYTES)
+            .unwrap_or(false);
+        if within_limit {
+            if let Ok(bytes) = fs.read_file(abs) {
+                let has_nul = bytes.iter().take(8192).any(|&b| b == 0);
+                if (bytes.len() as u64) <= SNIFF_MAX_BYTES && !has_nul {
+                    if let Ok(content) = String::from_utf8(bytes) {
+                        info!(
+                            "read_file: ok sniffed text ext={ext:?} bytes={} ({:.1}ms)",
+                            content.len(),
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                        return Ok(FileContentResponse::Text { content });
+                    }
                 }
             }
         }
@@ -552,13 +556,12 @@ pub fn save_file(
         })?;
 
     // Disk now matches the editor content, so the shadow override is no longer
-    // needed. `shadow_commit` (not `shadow_remove`) keeps the parsed tree: it
-    // already holds these exact bytes, and the `request_compile` below would
-    // otherwise re-read and fully reparse the file we just wrote.
-    world.shadow_commit(id);
+    // needed. `shadow_commit` keeps/updates the parsed tree in sync with the
+    // exact saved bytes and evicts `file_cache` for non-`.typ` assets.
+    world.shadow_commit(id, &content);
 
     if workspace.should_generate_thumbnail_for(abs) {
-        workspace.generate_thumbnail();
+        workspace.inner().spawn_generate_thumbnail(None);
     }
 
     // Queue a restore point. The snapshot is taken off this thread — saving
@@ -662,7 +665,19 @@ pub fn get_completions(
         e.to_string()
     })?;
 
-    let source = Source::new(id, text);
+    // Reuse the world's cached `Source` incrementally instead of `Source::new`:
+    // when unchanged (the common case right after `update_file_content`),
+    // `source.replace(&text)` is a no-op; when slightly ahead, it reparses only
+    // the edited range and preserves span IDs so comemo memoization stays hot.
+    let source = match world.source(id) {
+        Ok(mut cached) => {
+            if cached.text() != text {
+                cached.replace(&text);
+            }
+            cached
+        }
+        Err(_) => Source::new(id, text),
+    };
     let query_world = MainOverrideWorld::with_source(&**world, source.clone());
 
     let text = source.text();
@@ -750,28 +765,30 @@ pub fn get_tooltip(
     let doc_ref: Option<&PagedDocument> = doc.as_deref();
 
     // Try against the latest compiled document first, then document-agnostic.
-    // `None` needs an explicit type since the `output` parameter is now generic
-    // (`Option<impl AsOutput>`); `&PagedDocument` is the natural choice.
-    let mut tooltip = typst_ide::tooltip(&**world, doc_ref, &source, byte_cursor, Side::Before)
-        .or_else(|| {
-            typst_ide::tooltip(
-                &**world,
-                None::<&PagedDocument>,
-                &source,
-                byte_cursor,
-                Side::Before,
-            )
-        })
-        .or_else(|| typst_ide::tooltip(&**world, doc_ref, &source, byte_cursor, Side::After))
-        .or_else(|| {
-            typst_ide::tooltip(
-                &**world,
-                None::<&PagedDocument>,
-                &source,
-                byte_cursor,
-                Side::After,
-            )
-        });
+    // Skip redundant `None` calls when `doc_ref` is already `None` (saves half
+    // the traversals on hover misses while a document has errors).
+    let mut tooltip = typst_ide::tooltip(&**world, doc_ref, &source, byte_cursor, Side::Before);
+    if tooltip.is_none() && doc_ref.is_some() {
+        tooltip = typst_ide::tooltip(
+            &**world,
+            None::<&PagedDocument>,
+            &source,
+            byte_cursor,
+            Side::Before,
+        );
+    }
+    if tooltip.is_none() {
+        tooltip = typst_ide::tooltip(&**world, doc_ref, &source, byte_cursor, Side::After);
+    }
+    if tooltip.is_none() && doc_ref.is_some() {
+        tooltip = typst_ide::tooltip(
+            &**world,
+            None::<&PagedDocument>,
+            &source,
+            byte_cursor,
+            Side::After,
+        );
+    }
 
     // If still unresolved and this is not the configured main file, retry with
     // an override world where `main()` points to the queried file.
@@ -869,7 +886,10 @@ pub fn get_definitions(
 
 /// Convert a UTF-8 byte offset to a UTF-16 code unit offset.
 pub(crate) fn byte_to_utf16(text: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(text.len());
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     // Fast path. In all-ASCII text one byte is one UTF-16 code unit, so the
     // offset is already correct. `is_ascii` is vectorised, where the
     // `encode_utf16` walk below is a per-character loop -- and Typst sources

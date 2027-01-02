@@ -42,34 +42,38 @@ impl RetentionPolicy {
 /// Apply the retention policy: drop auto-snapshots that exceed the count or
 /// age caps, then GC orphaned blob objects. HEAD is never pruned (the user
 /// would be left looking at history that says "you have no current point").
+///
+/// Returns `Ok(true)` if any snapshot or blob object was deleted, `Ok(false)`
+/// otherwise. Short-circuits immediately when nothing needs to be deleted,
+/// avoiding a second manifest parse and 256-directory object sweep on every
+/// normal commit.
 pub fn prune_snapshots(
     fs: &impl WorkingTreeFs,
     workspace_root: &Path,
     policy: &RetentionPolicy,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !policy.caps_anything() {
-        return Ok(());
+        return Ok(false);
     }
 
     let head = super::store::read_head(fs, workspace_root)?;
     let all = read_all_snapshots(fs, workspace_root)?;
     if all.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
-    // Index by id so we can decide what to keep without re-reading anything.
-    let mut auto: Vec<(std::path::PathBuf, super::store::SnapshotManifest)> = Vec::new();
-    let mut keep_ids: HashSet<String> = HashSet::new();
-    for (path, manifest) in &all {
+    // Track indices into `all` rather than deep-cloning every SnapshotManifest
+    // (including its full `files` BTreeMap).
+    let mut auto_indices: Vec<usize> = Vec::new();
+    let mut keep_flags: Vec<bool> = vec![false; all.len()];
+    for (idx, (_, manifest)) in all.iter().enumerate() {
         if manifest.trigger.is_preserved() || Some(&manifest.id) == head.as_ref() {
-            keep_ids.insert(manifest.id.clone());
+            keep_flags[idx] = true;
         } else {
-            auto.push((path.clone(), manifest.clone()));
+            auto_indices.push(idx);
         }
     }
 
-    // Oldest first (read_all_snapshots already sorts by filename, which is
-    // chronological).
     let cutoff_ms = if policy.max_auto_age_days > 0 {
         let now_ms = super::commit::now_ms();
         Some(now_ms - (policy.max_auto_age_days as i64) * 86_400_000)
@@ -77,42 +81,55 @@ pub fn prune_snapshots(
         None
     };
 
-    // First pass: mark age-pruned candidates. Then enforce the count cap on
-    // whatever remains.
-    let mut survivors: Vec<(std::path::PathBuf, super::store::SnapshotManifest)> = Vec::new();
-    let mut to_delete: Vec<std::path::PathBuf> = Vec::new();
-    for (path, manifest) in auto {
+    let mut survivors: Vec<usize> = Vec::with_capacity(auto_indices.len());
+    let mut to_delete: Vec<usize> = Vec::new();
+    for idx in auto_indices {
         if let Some(cutoff) = cutoff_ms {
-            if manifest.created_at_ms < cutoff {
-                to_delete.push(path);
+            if all[idx].1.created_at_ms < cutoff {
+                to_delete.push(idx);
                 continue;
             }
         }
-        survivors.push((path, manifest));
+        survivors.push(idx);
     }
 
     if policy.max_auto_count > 0 {
         let cap = policy.max_auto_count as usize;
         if survivors.len() > cap {
             let extra = survivors.len() - cap;
-            for (path, _) in survivors.drain(..extra) {
-                to_delete.push(path);
-            }
+            to_delete.extend(survivors.drain(..extra));
         }
     }
 
-    for (_, manifest) in &survivors {
-        keep_ids.insert(manifest.id.clone());
+    // Fast path: nothing was pruned — skip deleting manifests, re-parsing
+    // history, and sweeping all 256 object directories.
+    if to_delete.is_empty() {
+        return Ok(false);
     }
 
-    for path in &to_delete {
+    for idx in survivors {
+        keep_flags[idx] = true;
+    }
+
+    for &idx in &to_delete {
+        let path = &all[idx].0;
         if let Err(err) = delete_snapshot_file(fs, path) {
             log::warn!("vcs::prune: delete {path:?}: {err}");
         }
     }
 
-    // After dropping manifests, sweep orphaned objects.
-    let referenced_blobs = collect_referenced_blobs(fs, workspace_root, &keep_ids)?;
+    // Compute referenced blobs directly from the in-memory `all` vector
+    // instead of calling `read_all_snapshots` from disk a second time.
+    let mut referenced_blobs: HashSet<String> = HashSet::new();
+    for (idx, (_, manifest)) in all.iter().enumerate() {
+        if !keep_flags[idx] {
+            continue;
+        }
+        for hash in manifest.files.values() {
+            referenced_blobs.insert(hash.clone());
+        }
+    }
+
     let removed = sweep_unreferenced_objects(fs, workspace_root, &referenced_blobs)?;
     if !to_delete.is_empty() || removed > 0 {
         log::info!(
@@ -121,22 +138,5 @@ pub fn prune_snapshots(
             removed
         );
     }
-    Ok(())
-}
-
-fn collect_referenced_blobs(
-    fs: &impl WorkingTreeFs,
-    workspace_root: &Path,
-    keep_ids: &HashSet<String>,
-) -> Result<HashSet<String>, String> {
-    let mut out = HashSet::new();
-    for (_, manifest) in read_all_snapshots(fs, workspace_root)? {
-        if !keep_ids.contains(&manifest.id) {
-            continue;
-        }
-        for hash in manifest.files.values() {
-            out.insert(hash.clone());
-        }
-    }
-    Ok(out)
+    Ok(removed > 0)
 }

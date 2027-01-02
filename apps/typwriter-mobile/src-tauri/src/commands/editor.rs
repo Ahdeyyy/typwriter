@@ -121,22 +121,17 @@ pub async fn read_file(
     let workspace = workspace.inner().clone();
     let world = world.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _gate = world.session_gate.write();
-        if let Some(session) = workspace.document.lock().as_ref() {
-            if rel_path != session.name {
-                return Err("Only the opened document is accessible in this session".into());
-            }
+        // Shared read lock: reading a file never replaces the session root and
+        // should not stall behind an in-flight compile.
+        let _gate = world.session_gate.read();
+        if let Some(content) = crate::document::read_and_clear_conflict(&app, &workspace, &rel_path)? {
+            return Ok(FileContent::Text { content });
         }
-        crate::document::refresh(&app, &workspace)?;
         // The file now on screen is the one worth checking every second.
         if let Some(sync) = workspace.sync() {
             sync.set_hot(Some(rel_path.clone()));
         }
-        let content = read_file_inner(rel_path, &world)?;
-        if let Some(session) = workspace.document.lock().as_mut() {
-            session.conflicted = false;
-        }
-        Ok(content)
+        read_file_inner(rel_path, &world)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -210,7 +205,12 @@ pub async fn save_file(
     let world = world.inner().clone();
     let watcher = watcher.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _gate = world.session_gate.write();
+        // Shared read lock: saving a file mutates its own sync/document/slot
+        // locks and should not stall behind an in-flight compile. Serialize
+        // overlapping saves so disk write + `apply_saved_source` always commit
+        // in the same order.
+        let _gate = world.session_gate.read();
+        let _save = workspace.save_lock.lock();
         if crate::document::save(
             &app,
             &workspace,
@@ -282,16 +282,20 @@ fn save_file_inner(
     Ok(())
 }
 
-/// Write through a temp file in the same directory, then rename over the
+/// Write through a unique temp file in the same directory, then rename over the
 /// target. Returns the temp path so the caller can claim it.
 fn write_atomic(abs: &std::path::Path, content: &str) -> Result<std::path::PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = abs.with_extension(format!(
-        "{}.tmp",
-        abs.extension().and_then(|e| e.to_str()).unwrap_or("")
-    ));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = abs.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, content.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, abs).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -320,10 +324,20 @@ pub async fn get_completions(
         let byte_cursor = utf16_to_byte(&text, cursor);
 
         // Snapshot the last compiled document for richer (doc-aware) completions.
-        let doc = compile.document.lock().clone();
+        let doc = compile.doc();
         let doc_ref: Option<&PagedDocument> = doc.as_deref();
 
-        let source = Source::new(id, text);
+        // Reuse the cached parsed Source and apply `replace(&text)` incrementally
+        // so untouched syntax nodes & span IDs stay intact for comemo memoization.
+        let source = match world.source(id) {
+            Ok(mut cached) => {
+                if cached.text() != text {
+                    cached.replace(&text);
+                }
+                cached
+            }
+            Err(_) => Source::new(id, text),
+        };
         let query_world = CompletionWorld {
             inner: &*world,
             source: source.clone(),
@@ -362,7 +376,10 @@ pub async fn get_completions(
 // ─── Offset conversion ───────────────────────────────────────────────────────
 
 pub(crate) fn byte_to_utf16(text: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(text.len());
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     // Fast path. In all-ASCII text one byte is one UTF-16 code unit, so the
     // offset is already correct. `is_ascii` is vectorised, where the
     // `encode_utf16` walk below is a per-character loop -- and Typst sources

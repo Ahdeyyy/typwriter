@@ -3,8 +3,10 @@
   import { onMount, untrack } from "svelte";
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { Toaster } from "#lib/components/ui/sonner/index.ts";
+  import WhatsNewDialog from "#lib/components/whats-new-dialog.svelte";
   import { installGlobalErrorLogging } from "#lib/logger.ts";
   import { updater } from "#lib/stores/updater.svelte.ts";
+  import { whatsNew } from "#lib/stores/whats-new.svelte.ts";
   import { mode, ModeWatcher, setMode, resetMode, setTheme } from "mode-watcher";
   import { app } from "@tauri-apps/api"
   import { Window } from "@tauri-apps/api/window";
@@ -16,10 +18,12 @@
     onAppModeChanged,
     onShowTutorialRequest,
     onSnippetsChanged,
+    onExtensionsChanged,
   } from "#lib/ipc/events.ts";
   import { ListenerScope } from "#lib/ipc/listener-scope.ts";
   import { grammar } from "#lib/stores/grammar.svelte.ts";
   import { snippets } from "#lib/stores/snippets.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { page } from "#lib/stores/page.svelte.ts";
   import { workspace } from "#lib/stores/workspace.svelte.ts";
   import { editor } from "#lib/stores/editor.svelte.ts";
@@ -160,7 +164,7 @@
 
     // Background font reloads (settings change) replay the same event the
     // initial startup load uses; refresh the family list when they land.
-    listeners.listen<void>(onAppFontsLoaded, () => {
+    listeners.listen(onAppFontsLoaded, () => {
       settings.onFontsReloaded();
     }, (err) => logError("font listener failed:", err));
 
@@ -188,6 +192,11 @@
       void snippets.reloadScope(scope);
     }, (err) => logError("snippets sync listener failed:", err));
 
+    void extensions.refresh();
+    listeners.listen(onExtensionsChanged, () => {
+      void extensions.refresh();
+    }, (err) => logError("extensions sync listener failed:", err));
+
     // Light/dark lives in mode-watcher, not the settings store, so it needs its
     // own replay. Apply locally only — re-emitting would ping-pong.
     listeners.listen(onAppModeChanged, (next) => {
@@ -204,7 +213,8 @@
     const currentWindow = Window.getCurrent();
     if (currentWindow.label === "main") {
       void initializeDocumentOpening();
-      listeners.listen<void>(onShowTutorialRequest, async () => {
+      void whatsNew.checkAfterLaunch();
+      listeners.listen(onShowTutorialRequest, async () => {
         if (workspace.rootPath) {
           const left = await workspace.leave();
           if (left.isErr()) {
@@ -265,4 +275,5 @@
 <ModeWatcher />
 <Tooltip.Provider>
   {@render children()}
+  <WhatsNewDialog />
 </Tooltip.Provider>

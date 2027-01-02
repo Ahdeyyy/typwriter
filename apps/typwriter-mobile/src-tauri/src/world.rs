@@ -8,16 +8,15 @@
 
 use chrono::Datelike;
 use ecow::EcoString;
-use log::info;
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        OnceLock,
+        Arc,
     },
-    time::{Duration as StdDuration, SystemTime},
+    time::{Duration as StdDuration, Instant, SystemTime},
 };
 use typst::{
     diag::{FileError, FileResult},
@@ -30,10 +29,12 @@ use typst::{
 };
 use typst_ide::IdeWorld;
 use typst_kit::{
-    downloader::{Downloader, SystemDownloader},
+    downloader::SystemDownloader,
     fonts::FontStore,
     packages::{FsPackages, SystemPackages, UniversePackages},
 };
+
+use crate::package_index::PackageIndex;
 
 /// One cached file: either a parsed source (text) or raw bytes (binary asset).
 enum FileSlot {
@@ -83,9 +84,26 @@ struct CachedFile {
     stamp: Option<FileStamp>,
 }
 
+/// Holds `session_gate.write()` while keeping `session_changes_pending`
+/// incremented so any compile waiting on fonts wakes and yields promptly.
+pub struct SessionChangeGuard<'a> {
+    world: &'a MobileWorld,
+    _guard: RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for SessionChangeGuard<'_> {
+    fn drop(&mut self) {
+        self.world
+            .session_changes_pending
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct MobileWorld {
     /// Root replacement cannot interleave with a compile or document IO.
     pub session_gate: RwLock<()>,
+    /// Number of callers waiting to swap the workspace/document session.
+    session_changes_pending: AtomicUsize,
     /// Workspace root; `None` until a workspace is opened.
     root: RwLock<Option<PathBuf>>,
     /// The main file within the root. `None` when no main file is set.
@@ -110,19 +128,19 @@ pub struct MobileWorld {
     /// "finished, and that was all the folder had".
     font_loads: AtomicUsize,
     /// File slot cache: FileId -> (Source | Bytes) plus the stamp it was read
-    /// at. Revalidated (not cleared) at the start of each compile — see
-    /// [`MobileWorld::revalidate`].
-    slots: Mutex<HashMap<FileId, CachedFile>>,
+    /// at. Behind `RwLock` so concurrent IDE queries, clicks, cursor jumps, and
+    /// compiles read without serializing on a single mutex. Revalidated (not
+    /// cleared) at the start of each compile — see [`MobileWorld::revalidate`].
+    slots: RwLock<HashMap<FileId, CachedFile>>,
     /// Package resolution: custom data/cache dirs (an app-reachable folder)
     /// backed by Typst Universe downloads for missing packages.
     packages: SystemPackages,
-    /// A separate downloader used only for fetching the package index for
-    /// autocomplete (`SystemPackages` owns its downloader privately).
-    index_downloader: SystemDownloader,
-    package_index: OnceLock<Vec<(PackageSpec, Option<EcoString>)>>,
-    /// "Now" (UTC instant), chosen once per compile so a document compiled
-    /// across midnight doesn't straddle two dates. Cleared by `revalidate()`.
-    now: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Disk-cached Typst Universe package index with ETag/TTL background refresh.
+    package_index: Arc<PackageIndex>,
+    /// "Now" (UTC instant) + cached local `Datetime` for `today(None)`, chosen
+    /// once per compile so a document compiled across midnight doesn't straddle
+    /// two dates and repeated `today(None)` probes skip timezone conversion.
+    now: Mutex<Option<(chrono::DateTime<chrono::Utc>, Option<Datetime>)>>,
 }
 
 /// Absolute path of a **project-rooted** file, or `None` for a package file.
@@ -155,7 +173,11 @@ impl MobileWorld {
         local_file_id(Path::new("__no-main__")).expect("sentinel path is valid")
     }
 
-    pub fn new(package_cache: Option<PathBuf>, package_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        package_cache: Option<PathBuf>,
+        package_dir: Option<PathBuf>,
+        index_cache_dir: Option<PathBuf>,
+    ) -> Self {
         let user_agent = "typwriter-mobile";
         let packages = SystemPackages::from_parts(
             package_dir.map(FsPackages::new),
@@ -169,6 +191,7 @@ impl MobileWorld {
 
         Self {
             session_gate: RwLock::new(()),
+            session_changes_pending: AtomicUsize::new(0),
             root: RwLock::new(None),
             main: RwLock::new(None),
             library: LazyHash::new(
@@ -180,12 +203,32 @@ impl MobileWorld {
             fonts_ready: Mutex::new(false),
             fonts_cv: Condvar::new(),
             font_loads: AtomicUsize::new(0),
-            slots: Mutex::new(HashMap::new()),
+            slots: RwLock::new(HashMap::new()),
             packages,
-            index_downloader: SystemDownloader::new(user_agent),
-            package_index: OnceLock::new(),
+            package_index: Arc::new(PackageIndex::new(index_cache_dir, user_agent.to_string())),
             now: Mutex::new(None),
         }
+    }
+
+    /// Announce an impending session/root swap, wake any compile blocked in
+    /// `wait_for_fonts`, and acquire `session_gate.write()`.
+    pub fn lock_session_for_change(&self) -> SessionChangeGuard<'_> {
+        self.session_changes_pending.fetch_add(1, Ordering::AcqRel);
+        // Hold `fonts_ready` around the notify so we cannot lose the wakeup
+        // if a waiter just checked `session_change_pending()` before sleeping.
+        {
+            let _ready = self.fonts_ready.lock();
+            self.fonts_cv.notify_all();
+        }
+        let guard = self.session_gate.write();
+        SessionChangeGuard {
+            world: self,
+            _guard: guard,
+        }
+    }
+
+    pub fn session_change_pending(&self) -> bool {
+        self.session_changes_pending.load(Ordering::Acquire) > 0
     }
 
     /// Install a font set, replacing the current one, and mark fonts ready.
@@ -206,11 +249,18 @@ impl MobileWorld {
     pub fn end_font_load(&self) {
         // Saturating: an unpaired end must not wrap the counter into "loading
         // forever".
-        let _ = self
-            .font_loads
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            });
+        let mut current = self.font_loads.load(Ordering::SeqCst);
+        while current > 0 {
+            match self.font_loads.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(next) => current = next,
+            }
+        }
     }
 
     /// Whether a background font load is still running. Settings polls this so
@@ -239,18 +289,48 @@ impl MobileWorld {
     #[must_use]
     pub fn wait_for_fonts(&self, timeout: StdDuration) -> bool {
         let mut ready = self.fonts_ready.lock();
-        if !*ready {
-            let _ = self.fonts_cv.wait_for(&mut ready, timeout);
+        if *ready {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while !*ready {
+            if self.session_change_pending() {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let result = self.fonts_cv.wait_for(&mut ready, remaining);
+            if result.timed_out() {
+                break;
+            }
         }
         *ready
+    }
+
+    /// Kick off disk-cache load and conditional background refresh of the
+    /// Typst Universe package index. Non-blocking and safe to call at startup.
+    pub fn start_package_index_refresh(&self) {
+        self.package_index.start_background_load();
+    }
+
+    fn reset_root(&self, root: Option<PathBuf>) {
+        *self.root.write() = root;
+        *self.main.write() = None;
+        self.slots.write().clear();
+        *self.now.lock() = None;
+        typst::comemo::evict(0);
     }
 
     /// Update the workspace root and flush all caches. Cached paths are
     /// resolved against the old root, so none of them survive a root change.
     pub fn set_root(&self, path: PathBuf) {
-        *self.root.write() = Some(path);
-        *self.main.write() = None;
-        self.slots.lock().clear();
+        self.reset_root(Some(path));
+    }
+
+    /// Detach the current workspace/document session and flush all caches.
+    pub fn clear_session(&self) {
+        self.reset_root(None);
     }
 
     pub fn root(&self) -> Option<PathBuf> {
@@ -319,11 +399,11 @@ impl MobileWorld {
 
         let Some(root) = self.root.read().clone() else {
             // No workspace: nothing project-rooted can be valid.
-            self.slots.lock().clear();
+            self.slots.write().clear();
             return;
         };
 
-        let mut slots = self.slots.lock();
+        let mut slots = self.slots.write();
         slots.retain(|id, cached| {
             let Some(path) = project_path(&root, *id) else {
                 // Package file — immutable, always keep.
@@ -375,13 +455,15 @@ impl MobileWorld {
             return;
         };
         let stamp = FileStamp::of(&path);
-        let mut slots = self.slots.lock();
+        let mut slots = self.slots.write();
         if let Some(CachedFile {
             slot: FileSlot::Source(source),
             stamp: cached_stamp,
         }) = slots.get_mut(&id)
         {
-            source.replace(text);
+            if source.text() != text {
+                source.replace(text);
+            }
             *cached_stamp = stamp;
             return;
         }
@@ -396,10 +478,63 @@ impl MobileWorld {
         );
     }
 
-    /// Drop every cached slot. Used when the workspace root changes, where no
-    /// previously cached path can still be meaningful.
+    /// Revalidate every project-rooted slot by comparing actual disk content
+    /// (used on app foreground resume). Catches even same-length/same-mtime
+    /// external replacements while keeping immutable package files and untouched
+    /// `Source` syntax trees warm for incremental compilation.
+    pub fn revalidate_for_resume(&self) {
+        *self.now.lock() = None;
+        let Some(root) = self.root.read().clone() else {
+            self.slots.write().clear();
+            return;
+        };
+        let mut slots = self.slots.write();
+        slots.retain(|id, cached| {
+            let Some(path) = project_path(&root, *id) else {
+                // Package files are immutable for a given version.
+                return true;
+            };
+            let Some(fresh) = FileStamp::of(&path) else {
+                return false;
+            };
+            match &mut cached.slot {
+                FileSlot::Source(source) => {
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        return false;
+                    };
+                    let Ok(text) = String::from_utf8(bytes) else {
+                        return false;
+                    };
+                    if source.text() != text {
+                        source.replace(&text);
+                    }
+                    cached.stamp = Some(fresh);
+                    true
+                }
+                FileSlot::Bytes(existing) => {
+                    if cached
+                        .stamp
+                        .is_some_and(|stamp| stamp.still_valid_for(&fresh))
+                    {
+                        return true;
+                    }
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        return false;
+                    };
+                    if existing.as_slice() != bytes.as_slice() {
+                        *existing = Bytes::new(bytes);
+                    }
+                    cached.stamp = Some(fresh);
+                    true
+                }
+            }
+        });
+    }
+
+    /// Drop every cached slot. Used in unit tests to verify cache resets.
+    #[cfg(test)]
     pub fn clear_cache(&self) {
-        self.slots.lock().clear();
+        self.slots.write().clear();
         *self.now.lock() = None;
     }
 
@@ -442,7 +577,7 @@ impl World for MobileWorld {
         if let Some(CachedFile {
             slot: FileSlot::Source(src),
             ..
-        }) = self.slots.lock().get(&id)
+        }) = self.slots.read().get(&id)
         {
             return Ok(src.clone());
         }
@@ -450,7 +585,7 @@ impl World for MobileWorld {
         let text = String::from_utf8(bytes).map_err(|_| FileError::AccessDenied)?;
         let stamp = self.stamp_for(id);
         let source = Source::new(id, text);
-        self.slots.lock().insert(
+        self.slots.write().insert(
             id,
             CachedFile {
                 slot: FileSlot::Source(source.clone()),
@@ -464,13 +599,13 @@ impl World for MobileWorld {
         if let Some(CachedFile {
             slot: FileSlot::Bytes(bytes),
             ..
-        }) = self.slots.lock().get(&id)
+        }) = self.slots.read().get(&id)
         {
             return Ok(bytes.clone());
         }
         let bytes = Bytes::new(self.read_file_bytes(id)?);
         let stamp = self.stamp_for(id);
-        self.slots.lock().insert(
+        self.slots.write().insert(
             id,
             CachedFile {
                 slot: FileSlot::Bytes(bytes.clone()),
@@ -487,7 +622,13 @@ impl World for MobileWorld {
 
     fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
         let mut now = self.now.lock();
-        let utc_now = *now.get_or_insert_with(chrono::Utc::now);
+        let (utc_now, local_date) = *now.get_or_insert_with(|| {
+            let utc = chrono::Utc::now();
+            (utc, today_from_secs(utc, None))
+        });
+        if offset.is_none() {
+            return local_date;
+        }
         today_with_offset(utc_now, offset)
     }
 }
@@ -533,58 +674,13 @@ impl IdeWorld for MobileWorld {
     }
 
     fn packages(&self) -> &[(PackageSpec, Option<EcoString>)] {
-        self.package_index
-            .get_or_init(|| fetch_package_index(&self.index_downloader))
-            .as_slice()
+        self.package_index.packages()
     }
 
     fn files(&self) -> Vec<FileId> {
         // `FileId` is not `Ord` in 0.15 — dedupe through a set instead.
-        let mut ids = std::collections::HashSet::new();
-        ids.extend(self.slots.lock().keys().copied());
-        ids.into_iter().collect()
+        self.slots.read().keys().copied().collect()
     }
-}
-
-/// Download and parse the Typst preview package index. Returns an empty vec on
-/// any network or parse error (cached, so we don't retry per keystroke).
-fn fetch_package_index(downloader: &SystemDownloader) -> Vec<(PackageSpec, Option<EcoString>)> {
-    const INDEX_URL: &str = "https://packages.typst.org/preview/index.json";
-    // The `&dyn Any` download key matches the convention typst-kit uses for
-    // the index; this downloader has no progress wrapper, so it's irrelevant.
-    let data = match downloader.download(&"package index", INDEX_URL) {
-        Ok(d) => d,
-        Err(_) => return vec![],
-    };
-    let json: serde_json::Value = match serde_json::from_slice(&data) {
-        Ok(v) => v,
-        Err(_) => return vec![],
-    };
-    let Some(array) = json.as_array() else {
-        return vec![];
-    };
-    let packages: Vec<(PackageSpec, Option<EcoString>)> = array
-        .iter()
-        .filter_map(|entry| {
-            let name = entry.get("name")?.as_str()?;
-            let version_str = entry.get("version")?.as_str()?;
-            let version: typst::syntax::package::PackageVersion = version_str.parse().ok()?;
-            let description = entry
-                .get("description")
-                .and_then(|d| d.as_str())
-                .map(EcoString::from);
-            Some((
-                PackageSpec {
-                    namespace: EcoString::from("preview"),
-                    name: EcoString::from(name),
-                    version,
-                },
-                description,
-            ))
-        })
-        .collect();
-    info!("package_index: fetched {} packages", packages.len());
-    packages
 }
 
 #[cfg(test)]
@@ -642,7 +738,7 @@ mod tests {
     /// A world rooted at `root`. Package dirs are `None` — no test here
     /// resolves a package, and that keeps the network out of the picture.
     fn world_at(root: &Path) -> MobileWorld {
-        let world = MobileWorld::new(None, None);
+        let world = MobileWorld::new(None, None, None);
         world.set_root(root.to_path_buf());
         world
     }
@@ -822,6 +918,27 @@ mod tests {
         root.remove("main.typ");
 
         assert!(world.source(id).is_err());
+    }
+
+    #[test]
+    fn revalidate_for_resume_catches_edits_and_preserves_untouched_slots() {
+        let root = TempRoot::new("resume");
+        root.write("main.typ", "= cat\n");
+        root.write("keep.typ", "= Keep\n");
+        let world = world_at(&root.0);
+        let (main, keep) = (id_of("main.typ"), id_of("keep.typ"));
+
+        assert_eq!(world.source(main).unwrap().text(), "= cat\n");
+        assert_eq!(world.source(keep).unwrap().text(), "= Keep\n");
+
+        // Same-length overwrite (even if mtime happened to be identical).
+        root.write("main.typ", "= dog\n");
+        world.revalidate_for_resume();
+
+        // Untouched file kept its slot intact; deleting it afterwards still reads from cache.
+        root.remove("keep.typ");
+        assert_eq!(world.source(main).unwrap().text(), "= dog\n");
+        assert_eq!(world.source(keep).unwrap().text(), "= Keep\n");
     }
 
     #[test]

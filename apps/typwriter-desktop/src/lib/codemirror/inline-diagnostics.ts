@@ -86,13 +86,18 @@ const inlineDiagnosticsPlugin = ViewPlugin.fromClass(
     }
 
     update(update: ViewUpdate) {
-      if (
-        update.docChanged ||
-        update.transactions.some((tr) =>
-          tr.effects.some((e) => e.is(setDiagnosticsEffect)),
-        )
-      ) {
+      const hasDiagEffect = update.transactions.some((tr) =>
+        tr.effects.some((e) => e.is(setDiagnosticsEffect)),
+      );
+      if (hasDiagEffect) {
         this.decorations = buildDecorations(update.view);
+      } else if (update.docChanged) {
+        // When no diagnostic set changed, map existing decorations in O(K)
+        // (and O(1) when empty) instead of rebuilding from scratch on every
+        // keystroke.
+        if (this.decorations.size > 0) {
+          this.decorations = this.decorations.map(update.changes);
+        }
       }
     }
   },

@@ -1,3 +1,4 @@
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { androidManifest, buildManifest, manifestData, uploadAsset } = require('./release.cjs');
@@ -9,15 +10,33 @@ const TAG = 'nightly';
 const DESKTOP_PREFIX = 'Typwriter-Nightly';
 const MOBILE_PREFIX = 'typwriter_mobile_nightly';
 
-// A prerelease of the next patch: sorts above the current stable, so the
-// updater accepts it, and below the release it leads up to.
-function nightlyVersion(version, runNumber) {
+// A prerelease of the upcoming release: if `version` is already tagged as a
+// published stable release (`typwriter-v<version>`), advance to the next patch
+// (`x.y.(z+1)-nightly.<run>`); otherwise `version` itself is the target release
+// (`x.y.z-nightly.<run>`), so minor/major bumps (e.g. 0.10.0) produce
+// `0.10.0-nightly.<run>` until `typwriter-v0.10.0` ships and then roll over to
+// `0.10.1-nightly.<run>` automatically.
+function nightlyVersion(version, runNumber, { released = true } = {}) {
   const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   if (!match) throw new Error(`Expected a plain x.y.z stable version, got ${version}`);
   if (!Number.isInteger(runNumber) || runNumber < 1) {
     throw new Error(`Expected a positive run number, got ${runNumber}`);
   }
-  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}-nightly.${runNumber}`;
+  const patch = released ? Number(match[3]) + 1 : Number(match[3]);
+  return `${match[1]}.${match[2]}.${patch}-nightly.${runNumber}`;
+}
+
+function isVersionReleased(version, { cwd, remote = 'origin', strict = Boolean(process.env.CI) } = {}) {
+  const tag = `typwriter-v${version}`;
+  const git = args => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  if (git(['tag', '-l', tag])) return true;
+  if (!remote) return false;
+  try {
+    return git(['ls-remote', '--tags', remote, `refs/tags/${tag}`]).length > 0;
+  } catch (error) {
+    if (strict) throw error;
+    return false;
+  }
 }
 
 // The `--config` overlay for one build. Android only installs over the previous
@@ -34,38 +53,35 @@ function nightlyConfig(overlay, version, runNumber) {
 
 // Tauri names bundles after the product name, and GitHub rewrites the space in
 // "Typwriter Nightly", so desktop bundles are renamed to names the finalizer
-// can predict. `.app.tar.gz` must be matched before anything shorter.
+// can predict. Each format is read directly from its own bundle subdirectory
+// (non-recursively), skipping unpacked trees (.app, .AppDir) and helper tools
+// like appimage/tools/linuxdeploy-*.AppImage.
 const DESKTOP_BUNDLES = [
-  ['.app.tar.gz', arch => `_${arch}.app.tar.gz`],
-  ['.dmg', arch => `_${arch}.dmg`],
-  ['-setup.exe', arch => `_${arch}-setup.exe`],
-  ['.AppImage', () => '_amd64.AppImage'],
-  ['.deb', () => '_amd64.deb'],
-  ['.rpm', () => '_x86_64.rpm'],
+  ['macos', '.app.tar.gz', arch => `_${arch}.app.tar.gz`],
+  ['dmg', '.dmg', arch => `_${arch}.dmg`],
+  ['nsis', '-setup.exe', arch => `_${arch}-setup.exe`],
+  ['appimage', '.AppImage', () => '_amd64.AppImage'],
+  ['deb', '.deb', () => '_amd64.deb'],
+  ['rpm', '.rpm', () => '_x86_64.rpm'],
 ];
 
 function collectDesktop({ bundleDir, outDir, version, arch }) {
   fs.mkdirSync(outDir, { recursive: true });
   const collected = [];
-  const walk = dir => {
+  for (const [subDir, suffix, rename] of DESKTOP_BUNDLES) {
+    const dir = path.join(bundleDir, subDir);
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file = path.join(dir, entry.name);
-      // .app and .AppDir are the unpacked bundles the archives were made from.
-      if (entry.isDirectory()) {
-        if (!/\.(app|AppDir)$/.test(entry.name)) walk(file);
-        continue;
-      }
+      if (!entry.isFile()) continue;
       const signed = entry.name.endsWith('.sig');
       const base = signed ? entry.name.slice(0, -4) : entry.name;
-      const bundle = DESKTOP_BUNDLES.find(([suffix]) => base.endsWith(suffix));
-      if (!bundle) continue;
-      const name = `${DESKTOP_PREFIX}_${version}${bundle[1](arch)}${signed ? '.sig' : ''}`;
+      if (!base.endsWith(suffix)) continue;
+      const name = `${DESKTOP_PREFIX}_${version}${rename(arch)}${signed ? '.sig' : ''}`;
       if (collected.includes(name)) throw new Error(`Two bundles map to ${name}`);
-      fs.copyFileSync(file, path.join(outDir, name));
+      fs.copyFileSync(path.join(dir, entry.name), path.join(outDir, name));
       collected.push(name);
     }
-  };
-  walk(bundleDir);
+  }
   if (!collected.length) throw new Error(`No desktop bundles found in ${bundleDir}`);
   return collected;
 }
@@ -187,7 +203,8 @@ function main([command, ...args]) {
     if (desktop.version !== mobile.version) {
       throw new Error(`Desktop (${desktop.version}) and Android (${mobile.version}) versions differ`);
     }
-    console.log(nightlyVersion(desktop.version, Number(args[0])));
+    const released = isVersionReleased(desktop.version, { cwd: root });
+    console.log(nightlyVersion(desktop.version, Number(args[0]), { released }));
   } else if (command === 'config') {
     const [appDir, version, runNumber, outFile] = args;
     const overlay = readJson(path.join(appDir, 'src-tauri/tauri.nightly.conf.json'));
@@ -204,5 +221,5 @@ function main([command, ...args]) {
 if (require.main === module) main(process.argv.slice(2));
 
 module.exports = {
-  collectDesktop, nightlyAssets, nightlyConfig, nightlyVersion, publishNightly,
+  collectDesktop, isVersionReleased, nightlyAssets, nightlyConfig, nightlyVersion, publishNightly,
 };

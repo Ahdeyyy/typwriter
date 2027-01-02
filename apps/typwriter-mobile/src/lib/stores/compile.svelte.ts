@@ -16,16 +16,18 @@ export type CompileStatus = "idle" | "compiling" | "ok" | "error";
 
 class CompileStore {
   status = $state<CompileStatus>("idle");
-  pages = $state<PageMeta[]>([]);
-  errors = $state<Diagnostic[]>([]);
-  warnings = $state<Diagnostic[]>([]);
+  pages = $state.raw<PageMeta[]>([]);
+  errors = $state.raw<Diagnostic[]>([]);
+  warnings = $state.raw<Diagnostic[]>([]);
   stale = $state(true);
   lastGeneration = 0;
   private request = 0;
+  private inflight: { request: number; run: ResultAsync<void, string> } | null = null;
 
   /** Drop every compile result — there is no document to show (no main file). */
   clear() {
     this.request++;
+    this.inflight = null;
     this.pages = [];
     this.errors = [];
     this.warnings = [];
@@ -38,11 +40,23 @@ class CompileStore {
   onSaved() {
     // A compile started before this disk write cannot make the new bytes fresh.
     this.request++;
+    this.inflight = null;
     this.stale = true;
     if (this.status === "compiling") this.status = this.pages.length ? "ok" : "idle";
     // Background-refresh only while a preview is showing; otherwise wait until
     // the user opens one.
     if (app.overlay === "preview" || layout.previewDocked) void this.run();
+  }
+
+  /** Ensure the compiled state matches what is currently on disk, coalescing
+   *  with an already-in-flight compile for this disk state instead of firing a
+   *  duplicate back-to-back compile. */
+  ensureFresh(): ResultAsync<void, string> {
+    if (this.inflight && this.inflight.request === this.request) {
+      return this.inflight.run;
+    }
+    if (!this.stale) return ResultAsync.fromSafePromise(Promise.resolve(undefined));
+    return this.run();
   }
 
   /**
@@ -74,7 +88,8 @@ class CompileStore {
   run(): ResultAsync<void, string> {
     const request = ++this.request;
     this.status = "compiling";
-    return ipc.compile().map((res) => {
+    const run = ipc.compile().map((res) => {
+      if (this.inflight?.request === request) this.inflight = null;
       // Discard stale responses.
       if (request !== this.request || res.generation < this.lastGeneration) return;
       this.lastGeneration = res.generation;
@@ -89,12 +104,15 @@ class CompileStore {
         this.status = "error";
       }
     }).mapErr((error) => {
+      if (this.inflight?.request === request) this.inflight = null;
       if (request === this.request) {
         this.status = "error";
         this.stale = true;
       }
       return error;
     });
+    this.inflight = { request, run };
+    return run;
   }
 }
 

@@ -29,7 +29,13 @@ use crate::commands::editor::byte_to_utf16;
 
 /// Format a Typst source string and return the formatted output.
 #[tauri::command]
-pub fn format_typst_source(source: String) -> Result<String, String> {
+pub async fn format_typst_source(source: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || format_typst_source_inner(source))
+        .await
+        .map_err(|e| format!("format task panicked: {e}"))?
+}
+
+fn format_typst_source_inner(source: String) -> Result<String, String> {
     let t = Instant::now();
     debug!("format_typst_source: bytes={}", source.len());
 
@@ -63,7 +69,16 @@ pub struct FormatWithCursorResponse {
 // (block-comment marker spliced at the cursor's word-run start) purely to
 // locate where the cursor lands. See the module docs for the full strategy.
 #[tauri::command]
-pub fn format_typst_cursor_virtual(
+pub async fn format_typst_cursor_virtual(
+    source: String,
+    cursor: u32,
+) -> Result<FormatWithCursorResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || format_typst_cursor_virtual_inner(source, cursor))
+        .await
+        .map_err(|e| format!("format task panicked: {e}"))?
+}
+
+fn format_typst_cursor_virtual_inner(
     source: String,
     cursor: u32,
 ) -> Result<FormatWithCursorResponse, String> {
@@ -79,6 +94,15 @@ pub fn format_typst_cursor_virtual(
             error!("format_typst_cursor_virtual: format err=\"{e}\"");
             e.to_string()
         })?;
+
+    // Fast path: already formatted — skip the entire second marked format pass.
+    if formatted == source {
+        debug!(
+            "virtual[unchanged] ok cursor_utf16={cursor} ({:.1}ms)",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        return Ok(FormatWithCursorResponse { formatted, cursor });
+    }
 
     let new_byte_cursor =
         locate_cursor_with_marker(&source, byte_cursor, &formatted).unwrap_or_else(|| {
@@ -119,6 +143,9 @@ fn parse_utf16_cursor(source: &str, cursor: u32) -> Result<usize, String> {
 fn utf16_to_byte_offset(s: &str, utf16: usize) -> Option<usize> {
     if utf16 == 0 {
         return Some(0);
+    }
+    if utf16 <= s.len() && s.as_bytes()[..utf16].is_ascii() {
+        return Some(utf16);
     }
     let mut count = 0usize;
     for (byte_idx, ch) in s.char_indices() {
@@ -403,7 +430,7 @@ mod tests {
     // ── End-to-end cursor maintenance (runs real typstyle) ──────────────
 
     fn fmt(source: &str, cursor_utf16: u32) -> FormatWithCursorResponse {
-        format_typst_cursor_virtual(source.to_string(), cursor_utf16)
+        format_typst_cursor_virtual_inner(source.to_string(), cursor_utf16)
             .expect("format_typst_cursor_virtual should succeed")
     }
 
@@ -464,7 +491,7 @@ mod tests {
         assert_invariants(source, &res);
         assert_eq!(
             res.formatted,
-            format_typst_source(source.to_string()).unwrap(),
+            format_typst_source_inner(source.to_string()).unwrap(),
             "mid-identifier cursor must not change (or fail) the formatting"
         );
         let byte = utf16_to_byte_offset(&res.formatted, res.cursor as usize).unwrap();
@@ -499,10 +526,10 @@ mod tests {
     #[test]
     fn format_source_normalizes_messy_spacing() {
         let messy = "=    Messy    Heading\n\nParagraph   with     gaps.\n";
-        let once = format_typst_source(messy.to_string()).expect("format should succeed");
+        let once = format_typst_source_inner(messy.to_string()).expect("format should succeed");
         assert!(!once.contains("=    Messy"), "heading spacing should be normalized");
         // typstyle is idempotent: re-formatting is a no-op.
-        let twice = format_typst_source(once.clone()).expect("reformat should succeed");
+        let twice = format_typst_source_inner(once.clone()).expect("reformat should succeed");
         assert_eq!(once, twice, "formatting is not idempotent");
     }
 }

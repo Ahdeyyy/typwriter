@@ -10,7 +10,10 @@ export function prepareExport(format: ExportFormat, ownsRequest: () => boolean) 
   return editor.flush().andThen(() => {
     if (!ownsRequest()) return errAsync("Export cancelled");
     if (format === "html") return okAsync(undefined);
-    if (compileStore.stale || compileStore.status === "compiling" || !compileStore.pages.length) {
+    if (compileStore.stale || compileStore.status === "compiling") {
+      return compileStore.ensureFresh();
+    }
+    if (!compileStore.pages.length) {
       return compileStore.run();
     }
     return okAsync(undefined);

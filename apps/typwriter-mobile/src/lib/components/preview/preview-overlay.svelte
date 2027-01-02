@@ -362,7 +362,7 @@
       </div>
     {:else}
       <div class="origin-top" style:width={`${committedZoom * 100}%`}>
-        <PageList pages={compileStore.pages} {bucket} onVisible={(i) => (currentPage = i)} />
+        <PageList pages={compileStore.pages} {bucket} {scroller} onVisible={(i) => (currentPage = i)} />
       </div>
       {#if flash}
         {#key flash.id}

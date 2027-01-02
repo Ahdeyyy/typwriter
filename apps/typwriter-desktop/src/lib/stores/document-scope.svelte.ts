@@ -20,20 +20,18 @@
 // completion queries call `ensureFresh()` to get the scope for the exact
 // current text synchronously.
 
-import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { SvelteSet } from 'svelte/reactivity';
 
 import { readFile } from '#lib/ipc/commands.ts';
 import { logError } from '#lib/logger.ts';
 import {
     computeDocumentScope,
     emptyFacts,
-    extractBibliographySources,
-    extractImports,
-    extractLetValues,
-    extractModuleRefs,
+    extractFileFacts,
+    extractFileFactsWithLabels,
     type FileScopeFacts,
 } from '#lib/module-graph.ts';
-import { extractLabels, type LabelDef } from '#lib/references.ts';
+import type { LabelDef } from '#lib/references.ts';
 import { workspace, type FileNode } from '#lib/stores/workspace.svelte.ts';
 
 /** Guard against a pathological project; a real book is well under this. */
@@ -53,12 +51,15 @@ function collectTypFiles(nodes: readonly FileNode[], out: string[] = []): string
     return out;
 }
 
-interface BufferFacts extends FileScopeFacts {
+interface BufferEntry {
     content: string;
+    /** Lazily parsed on `recompute()` / `ensureFresh()` so keystrokes never
+     *  block the main thread with synchronous Lezer parses. */
+    facts: FileScopeFacts | null;
 }
 
 class DocumentScopeStore {
-    entries = $state<LabelDef[]>([]);
+    entries = $state.raw<LabelDef[]>([]);
 
     /** Files the main document pulls in (plus the active file); possibly empty. */
     reachableFiles = $state<SvelteSet<string>>(new SvelteSet());
@@ -69,8 +70,8 @@ class DocumentScopeStore {
 
     /** Parsed facts per path, so an unchanged file is not re-parsed. */
     private cache = new Map<string, { content: string; labels: LabelDef[] } & FileScopeFacts>();
-    /** Live buffer texts, layered over `cache`. Memoized per content string. */
-    private buffers = new SvelteMap<string, BufferFacts>();
+    /** Live buffer texts, layered over `cache`. Plain Map (not read reactively). */
+    private buffers = new Map<string, BufferEntry>();
     /** The `.typ` file being edited — seeds scope with its own subgraph. */
     private activeFile: string | null = null;
     /** Guards against overlapping refreshes racing to publish results. */
@@ -101,8 +102,9 @@ class DocumentScopeStore {
 
         if (generation !== this.generation) return;
 
+        const pathSet = new Set(paths);
         for (const path of [...this.cache.keys()]) {
-            if (!paths.includes(path)) this.cache.delete(path);
+            if (!pathSet.has(path)) this.cache.delete(path);
         }
         this.entries = collected;
         this.recompute();
@@ -113,12 +115,12 @@ class DocumentScopeStore {
      * disk copy for as long as they stay open — unsaved edits are exactly
      * what the compiler would see.
      *
-     * Facts are memoized per content string, so the every-keystroke calls
-     * from the editor only re-parse the buffer that actually changed, and an
-     * update that changes nothing schedules no recompute at all.
+     * Parsing is deferred into the debounced `recompute()` (or synchronous
+     * `ensureFresh()` on completion trigger) so typing never runs synchronous
+     * full-document Lezer parses on every keystroke.
      */
     setBuffers(buffers: readonly { path: string; text: string }[]): void {
-        const next = new SvelteMap<string, BufferFacts>();
+        const next = new Map<string, BufferEntry>();
         let changed = buffers.length !== this.buffers.size;
         for (const buffer of buffers) {
             const prev = this.buffers.get(buffer.path);
@@ -129,10 +131,7 @@ class DocumentScopeStore {
             changed = true;
             next.set(buffer.path, {
                 content: buffer.text,
-                moduleRefs: extractModuleRefs(buffer.text),
-                bibSources: extractBibliographySources(buffer.text),
-                letValues: extractLetValues(buffer.text),
-                imports: extractImports(buffer.text),
+                facts: null,
             });
         }
 
@@ -183,11 +182,14 @@ class DocumentScopeStore {
             workspace.mainFile,
             (path) => {
                 const buffered = this.buffers.get(path);
-                if (buffered) return buffered;
+                if (buffered) {
+                    if (buffered.facts === null) {
+                        buffered.facts = extractFileFacts(buffered.content);
+                    }
+                    return buffered.facts;
+                }
                 const cached = this.cache.get(path);
-                return cached
-                    ? { ...cached }
-                    : null;
+                return cached ?? null;
             },
             this.activeFile ? [this.activeFile] : []
         );
@@ -214,13 +216,12 @@ class DocumentScopeStore {
         }
         if (cached && cached.content === response.content) return cached;
 
+        // Single-pass parse + walk for labels and all 4 scope extractors.
+        const extracted = extractFileFactsWithLabels(response.content, path);
         const facts = {
             content: response.content,
-            labels: extractLabels(response.content, path),
-            moduleRefs: extractModuleRefs(response.content),
-            bibSources: extractBibliographySources(response.content),
-            letValues: extractLetValues(response.content),
-            imports: extractImports(response.content),
+            labels: extracted.labels,
+            ...extracted.facts,
         };
         // A stale read must not repopulate the cache after a workspace clear.
         if (generation === this.generation) this.cache.set(path, facts);

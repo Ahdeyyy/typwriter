@@ -2,6 +2,7 @@
 
 mod commands;
 mod compiler;
+mod extensions;
 mod file_open;
 mod grammar;
 mod lsp;
@@ -11,7 +12,7 @@ mod world;
 
 use std::sync::Arc;
 
-use compiler::{parse_key, PageDiffEngine, PreviewPipeline};
+use compiler::{parse_key, parse_svg_key, PageDiffEngine, PreviewPipeline};
 use parking_lot::RwLock;
 use tauri::Manager;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
@@ -20,7 +21,7 @@ use workspace::WorkspaceState;
 use world::EditorWorld;
 
 use commands::{
-    app::{get_typst_version, is_fonts_loaded, prepare_onboarding_workspace},
+    app::{get_release_notes, get_typst_version, is_fonts_loaded, prepare_onboarding_workspace},
     bibliography::parse_bibliography,
     click::{jump_from_click, jump_from_cursor},
     editor::{
@@ -28,6 +29,15 @@ use commands::{
         read_file, reveal_file_in_manager, save_file, update_file_content,
     },
     export::{export_html, export_pdf, export_png, export_svg},
+    extensions::{
+        extensions_create_scaffold, extensions_fork_builtin, extensions_get_source,
+        extensions_install_from_github, extensions_list, extensions_open_dir,
+        extensions_presentation_animate, extensions_presentation_plan,
+        extensions_presentation_transition, extensions_reload, extensions_reset_settings,
+        extensions_reveal_path, extensions_run_command, extensions_run_paste,
+        extensions_set_enabled, extensions_set_paste_order, extensions_set_setting,
+        extensions_trust_workspace,
+    },
     format::{
         format_typst_cursor_virtual, format_typst_file, format_typst_source,
         format_workspace_typ_files,
@@ -41,12 +51,13 @@ use commands::{
     lsp::{lsp_probe, lsp_send, lsp_start, lsp_stop},
     packages::list_packages,
     present::{enter_presentation, exit_presentation, list_displays},
-    preview::{get_zoom, set_visible_page, set_zoom, sync_preview, trigger_preview},
+    preview::{get_page_svg, get_zoom, set_visible_page, set_zoom, sync_preview, trigger_preview},
     search::{replace_in_workspace, search_workspace},
     settings::{
-        get_app_settings, get_export_presets, get_onboarding_completed, get_user_snippets,
-        list_font_families, list_system_font_families, set_app_settings, set_export_presets,
-        set_onboarding_completed, set_typst_font_directories, set_user_snippets,
+        get_app_settings, get_export_presets, get_last_seen_version, get_onboarding_completed,
+        get_user_snippets, list_font_families, list_system_font_families, set_app_settings,
+        set_export_presets, set_last_seen_version, set_onboarding_completed,
+        set_typst_font_directories, set_user_snippets,
     },
     vcs::{
         vcs_create_restore_point, vcs_current_id, vcs_diff_between, vcs_diff_vs_current,
@@ -89,7 +100,7 @@ pub fn run() {
             // mean a file read; the synchronous form ran that on the main
             // thread, and scrolling a long document turned into a burst of
             // main-thread disk reads. Mirrors the mobile app's handler.
-            let path = request.uri().path().trim_start_matches('/').to_string();
+            let path_str = request.uri().path().trim_start_matches('/');
             let not_found = || {
                 tauri::http::Response::builder()
                     .status(tauri::http::StatusCode::NOT_FOUND)
@@ -97,60 +108,84 @@ pub fn run() {
                     .body(Vec::new())
                     .expect("static response should build")
             };
-
-            let Some(key) = parse_key(&path) else {
-                responder.respond(not_found());
-                return;
+            let ok_response = |bytes: Vec<u8>, content_type: &'static str| {
+                tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::OK)
+                    .header(tauri::http::header::CONTENT_TYPE, content_type)
+                    .header(
+                        tauri::http::header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable",
+                    )
+                    .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(bytes)
+                    .expect("preview response should build")
             };
+
             let Some(pipeline) = ctx.app_handle().try_state::<Arc<PreviewPipeline>>() else {
                 responder.respond(not_found());
                 return;
             };
-            let pipeline = pipeline.inner().clone();
-            // Page-diff thumbnails ride the same scheme but live in their own
-            // LRU, so a big comparison can't evict the pages the live preview
-            // is showing. Keys are `(content hash, zoom bucket)` in both
-            // caches — a key present in both is the same bytes by
-            // construction, so the order of the fallback doesn't matter.
+
+            // SVG preview path: `/{fingerprint}.svg` (resolution-independent).
+            if let Some(fp) = parse_svg_key(path_str) {
+                if let Some(svg) = pipeline.try_page_svg_in_memory(fp) {
+                    responder.respond(ok_response(svg.as_bytes().to_vec(), "image/svg+xml"));
+                    return;
+                }
+                let path = path_str.to_string();
+                let pipeline = pipeline.inner().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pipeline.page_svg(fp).map(|s| s.as_bytes().to_vec())
+                    }));
+                    match fetched {
+                        Ok(Some(bytes)) => responder.respond(ok_response(bytes, "image/svg+xml")),
+                        Ok(None) => responder.respond(not_found()),
+                        Err(_) => {
+                            log::error!("previewimg: svg lookup panicked key={path}");
+                            responder.respond(not_found());
+                        }
+                    }
+                });
+                return;
+            }
+
+            let Some(key) = parse_key(path_str) else {
+                responder.respond(not_found());
+                return;
+            };
             let page_diff = ctx
                 .app_handle()
                 .try_state::<Arc<PageDiffEngine>>()
                 .map(|state| state.inner().clone());
 
+            // Fast path: non-blocking in-memory LRU hit avoids spawning a
+            // blocking worker task for already-resident pages.
+            if let Some(bytes) = pipeline
+                .try_page_bytes_in_memory(key)
+                .or_else(|| page_diff.as_ref().and_then(|e| e.try_page_bytes(key)))
+            {
+                responder.respond(ok_response(bytes.to_vec(), "image/png"));
+                return;
+            }
+
+            let path = path_str.to_string();
+            let pipeline = pipeline.inner().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                // A panic here would previously escape into a WebView2 COM
-                // callback and abort the process. It now happens on a worker
-                // thread, but the frontend's `onerror` path still recovers from
-                // a 404, so keep degrading to that rather than taking the
-                // thread down.
                 let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pipeline
                         .page_bytes(key)
                         .or_else(|| page_diff.as_ref().and_then(|e| e.page_bytes(key)))
+                        .map(|b| b.to_vec())
                 }));
-                let Ok(Some(bytes)) = fetched else {
-                    if fetched.is_err() {
+                match fetched {
+                    Ok(Some(bytes)) => responder.respond(ok_response(bytes, "image/png")),
+                    Ok(None) => responder.respond(not_found()),
+                    Err(_) => {
                         log::error!("previewimg: page lookup panicked key={path}");
+                        responder.respond(not_found());
                     }
-                    responder.respond(not_found());
-                    return;
-                };
-
-                responder.respond(
-                    tauri::http::Response::builder()
-                        .status(tauri::http::StatusCode::OK)
-                        .header(tauri::http::header::CONTENT_TYPE, "image/png")
-                        // Key encodes both content hash and zoom, so bytes are
-                        // immutable for the lifetime of the cache entry. The
-                        // webview is free to cache aggressively.
-                        .header(
-                            tauri::http::header::CACHE_CONTROL,
-                            "public, max-age=31536000, immutable",
-                        )
-                        .header(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .body(bytes)
-                        .expect("png response should build"),
-                );
+                }
             });
         })
         .plugin(tauri_plugin_dialog::init())
@@ -267,6 +302,7 @@ pub fn run() {
             // Cheap to construct — the dictionary and lint group behind it are
             // built on the first actual check.
             app.manage(commands::grammar::init_engine(&handle));
+            app.manage(Arc::new(extensions::ExtensionManager::new(handle.clone())));
 
             #[cfg(any(windows, target_os = "linux"))]
             if let Ok(cwd) = std::env::current_dir() {
@@ -285,6 +321,7 @@ pub fn run() {
             // workspace is opened. Never blocks startup; workspace open and
             // the compile worker call this again as a (free) safety net.
             world.ensure_fonts_loading();
+            world.start_package_index_refresh();
 
             Ok(())
         })
@@ -292,6 +329,7 @@ pub fn run() {
             // app init
             is_fonts_loaded,
             get_typst_version,
+            get_release_notes,
             prepare_onboarding_workspace,
             // workspace / file-system
             open_document,
@@ -333,6 +371,7 @@ pub fn run() {
             // preview control
             trigger_preview,
             sync_preview,
+            get_page_svg,
             set_zoom,
             get_zoom,
             set_visible_page,
@@ -372,6 +411,8 @@ pub fn run() {
             set_project_snippets,
             get_onboarding_completed,
             set_onboarding_completed,
+            get_last_seen_version,
+            set_last_seen_version,
             list_font_families,
             list_system_font_families,
             set_typst_font_directories,
@@ -396,6 +437,25 @@ pub fn run() {
             vcs_page_diff_request,
             vcs_page_diff_cancel,
             vcs_page_diff_render_page,
+            // extensions
+            extensions_list,
+            extensions_reload,
+            extensions_set_enabled,
+            extensions_trust_workspace,
+            extensions_run_command,
+            extensions_run_paste,
+            extensions_presentation_plan,
+            extensions_presentation_transition,
+            extensions_presentation_animate,
+            extensions_open_dir,
+            extensions_reveal_path,
+            extensions_set_setting,
+            extensions_reset_settings,
+            extensions_set_paste_order,
+            extensions_create_scaffold,
+            extensions_fork_builtin,
+            extensions_get_source,
+            extensions_install_from_github,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|err| {

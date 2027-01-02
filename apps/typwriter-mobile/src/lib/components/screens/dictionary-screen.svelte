@@ -59,7 +59,7 @@
       <p class="text-muted-foreground py-2 text-sm">No words match “{query}”.</p>
     {:else}
       <ul class="flex flex-col divide-y">
-        {#each visible as word (word)}
+        {#each visible as word, i (i)}
           <li class="flex min-h-11 items-center gap-2">
             <span class="min-w-0 flex-1 truncate text-sm select-text">{word}</span>
             <Button

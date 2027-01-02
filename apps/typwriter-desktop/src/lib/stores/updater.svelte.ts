@@ -1,6 +1,7 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { logError } from "#lib/logger.ts";
+import { whatsNew } from "./whats-new.svelte.ts";
 
 /**
  * The update lifecycle, in the order it advances. One action drives the whole
@@ -199,6 +200,11 @@ class UpdaterStore {
     if (!ok) return;
 
     this.status = "installing";
+    whatsNew.cachePendingNotes(
+      update.version,
+      this.notes,
+      this.releaseDate?.toISOString() ?? null,
+    );
     try {
       await update.install();
       // On Windows the installer takes over and terminates the app, so this

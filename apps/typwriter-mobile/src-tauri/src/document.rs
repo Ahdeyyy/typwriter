@@ -158,6 +158,28 @@ pub fn refresh(app: &AppHandle, workspace: &WorkspaceState) -> Result<(), String
     Ok(())
 }
 
+/// Atomically refresh a standalone document, return its current text, and clear
+/// the conflict flag under a single lock acquisition so a concurrent `refresh`
+/// from `compile` or `rescan_workspace` cannot interleave and lose its conflict
+/// state. Returns `Ok(None)` when not in standalone document mode.
+pub fn read_and_clear_conflict(
+    app: &AppHandle,
+    workspace: &WorkspaceState,
+    rel_path: &str,
+) -> Result<Option<String>, String> {
+    let mut guard = workspace.document.lock();
+    let Some(session) = guard.as_mut() else {
+        return Ok(None);
+    };
+    if rel_path != session.name {
+        return Err("Only the opened document is accessible in this session".into());
+    }
+    refresh_session(app, session)?;
+    let content = session.source.clone();
+    session.conflicted = false;
+    Ok(Some(content))
+}
+
 /// `true` means this was a standalone save; workspace saves use their usual IO.
 pub fn save(
     app: &AppHandle,
@@ -282,7 +304,7 @@ pub async fn open_document(
         std::fs::create_dir_all(&root)
             .map_err(|e| format!("Cannot create the document's compilation directory: {e}"))?;
         let id = crate::world::local_file_id(Path::new(&name)).ok_or("Invalid document name")?;
-        let _gate = world.session_gate.write();
+        let _gate = world.lock_session_for_change();
         write_mirror(&root, &name, &source)
             .map_err(|e| format!("Cannot prepare the selected document for editing: {e}"))?;
         let session = DocumentSession {
@@ -299,8 +321,10 @@ pub async fn open_document(
         *workspace.root.write() = Some(root.clone());
         world.set_root(root.clone());
         world.set_main(id);
-        *compile.document.lock() = None;
-        compile.page_lookup.lock().clear();
+        compile.clear();
+        if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
+            ext_mgr.set_workspace_root(None);
+        }
         Ok(WorkspaceInfo {
             id: String::new(),
             name: name.clone(),

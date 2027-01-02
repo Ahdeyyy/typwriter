@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy } from "svelte";
   import type { ResultAsync } from "neverthrow";
   import { getVersion } from "@tauri-apps/api/app";
   import { toast } from "svelte-sonner";
@@ -13,8 +13,11 @@
     FavouriteIcon,
     ArrowLeft01Icon,
     ArrowRight01Icon,
+    ArrowDown01Icon,
     File02Icon,
     BookOpen01Icon,
+    PuzzleIcon,
+    SparklesIcon,
   } from "@hugeicons/core-free-icons";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import Icon from "#lib/components/icon.svelte";
@@ -25,17 +28,22 @@
   import { app } from "#lib/stores/app.svelte.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { spell } from "#lib/stores/spell.svelte.ts";
+  import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { updater, type UpdateStatus } from "#lib/stores/updater.svelte.ts";
+  import { whatsNew } from "#lib/stores/whats-new.svelte.ts";
+  import { isPlaceholderReleaseBody, parseReleaseNotes } from "#lib/release-notes.ts";
   import { pickFontsDir, clearFontsDir, getFontsStatus, getTypstVersion } from "#lib/ipc/commands.ts";
-  import LicensesScreen from "./licenses-screen.svelte";
   import DictionaryScreen from "./dictionary-screen.svelte";
+  import ExtensionsScreen from "./extensions-screen.svelte";
 
   /** Settings' sub-screens: they share the sheet and go back to settings. */
   const subScreenTitles: Partial<Record<typeof app.overlay, string>> = {
     licenses: "Open-source licenses",
     dictionary: "Your dictionary",
+    extensions: "Extensions",
   };
   const subScreenTitle = $derived(subScreenTitles[app.overlay]);
+  const isOpen = $derived(app.overlay === "settings" || subScreenTitle !== undefined);
 
   const spellSource = $derived(
     spell.deviceGrammar === true
@@ -53,20 +61,29 @@
   let viewportHeight = $state("100%");
   let viewportTop = $state(0);
 
-  onMount(() => {
+  $effect(() => {
+    if (!isOpen) return;
     const viewport = window.visualViewport;
     if (!viewport) return;
+    let frame = 0;
     const resize = () => {
+      frame = 0;
       const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
-      viewportTop = Math.max(0, Math.round(viewport.offsetTop));
-      viewportHeight = `${Math.min(layoutHeight, Math.round(viewport.height) + viewportTop)}px`;
+      const top = Math.max(0, Math.round(viewport.offsetTop));
+      const height = `${Math.min(layoutHeight, Math.round(viewport.height) + top)}px`;
+      if (top !== viewportTop) viewportTop = top;
+      if (height !== viewportHeight) viewportHeight = height;
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(resize);
     };
     resize();
-    viewport.addEventListener("resize", resize);
-    viewport.addEventListener("scroll", resize);
+    viewport.addEventListener("resize", schedule);
+    viewport.addEventListener("scroll", schedule);
     return () => {
-      viewport.removeEventListener("resize", resize);
-      viewport.removeEventListener("scroll", resize);
+      cancelAnimationFrame(frame);
+      viewport.removeEventListener("resize", schedule);
+      viewport.removeEventListener("scroll", schedule);
     };
   });
 
@@ -79,7 +96,7 @@
    *  that knows what actually loaded. */
   function refreshFontsStatus(): ResultAsync<boolean, string> {
     return getFontsStatus().map((status) => {
-      settings.setFontsDir(status.folder);
+      if (status.folder !== settings.fontsDir) settings.setFontsDir(status.folder);
       fontFamilies = status.familyCount;
       fontsLoading = status.loading;
       return status.loading;
@@ -150,6 +167,13 @@
 
   let version = $state("");
   let typstVersion = $state("");
+  let updateNotesOpen = $state(false);
+
+  const pendingNoteSections = $derived.by(() => {
+    const update = updater.update;
+    if (!update || isPlaceholderReleaseBody(update.notes, update.version)) return [];
+    return parseReleaseNotes(update.notes);
+  });
 
   const updateLabel: Record<UpdateStatus, string> = {
     idle: "Check for updates",
@@ -158,18 +182,30 @@
     available: "Check for updates",
     failed: "Check failed · Retry",
   };
-  onMount(() => {
-    getVersion().then((v) => (version = v)).catch(() => {});
-    // The Typst release this build compiles with — the same value documents see
-    // as `sys.version`, read from the compiler rather than hardcoded here.
-    void getTypstVersion().map((v) => (typstVersion = v));
+  let versionsLoaded = false;
+
+  $effect(() => {
+    if (!isOpen) {
+      if (fontPoll) {
+        clearTimeout(fontPoll);
+        fontPoll = null;
+      }
+      return;
+    }
+    if (!versionsLoaded) {
+      versionsLoaded = true;
+      getVersion().then((v) => (version = v)).catch(() => {});
+      // The Typst release this build compiles with — the same value documents see
+      // as `sys.version`, read from the compiler rather than hardcoded here.
+      void getTypstVersion().map((v) => (typstVersion = v));
+    }
     // The backend's persisted source is the truth for the fonts folder — sync
     // the display so a stale/failed frontend store can never show the wrong
     // state after a restart.
     void refreshFontsStatus().map((loading) => {
       // Opening settings while the startup load is still running: follow it in
       // rather than leaving the embedded-only count on screen as if it were final.
-      if (loading) trackFontLoad();
+      if (loading && isOpen) trackFontLoad();
     });
   });
 
@@ -191,7 +227,7 @@
 </script>
 
 <Sheet.Root
-  open={app.overlay === "settings" || subScreenTitle !== undefined}
+  open={isOpen}
   onOpenChange={(o) => {
     if (!o) app.closeOverlay();
   }}
@@ -211,9 +247,13 @@
       </div>
       <Sheet.Description class="sr-only">App preferences and third-party software notices.</Sheet.Description>
       {#if app.overlay === "licenses"}
-        <LicensesScreen />
+        {#await import("./licenses-screen.svelte") then { default: LicensesScreen }}
+          <LicensesScreen />
+        {/await}
       {:else if app.overlay === "dictionary"}
         <DictionaryScreen />
+      {:else if app.overlay === "extensions"}
+        <ExtensionsScreen />
       {:else}
       <ScrollArea class="min-h-0 flex-1">
         <!-- The sheet runs behind the navigation bar (edge to edge); the last row
@@ -386,6 +426,21 @@
             <button
               type="button"
               class="flex min-h-11 items-center gap-2 rounded-md text-left text-sm focus-visible:outline-ring"
+              onclick={() => app.openOverlay("extensions")}
+            >
+              <Icon icon={PuzzleIcon} class="text-muted-foreground size-5" />
+              <span class="flex-1 font-medium">Extensions</span>
+              <span class="text-muted-foreground text-sm tabular-nums">
+                {extensions.active.length} active
+              </span>
+              <Icon icon={ArrowRight01Icon} class="text-muted-foreground size-5" />
+            </button>
+          </section>
+
+          <section class="flex flex-col gap-2 border-t pt-4">
+            <button
+              type="button"
+              class="flex min-h-11 items-center gap-2 rounded-md text-left text-sm focus-visible:outline-ring"
               onclick={() => app.openOverlay("licenses")}
             >
               <Icon icon={File02Icon} class="text-muted-foreground size-5" />
@@ -394,7 +449,19 @@
             </button>
             <div class="flex items-center justify-between">
               <span class="text-muted-foreground text-sm">Version</span>
-              <span class="text-sm tabular-nums">{version || "—"}</span>
+              <div class="flex items-center gap-2">
+                <span class="text-sm tabular-nums">{version || "—"}</span>
+                {#if version}
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium text-primary hover:bg-primary/10 focus-visible:outline-ring"
+                    onclick={() => void whatsNew.showForCurrentVersion(version)}
+                  >
+                    <Icon icon={SparklesIcon} class="size-3.5" />
+                    What's new
+                  </button>
+                {/if}
+              </div>
             </div>
             <div class="flex min-h-11 items-center justify-between gap-2">
               <span class="text-muted-foreground text-sm">Updates</span>
@@ -413,6 +480,75 @@
                 </Button>
               {/if}
             </div>
+            {#if updater.status === "available" && pendingNoteSections.length > 0}
+              <div class="rounded-lg border border-border/80 bg-muted/35">
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-foreground"
+                  aria-expanded={updateNotesOpen}
+                  onclick={() => (updateNotesOpen = !updateNotesOpen)}
+                >
+                  <span>What's new in v{updater.update?.version.replace(/^v/i, "")}</span>
+                  <Icon
+                    icon={ArrowDown01Icon}
+                    class="size-4 text-muted-foreground transition-transform {updateNotesOpen ? 'rotate-180' : ''}"
+                  />
+                </button>
+                {#if updateNotesOpen}
+                  <div class="allow-select flex flex-col gap-2.5 border-t border-border/70 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                    {#each pendingNoteSections as section, sIdx (sIdx)}
+                      <div class="flex flex-col gap-1">
+                        {#if section.heading}
+                          <p class="font-semibold text-foreground">{section.heading}</p>
+                        {/if}
+                        {#each section.blocks as block, bIdx (bIdx)}
+                          {#if block.kind === "bullet"}
+                            <p class="flex gap-2 {block.indent > 0 ? 'pl-4' : ''}">
+                              <span aria-hidden="true">•</span>
+                              <span>
+                                {#each block.spans as span, i (i)}
+                                  {#if span.kind === "strong"}
+                                    <strong class="font-medium text-foreground">{span.text}</strong>
+                                  {:else if span.kind === "code"}
+                                    <code class="rounded bg-muted px-1 py-0.5 font-mono text-[0.6875rem] text-foreground">{span.text}</code>
+                                  {:else if span.kind === "link"}
+                                    <button
+                                      type="button"
+                                      class="inline text-primary underline underline-offset-2"
+                                      onclick={() => openExternal(span.href)}
+                                    >{span.text}</button>
+                                  {:else}
+                                    {span.text}
+                                  {/if}
+                                {/each}
+                              </span>
+                            </p>
+                          {:else}
+                            <p>
+                              {#each block.spans as span, i (i)}
+                                {#if span.kind === "strong"}
+                                  <strong class="font-medium text-foreground">{span.text}</strong>
+                                {:else if span.kind === "code"}
+                                  <code class="rounded bg-muted px-1 py-0.5 font-mono text-[0.6875rem] text-foreground">{span.text}</code>
+                                {:else if span.kind === "link"}
+                                  <button
+                                    type="button"
+                                    class="inline text-primary underline underline-offset-2"
+                                    onclick={() => openExternal(span.href)}
+                                  >{span.text}</button>
+                                {:else}
+                                  {span.text}
+                                {/if}
+                              {/each}
+                            </p>
+                          {/if}
+                        {/each}
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
             <div class="flex items-center justify-between">
               <span class="text-muted-foreground text-sm">Typst</span>
               <span class="text-sm tabular-nums">{typstVersion ? `v${typstVersion}` : "—"}</span>

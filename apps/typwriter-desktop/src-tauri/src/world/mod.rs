@@ -1,22 +1,24 @@
+mod font_cache;
+mod package_index;
 mod progress;
+pub use package_index::{PackageIndex, PackageSnapshot, TemplateMetadata};
 pub use progress::TauriProgress;
 
 use chrono::Datelike;
 use ecow::EcoString;
 use log::{error, info};
 use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
-use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
-    time::Instant,
+    time::{Duration as StdDuration, Instant},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use typst::{
     diag::{FileError, FileResult},
     foundations::{Bytes, Datetime, Duration},
@@ -28,21 +30,17 @@ use typst::{
 };
 use typst_ide::IdeWorld;
 use typst_kit::{
-    downloader::{Downloader, ProgressDownloader, SystemDownloader},
+    downloader::{ProgressDownloader, SystemDownloader},
     fonts::{self, FontStore},
     packages::{FsPackages, SystemPackages, UniversePackages},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateMetadata {
-    pub path: String,
-    pub entrypoint: String,
-}
-
 pub struct EditorWorld {
     /// Workspace root on disk — updatable when the user opens a new folder.
     root: RwLock<PathBuf>,
+    /// Canonicalized workspace root, cached once per session so standalone
+    /// dependency validation doesn't run `root.canonicalize()` on every read.
+    canonical_root: RwLock<Option<PathBuf>>,
     /// Compilation and session replacement cannot observe a half-rebound world.
     pub session_gate: RwLock<()>,
     /// Number of session replacements currently waiting on `session_gate`.
@@ -51,6 +49,10 @@ pub struct EditorWorld {
     session_generation: AtomicU64,
     /// Present only for standalone sessions; dependencies are discovered by reads.
     document_watcher: RwLock<Option<Arc<crate::workspace::watcher::DocumentWatcher>>>,
+    /// Project `FileId`s already validated & recorded with `document_watcher`
+    /// in the current standalone session. Turns hundreds of per-compile
+    /// `canonicalize()` syscalls into an O(1) read-lock hit.
+    tracked_doc_files: RwLock<HashSet<FileId>>,
 
     /// Filesystem provider. `VcsState` hands back the [`WorkingTreeFs`]
     /// accessor used to read source files, images and other assets.
@@ -94,10 +96,14 @@ pub struct EditorWorld {
 
     /// In-memory source cache: files the editor has open / has read
     /// Key: FileId, Value: the Source (typst's parsed form)
-    source_cache: Mutex<HashMap<FileId, Source>>,
+    source_cache: RwLock<HashMap<FileId, Source>>,
 
     /// Raw binary file cache (images, data files, etc.)
-    file_cache: Mutex<HashMap<FileId, Bytes>>,
+    file_cache: RwLock<HashMap<FileId, Bytes>>,
+
+    /// Short-TTL cache for `World::today(None)` (local date), avoiding repeated
+    /// OS clock + timezone conversions on every Typst/comemo probe.
+    cached_today: Mutex<Option<(Instant, Option<Datetime>)>>,
 
     /// Shadow map: editor buffer overrides for unsaved edits
     /// When present, this takes priority over reading from disk
@@ -121,17 +127,8 @@ pub struct EditorWorld {
     /// `PackageSpec` being fetched.
     packages: SystemPackages,
 
-    /// A separate (progress-free) downloader used only for fetching the package
-    /// index for autocomplete (`SystemPackages` owns its downloader and does
-    /// not expose it).
-    index_downloader: SystemDownloader,
-
-    /// Lazily cached list of all available packages and templates from the Typst registry.
-    /// Populated on the first call to `IdeWorld::packages()` or template queries.
-    package_index: OnceLock<(
-        Vec<(PackageSpec, Option<EcoString>)>,
-        HashMap<(EcoString, EcoString), TemplateMetadata>,
-    )>,
+    /// Disk-cached Typst Universe package index with ETag/TTL background refresh.
+    package_index: Arc<PackageIndex>,
 }
 
 impl EditorWorld {
@@ -175,12 +172,21 @@ impl EditorWorld {
         );
         let packages =
             SystemPackages::from_parts(data_dir, cache_dir, UniversePackages::new(downloader));
+        let index_cache_dir = app_handle
+            .path()
+            .app_cache_dir()
+            .ok()
+            .map(|dir| dir.join("package-index"));
+        let package_index = Arc::new(PackageIndex::new(index_cache_dir, user_agent));
+        let canonical_root = std::fs::canonicalize(&root).ok();
         Self {
             root: RwLock::new(root),
+            canonical_root: RwLock::new(canonical_root),
             session_gate: RwLock::new(()),
             session_changes_pending: AtomicUsize::new(0),
             session_generation: AtomicU64::new(0),
             document_watcher: RwLock::new(None),
+            tracked_doc_files: RwLock::new(HashSet::new()),
             vcs,
             main: RwLock::new(None),
             library: OnceLock::new(),
@@ -189,14 +195,14 @@ impl EditorWorld {
             font_load_started: AtomicBool::new(false),
             fonts_ready: Mutex::new(false),
             fonts_cv: Condvar::new(),
-            source_cache: Mutex::new(HashMap::new()),
-            file_cache: Mutex::new(HashMap::new()),
+            source_cache: RwLock::new(HashMap::new()),
+            file_cache: RwLock::new(HashMap::new()),
+            cached_today: Mutex::new(None),
             shadow: RwLock::new(HashMap::new()),
             shadow_versions: RwLock::new(HashMap::new()),
             app_handle,
             packages,
-            index_downloader: SystemDownloader::new(user_agent),
-            package_index: OnceLock::new(),
+            package_index,
         }
     }
 
@@ -212,6 +218,13 @@ impl EditorWorld {
     /// cycle whose results are about to be thrown away anyway.
     pub fn lock_session_for_change(&self) -> RwLockWriteGuard<'_, ()> {
         self.session_changes_pending.fetch_add(1, Ordering::AcqRel);
+        // Hold `fonts_ready` while notifying so we cannot miss a waiter that
+        // already checked `session_change_pending()` and is about to enter
+        // `fonts_cv.wait(...)`.
+        {
+            let _ready = self.fonts_ready.lock();
+            self.fonts_cv.notify_all();
+        }
         let guard = self.session_gate.write();
         self.session_changes_pending.fetch_sub(1, Ordering::AcqRel);
         guard
@@ -224,18 +237,23 @@ impl EditorWorld {
     }
 
     /// Build a [`FontStore`] from the embedded fonts, optionally the system
-    /// fonts, and the given extra directories. Mirrors the typst-cli 0.15 font
-    /// discovery pattern (`FontStore::new()` + `extend`).
-    fn build_font_store(extra_dirs: &[PathBuf], include_system: bool) -> FontStore {
-        let mut store = FontStore::new();
-        store.extend(fonts::embedded());
+    /// fonts (backed by the directory-mtime-validated on-disk metadata cache),
+    /// and the given extra directories.
+    fn build_font_store(
+        cache_dir: Option<&Path>,
+        extra_dirs: &[PathBuf],
+        include_system: bool,
+    ) -> FontStore {
         if include_system {
-            store.extend(fonts::system());
+            font_cache::load_or_scan_font_store(cache_dir, extra_dirs, true)
+        } else {
+            let mut store = FontStore::new();
+            store.extend(fonts::embedded());
+            for dir in extra_dirs {
+                store.extend(fonts::scan(dir));
+            }
+            store
         }
-        for dir in extra_dirs {
-            store.extend(fonts::scan(dir));
-        }
-        store
     }
 
     /// Install a font set, replacing any existing one. Previous allocations are
@@ -257,9 +275,7 @@ impl EditorWorld {
         *self.fonts_ready.lock()
     }
 
-    /// Block the calling thread until fonts are available. The compile worker
-    /// calls this before its first compile so it never renders against the
-    /// empty fallback book.
+    /// Block the calling thread until fonts are available.
     pub fn wait_until_fonts_loaded(&self) {
         let mut ready = self.fonts_ready.lock();
         while !*ready {
@@ -267,11 +283,24 @@ impl EditorWorld {
         }
     }
 
+    /// Like [`Self::wait_until_fonts_loaded`], but returns `false` early if a
+    /// session change is pending so workspace switches never stall behind a
+    /// cold font scan.
+    pub fn wait_until_fonts_loaded_cancellable(&self) -> bool {
+        let mut ready = self.fonts_ready.lock();
+        while !*ready {
+            if self.session_change_pending() {
+                return false;
+            }
+            self.fonts_cv.wait(&mut ready);
+        }
+        true
+    }
+
     /// Kick off the background font search exactly once. Idempotent — cheap to
     /// call at startup, on every workspace open and every compile (a single
-    /// atomic swap after the first). The system font scan can take seconds, so it runs on
-    /// its own thread; when it finishes the fonts are installed (which wakes
-    /// `wait_until_fonts_loaded`) and `app:fonts-loaded` is emitted.
+    /// atomic swap after the first). On warm cache this loads in ~10–25ms; on
+    /// cold cache the system scan runs on its own thread.
     pub fn ensure_fonts_loading(self: &Arc<Self>) {
         if self.font_load_started.swap(true, Ordering::AcqRel) {
             return;
@@ -280,18 +309,19 @@ impl EditorWorld {
         std::thread::spawn(move || {
             let t = Instant::now();
             let extra_dirs = crate::commands::settings::load_font_directories(&world.app_handle);
+            let cache_dir = world.app_handle.path().app_cache_dir().ok();
             // A corrupt font file or a stalled font directory can panic the
             // fontdb scan. Catch it so the compile worker is never left blocked
             // forever — fall back to embedded fonts only, which don't touch the
             // filesystem.
             let searched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Self::build_font_store(&extra_dirs, true)
+                Self::build_font_store(cache_dir.as_deref(), &extra_dirs, true)
             }));
             match searched {
                 Ok(store) => world.load_fonts(store),
                 Err(_) => {
                     error!("ensure_fonts_loading: font search panicked; falling back to embedded fonts only");
-                    world.load_fonts(Self::build_font_store(&[], false));
+                    world.load_fonts(Self::build_font_store(None, &[], false));
                 }
             }
             info!(
@@ -308,7 +338,8 @@ impl EditorWorld {
     /// and replace the current font set. Intended to be called from a
     /// background thread since `fontdb`'s system scan can be slow.
     pub fn reload_fonts_with(&self, extra_dirs: Vec<PathBuf>) {
-        self.load_fonts(Self::build_font_store(&extra_dirs, true));
+        let cache_dir = self.app_handle.path().app_cache_dir().ok();
+        self.load_fonts(Self::build_font_store(cache_dir.as_deref(), &extra_dirs, true));
     }
 
     /// Snapshot of the currently loaded font families (deduplicated, sorted).
@@ -322,7 +353,7 @@ impl EditorWorld {
             .families()
             .map(|(name, _)| name.to_string())
             .collect();
-        families.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        families.sort_by_cached_key(|name| name.to_lowercase());
         families.dedup();
         families
     }
@@ -371,10 +402,17 @@ impl EditorWorld {
     pub fn set_root(&self, path: PathBuf) {
         self.session_generation.fetch_add(1, Ordering::AcqRel);
         self.document_watcher.write().take();
+        self.tracked_doc_files.write().clear();
+        let canonical = if path.as_os_str().is_empty() {
+            None
+        } else {
+            std::fs::canonicalize(&path).ok()
+        };
+        *self.canonical_root.write() = canonical;
         *self.root.write() = path;
         *self.main.write() = None;
-        self.source_cache.lock().clear();
-        self.file_cache.lock().clear();
+        self.source_cache.write().clear();
+        self.file_cache.write().clear();
         self.shadow.write().clear();
         self.shadow_versions.write().clear();
     }
@@ -443,9 +481,12 @@ impl EditorWorld {
         }
 
         {
-            let mut cache = self.source_cache.lock();
+            let mut cache = self.source_cache.write();
             apply_edit_to_cache(&mut cache, id, &content);
         }
+        // Evict any cached binary/raw bytes so `World::file` serves the updated
+        // shadow buffer (e.g. live edits to `.bib`, `.csv`, `.json`, `.svg`).
+        self.file_cache.write().remove(&id);
         // The shadow is still the authority for `has_shadow` and for rebuilding
         // the source after an `invalidate_file` / root change drops the cache.
         self.shadow.write().insert(id, content);
@@ -454,12 +495,27 @@ impl EditorWorld {
 
     /// Called after the buffer has been written to disk.
     ///
-    /// The shadow goes away — disk is authoritative again — but the parsed
-    /// [`Source`] is deliberately *kept*: it already holds exactly the bytes
-    /// that were just written, so dropping it would make the compile that
-    /// `save_file` kicks off immediately afterwards re-read and fully reparse a
-    /// file whose tree we are already holding.
-    pub fn shadow_commit(&self, id: FileId) {
+    /// The shadow goes away — disk is authoritative again — while the parsed
+    /// [`Source`] is updated incrementally to match the exact bytes just
+    /// written (covering saves that race ahead of a throttled shadow write or
+    /// follow `shadow_remove`). Raw `file_cache` bytes are evicted so assets
+    /// read through `World::file` (`.bib`, `.csv`, `.json`, `.svg`, etc.) are
+    /// reloaded from disk on the next compile.
+    pub fn shadow_commit(&self, id: FileId, content: &str) {
+        {
+            let mut cache = self.source_cache.write();
+            if cache.contains_key(&id)
+                || id
+                    .vpath()
+                    .get_without_slash()
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+            {
+                apply_edit_to_cache(&mut cache, id, content);
+            }
+        }
+        self.file_cache.write().remove(&id);
         self.shadow.write().remove(&id);
     }
 
@@ -468,13 +524,37 @@ impl EditorWorld {
     /// discarded edits) must go with it.
     pub fn shadow_remove(&self, id: FileId) {
         self.shadow.write().remove(&id);
-        self.source_cache.lock().remove(&id);
+        self.source_cache.write().remove(&id);
+        self.file_cache.write().remove(&id);
     }
 
     /// Full cache reset – call this after file system events for non-open files
     pub fn invalidate_file(&self, id: FileId) {
-        self.source_cache.lock().remove(&id);
-        self.file_cache.lock().remove(&id);
+        self.source_cache.write().remove(&id);
+        self.file_cache.write().remove(&id);
+    }
+
+    /// Evict every cached/shadowed project entry whose virtual path lives under
+    /// `dir_rel` (a forward-slash workspace-relative prefix). Avoids walking a
+    /// large deleted directory on disk just to invalidate a handful of cached
+    /// `FileId`s.
+    pub fn invalidate_dir_rel(&self, dir_rel: &str) {
+        let trimmed = dir_rel.trim_matches('/');
+        let prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        };
+        let matches = |id: &FileId| {
+            if !matches!(id.root(), VirtualRoot::Project) {
+                return false;
+            }
+            let rel = id.vpath().get_without_slash();
+            prefix.is_empty() || rel == trimmed || rel.starts_with(&prefix)
+        };
+        self.shadow.write().retain(|id, _| !matches(id));
+        self.source_cache.write().retain(|id, _| !matches(id));
+        self.file_cache.write().retain(|id, _| !matches(id));
     }
 
     /// Read a file's raw bytes for the compiler, routing workspace-local files
@@ -509,16 +589,31 @@ impl EditorWorld {
 
     fn track_document_file(&self, id: FileId) -> FileResult<()> {
         if matches!(id.root(), VirtualRoot::Project) {
+            // Fast path: in workspace mode (no document watcher) or when this
+            // `FileId` was already validated and recorded in this session, skip
+            // all canonicalize syscalls and watcher lock acquisitions.
+            if self.tracked_doc_files.read().contains(&id) {
+                return Ok(());
+            }
             if let Some(watcher) = self.document_watcher.read().as_ref() {
                 let path = self.id_to_path(id)?;
-                crate::workspace::path::WorkspacePath::from_absolute_inside(
-                    &self.root(),
-                    path.clone(),
-                )
-                .map_err(|_| FileError::AccessDenied)?;
+                if let Some(canon_root) = self.canonical_root.read().as_ref() {
+                    crate::workspace::path::WorkspacePath::from_absolute_inside_canonical(
+                        canon_root,
+                        path.clone(),
+                    )
+                    .map_err(|_| FileError::AccessDenied)?;
+                } else {
+                    crate::workspace::path::WorkspacePath::from_absolute_inside(
+                        &self.root(),
+                        path.clone(),
+                    )
+                    .map_err(|_| FileError::AccessDenied)?;
+                }
                 // Track before cache/shadow lookups and before disk reads. This
                 // includes restored unsaved sources and failed asset lookups.
                 watcher.record(&path);
+                self.tracked_doc_files.write().insert(id);
             }
         }
         Ok(())
@@ -549,11 +644,20 @@ impl EditorWorld {
         &self.packages
     }
 
-    pub fn template_map(&self) -> &HashMap<(EcoString, EcoString), TemplateMetadata> {
-        &self
-            .package_index
-            .get_or_init(|| fetch_package_index(&self.index_downloader))
-            .1
+    pub fn package_snapshot(&self) -> &PackageSnapshot {
+        self.package_index.snapshot()
+    }
+
+    /// Kick off disk-cache load and conditional background refresh of the
+    /// Typst Universe package index. Non-blocking and safe to call at startup.
+    pub fn start_package_index_refresh(&self) {
+        self.package_index.start_background_load();
+    }
+
+    /// Ensure at least one package-index load/refresh attempt completes when
+    /// currently empty (used by the explicit Package Browser command).
+    pub fn ensure_package_index_for_browser(&self) {
+        self.package_index.wait_if_empty();
     }
 }
 
@@ -589,8 +693,8 @@ impl World for EditorWorld {
 
     fn source(&self, id: FileId) -> FileResult<Source> {
         self.track_document_file(id)?;
-        // 1. Check source cache first
-        if let Some(src) = self.source_cache.lock().get(&id) {
+        // 1. Check source cache first (shared read lock — concurrent across Rayon/IDE)
+        if let Some(src) = self.source_cache.read().get(&id) {
             return Ok(src.clone());
         }
 
@@ -604,17 +708,20 @@ impl World for EditorWorld {
         };
 
         let source = Source::new(id, text);
-        self.source_cache.lock().insert(id, source.clone());
+        self.source_cache.write().insert(id, source.clone());
         Ok(source)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         self.track_document_file(id)?;
-        if let Some(bytes) = self.file_cache.lock().get(&id) {
+        if let Some(content) = self.shadow.read().get(&id) {
+            return Ok(Bytes::from_string(content.clone()));
+        }
+        if let Some(bytes) = self.file_cache.read().get(&id) {
             return Ok(bytes.clone());
         }
         let bytes = Bytes::new(self.read_file_bytes(id)?);
-        self.file_cache.lock().insert(id, bytes.clone());
+        self.file_cache.write().insert(id, bytes.clone());
         Ok(bytes)
     }
 
@@ -624,6 +731,17 @@ impl World for EditorWorld {
     }
 
     fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
+        if offset.is_none() {
+            let mut cached = self.cached_today.lock();
+            if let Some((at, date)) = *cached {
+                if at.elapsed() < StdDuration::from_secs(30) {
+                    return date;
+                }
+            }
+            let date = today_with_offset(chrono::Utc::now(), None);
+            *cached = Some((Instant::now(), date));
+            return date;
+        }
         today_with_offset(chrono::Utc::now(), offset)
     }
 }
@@ -722,124 +840,20 @@ impl IdeWorld for EditorWorld {
 
     /// Returns all available packages from the Typst preview registry.
     ///
-    /// The index is fetched lazily on first call and cached for the app
-    /// lifetime. Returns an empty slice if the network is unavailable.
+    /// Served immediately from the in-memory/disk cache; refreshes in the
+    /// background when missing or stale.
     fn packages(&self) -> &[(PackageSpec, Option<EcoString>)] {
-        self.package_index
-            .get_or_init(|| fetch_package_index(&self.index_downloader))
-            .0
-            .as_slice()
+        self.package_index.packages()
     }
 
     /// Returns all file IDs currently known to the world (cached or shadowed).
     fn files(&self) -> Vec<FileId> {
         let mut ids = std::collections::HashSet::new();
-        ids.extend(self.source_cache.lock().keys().copied());
-        ids.extend(self.file_cache.lock().keys().copied());
+        ids.extend(self.source_cache.read().keys().copied());
+        ids.extend(self.file_cache.read().keys().copied());
         ids.extend(self.shadow.read().keys().copied());
         ids.into_iter().collect()
     }
-}
-
-/// Download and parse the Typst preview package index from the registry.
-///
-/// Returns a `(Vec<(PackageSpec, Option<EcoString>)>, HashMap<(EcoString, EcoString), TemplateMetadata>)`
-/// suitable for [`IdeWorld::packages`] and template lookups. Returns empty collections on any error.
-fn fetch_package_index(
-    downloader: &SystemDownloader,
-) -> (
-    Vec<(PackageSpec, Option<EcoString>)>,
-    HashMap<(EcoString, EcoString), TemplateMetadata>,
-) {
-    const INDEX_URL: &str = "https://packages.typst.org/preview/index.json";
-    let t = Instant::now();
-
-    // The `&dyn Any` download key (`&"package index"`) matches the convention
-    // typst-kit uses for the index; it lets a progress wrapper skip it. This
-    // downloader has no wrapper, so the key is irrelevant here.
-    let data = match downloader.download(&"package index", INDEX_URL) {
-        Ok(d) => d,
-        Err(_) => {
-            info!(
-                "package_index: network error ({:.1}ms)",
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-            return (vec![], HashMap::new());
-        }
-    };
-
-    let json: serde_json::Value = match serde_json::from_slice(&data) {
-        Ok(v) => v,
-        Err(_) => {
-            info!(
-                "package_index: parse error ({:.1}ms)",
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-            return (vec![], HashMap::new());
-        }
-    };
-
-    let array = match json.as_array() {
-        Some(a) => a,
-        None => {
-            info!(
-                "package_index: invalid format ({:.1}ms)",
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-            return (vec![], HashMap::new());
-        }
-    };
-
-    let mut packages: Vec<(PackageSpec, Option<EcoString>)> = Vec::with_capacity(array.len());
-    let mut templates: HashMap<(EcoString, EcoString), TemplateMetadata> = HashMap::new();
-
-    for entry in array {
-        let Some(name) = entry.get("name").and_then(|n| n.as_str()) else {
-            continue;
-        };
-        let Some(version_str) = entry.get("version").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Ok(version) = version_str.parse::<typst::syntax::package::PackageVersion>() else {
-            continue;
-        };
-        let description = entry
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(EcoString::from);
-        let spec = PackageSpec {
-            namespace: EcoString::from("preview"),
-            name: EcoString::from(name),
-            version,
-        };
-
-        if let Some(tmpl) = entry.get("template").and_then(|t| t.as_object()) {
-            let path = tmpl
-                .get("path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("template")
-                .to_string();
-            let entrypoint = tmpl
-                .get("entrypoint")
-                .and_then(|e| e.as_str())
-                .unwrap_or("main.typ")
-                .to_string();
-            templates.insert(
-                (spec.namespace.clone(), spec.name.clone()),
-                TemplateMetadata { path, entrypoint },
-            );
-        }
-
-        packages.push((spec, description));
-    }
-
-    info!(
-        "package_index: fetched {} packages, {} templates ({:.1}ms)",
-        packages.len(),
-        templates.len(),
-        t.elapsed().as_secs_f64() * 1000.0
-    );
-    (packages, templates)
 }
 
 #[cfg(test)]

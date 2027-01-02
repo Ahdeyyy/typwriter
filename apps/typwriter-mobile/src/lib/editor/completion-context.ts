@@ -1,4 +1,4 @@
-import { syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { parser } from "codemirror-typst";
@@ -24,9 +24,11 @@ function commentInGap(state: EditorState, pos: number, node: SyntaxNode): boolea
   return line || depth > 0;
 }
 
-function completionTree(state: EditorState): Tree {
+function completionTree(state: EditorState, pos: number): Tree {
   const tree = syntaxTree(state);
-  if (tree.topNode.name === "Document" && tree.length === state.doc.length) return tree;
+  if (tree.topNode.name === "Document" && tree.length >= pos) return tree;
+  const ensured = ensureSyntaxTree(state, pos, 50);
+  if (ensured && ensured.topNode.name === "Document" && ensured.length >= pos) return ensured;
   let fallback = trees.get(state);
   if (!fallback) {
     fallback = parser.parse(state.doc.toString());
@@ -38,7 +40,7 @@ function completionTree(state: EditorState): Tree {
 /** Use the outer Typst tree so embedded raw languages remain raw to the IDE. */
 export function completionScope(state: EditorState): CompletionScope {
   const pos = state.selection.main.head;
-  for (let node: SyntaxNode | null = completionTree(state).resolve(pos, -1); node; node = node.parent) {
+  for (let node: SyntaxNode | null = completionTree(state, pos).resolve(pos, -1); node; node = node.parent) {
     if (node.name === "LineComment") return "comment";
     if (node.name === "BlockComment") {
       if (pos === node.to && state.doc.sliceString(node.to - 2, node.to) === "*/") continue;
@@ -73,15 +75,50 @@ export interface CompletionSnapshot {
   from: number;
   to: number;
   scope: CompletionScope;
+  /** Last verified doc and prefix-end offset, enabling O(1) incremental reuse checks. */
+  lastDoc?: EditorState["doc"];
+  lastTo?: number;
+}
+
+export interface CompletionChangeHint {
+  startState: EditorState;
+  changes: { iterChangedRanges(f: (fromA: number, toA: number) => void): void };
 }
 
 /** Re-filter only edits within the same prefix and unchanged surrounding syntax. */
-export function canReuseCompletions(snapshot: CompletionSnapshot, state: EditorState): boolean {
+export function canReuseCompletions(
+  snapshot: CompletionSnapshot,
+  state: EditorState,
+  precomputedScope?: CompletionScope,
+  changeHint?: CompletionChangeHint,
+): boolean {
   const { from, to, text, scope } = snapshot;
   const sel = state.selection.main;
-  if (!sel.empty || sel.head < from || completionScope(state) !== scope) return false;
-  if (state.doc.sliceString(0, from) !== text.slice(0, from)) return false;
-  if (state.doc.sliceString(sel.head) !== text.slice(to)) return false;
+  if (!sel.empty || sel.head < from) return false;
+  // Surrounding text lengths [0..from) and [head..end) must match [0..from) and [to..end).
+  if (state.doc.length - text.length !== sel.head - to) return false;
+  if ((precomputedScope ?? completionScope(state)) !== scope) return false;
+
+  let surroundingUnchanged = false;
+  if (
+    changeHint &&
+    snapshot.lastDoc &&
+    snapshot.lastTo !== undefined &&
+    changeHint.startState.doc === snapshot.lastDoc
+  ) {
+    const prevTo = snapshot.lastTo;
+    let outside = false;
+    changeHint.changes.iterChangedRanges((fromA, toA) => {
+      if (fromA < from || toA > prevTo) outside = true;
+    });
+    if (outside) return false;
+    surroundingUnchanged = true;
+  }
+  if (!surroundingUnchanged) {
+    if (state.doc.sliceString(0, from) !== text.slice(0, from)) return false;
+    if (state.doc.sliceString(sel.head) !== text.slice(to)) return false;
+  }
+
   const prefix = state.doc.sliceString(from, sel.head);
   const original = text.slice(from, to);
   if (prefix === original) return true;

@@ -12,6 +12,15 @@ import type {
     JumpResponse,
     PreviewPositionResponse,
     CompileReason,
+    PageSvgResponse,
+    ExtensionInfo,
+    ExtensionInstallResult,
+    ExtensionScaffoldResult,
+    ExtensionSourcePreview,
+    EditorEffectPayload,
+    PresentationPlan,
+    SlideTransitionSpec,
+    ElementAnimationSpec,
     HtmlExportConfig,
     PdfExportConfig,
     PngExportConfig,
@@ -343,6 +352,13 @@ export function syncPreview() {
     return ResultAsync.fromPromise(invoke<void>('sync_preview'), toErrString);
 }
 
+export function getPageSvg(page: number, idPrefix?: string) {
+    return ResultAsync.fromPromise(
+        invoke<PageSvgResponse>('get_page_svg', { page, idPrefix: idPrefix ?? null }),
+        toErrString,
+    );
+}
+
 export function setZoom(scale: number) {
     return ResultAsync.fromPromise(invoke<void>('set_zoom', { scale }), toErrString);
 }
@@ -608,6 +624,23 @@ export function getTypstVersion() {
     return ResultAsync.fromPromise(invoke<string>('get_typst_version'), toErrString);
 }
 
+export interface ReleaseNotes {
+    version: string;
+    title: string | null;
+    body: string;
+    publishedAt: string | null;
+    url: string | null;
+    isNightly: boolean;
+}
+
+/** Release notes for `version` (defaults to this build's own version). */
+export function getReleaseNotes(version?: string) {
+    return ResultAsync.fromPromise(
+        invoke<ReleaseNotes>('get_release_notes', { version: version ?? null }),
+        toErrString,
+    );
+}
+
 // ─── Onboarding ─────────────────────────────────────────────────────────────────
 
 /** A single seed file for the onboarding workspace. */
@@ -638,6 +671,18 @@ export function setOnboardingCompleted(completed: boolean) {
     );
 }
 
+/** Last app version the user saw, used to surface What's New after an update. */
+export function getLastSeenVersion() {
+    return ResultAsync.fromPromise(invoke<string | null>('get_last_seen_version'), toErrString);
+}
+
+export function setLastSeenVersion(version: string) {
+    return ResultAsync.fromPromise(
+        invoke<void>('set_last_seen_version', { version }),
+        toErrString,
+    );
+}
+
 // ─── Settings ─────────────────────────────────────────────────────────────────
 
 export interface AppSettings {
@@ -652,6 +697,7 @@ export interface AppSettings {
     auto_check_updates: boolean;
     default_preview_zoom: number;
     default_preview_visible: boolean;
+    preview_renderer?: string;
     presentation_display: string | null;
     show_line_numbers: boolean;
     show_indentation_markers: boolean;
@@ -749,5 +795,147 @@ export function setGrammarFileEnabled(path: string, enabled: boolean) {
     return ResultAsync.fromPromise(
         invoke<GrammarConfig>('set_grammar_file_enabled', { path, enabled }),
         toErrString
+    );
+}
+
+// ─── Extensions ───────────────────────────────────────────────────────────────
+
+export function extensionsList() {
+    return ResultAsync.fromPromise(invoke<ExtensionInfo[]>('extensions_list'), toErrString);
+}
+
+export function extensionsReload() {
+    return ResultAsync.fromPromise(invoke<ExtensionInfo[]>('extensions_reload'), toErrString);
+}
+
+export function extensionsSetEnabled(id: string, enabled: boolean) {
+    return ResultAsync.fromPromise(
+        invoke<void>('extensions_set_enabled', { id, enabled }),
+        toErrString,
+    );
+}
+
+export function extensionsTrustWorkspace(id: string, contentHash: string) {
+    return ResultAsync.fromPromise(
+        invoke<void>('extensions_trust_workspace', { id, contentHash }),
+        toErrString,
+    );
+}
+
+export function extensionsRunCommand(extId: string, commandId: string, ctx: unknown) {
+    return ResultAsync.fromPromise(
+        invoke<EditorEffectPayload>('extensions_run_command', { extId, commandId, ctx }),
+        toErrString,
+    );
+}
+
+export function extensionsRunPaste(ctx: unknown) {
+    return ResultAsync.fromPromise(
+        invoke<EditorEffectPayload>('extensions_run_paste', { ctx }),
+        toErrString,
+    );
+}
+
+export function extensionsPresentationPlan() {
+    return ResultAsync.fromPromise(
+        invoke<PresentationPlan>('extensions_presentation_plan'),
+        toErrString,
+    );
+}
+
+export function extensionsPresentationTransition(
+    fromPage: number,
+    toPage: number,
+    direction: 'next' | 'prev',
+) {
+    return ResultAsync.fromPromise(
+        invoke<SlideTransitionSpec | null>('extensions_presentation_transition', {
+            fromPage,
+            toPage,
+            direction,
+        }),
+        toErrString,
+    );
+}
+
+export function extensionsPresentationAnimate(page: number, step: number) {
+    return ResultAsync.fromPromise(
+        invoke<ElementAnimationSpec[]>('extensions_presentation_animate', { page, step }),
+        toErrString,
+    );
+}
+
+export function extensionsOpenDir() {
+    return ResultAsync.fromPromise(invoke<string>('extensions_open_dir'), toErrString);
+}
+
+export function extensionsRevealPath(path: string) {
+    return ResultAsync.fromPromise(invoke<void>('extensions_reveal_path', { path }), toErrString);
+}
+
+export function extensionsSetSetting(id: string, key: string, value: unknown) {
+    return ResultAsync.fromPromise(
+        invoke<void>('extensions_set_setting', { id, key, value }),
+        toErrString,
+    );
+}
+
+export function extensionsResetSettings(id: string) {
+    return ResultAsync.fromPromise(
+        invoke<void>('extensions_reset_settings', { id }),
+        toErrString,
+    );
+}
+
+export function extensionsSetPasteOrder(order: string[]) {
+    return ResultAsync.fromPromise(
+        invoke<void>('extensions_set_paste_order', { order }),
+        toErrString,
+    );
+}
+
+export function extensionsCreateScaffold(
+    id: string,
+    name: string,
+    template: 'command' | 'paste' | 'presentation',
+    scope: 'user' | 'workspace',
+) {
+    return ResultAsync.fromPromise(
+        invoke<ExtensionScaffoldResult>('extensions_create_scaffold', {
+            id,
+            name,
+            template,
+            scope,
+        }),
+        toErrString,
+    );
+}
+
+export function extensionsForkBuiltin(id: string) {
+    return ResultAsync.fromPromise(
+        invoke<ExtensionScaffoldResult>('extensions_fork_builtin', { id }),
+        toErrString,
+    );
+}
+
+export function extensionsGetSource(id: string) {
+    return ResultAsync.fromPromise(
+        invoke<ExtensionSourcePreview>('extensions_get_source', { id }),
+        toErrString,
+    );
+}
+
+export function extensionsInstallFromGithub(
+    url: string,
+    scope: 'user' | 'workspace',
+    replace = false,
+) {
+    return ResultAsync.fromPromise(
+        invoke<ExtensionInstallResult>('extensions_install_from_github', {
+            url,
+            scope,
+            replace,
+        }),
+        toErrString,
     );
 }

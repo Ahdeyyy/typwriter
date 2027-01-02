@@ -59,8 +59,12 @@ pub fn objects_dir(workspace_root: &Path) -> PathBuf {
 /// single directory from blowing up — filesystems get slow when a directory
 /// holds tens of thousands of entries.
 pub fn object_path(workspace_root: &Path, hash: &str) -> PathBuf {
-    let (prefix, rest) = hash.split_at(2);
-    objects_dir(workspace_root).join(prefix).join(rest)
+    if hash.len() >= 2 && hash.is_ascii() {
+        let (prefix, rest) = hash.split_at(2);
+        objects_dir(workspace_root).join(prefix).join(rest)
+    } else {
+        objects_dir(workspace_root).join("_").join(hash)
+    }
 }
 
 /// Snapshot manifest filename: `<13-digit-ms>_<8char-id>.json`. The leading
@@ -68,6 +72,6 @@ pub fn object_path(workspace_root: &Path, hash: &str) -> PathBuf {
 /// so `list_history` doesn't have to open every file just to order them.
 pub fn snapshot_filename(created_at_ms: i64, id: &str) -> String {
     let ts = created_at_ms.max(0) as u64;
-    let id_short = &id[..id.len().min(8)];
+    let id_short: String = id.chars().take(8).collect();
     format!("{ts:013}_{id_short}.json")
 }

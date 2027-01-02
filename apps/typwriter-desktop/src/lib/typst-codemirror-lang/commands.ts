@@ -178,7 +178,7 @@ function toggleLinePrefix(detect: RegExp, marker: string): Command {
           to: line.from + m[0].length,
           insert: "",
         });
-      } else if (line.text.trim() !== "") {
+      } else if (line.text.trim() !== "" && !detect.test(line.text)) {
         changes.push({ from: line.from + indentLen, insert: marker });
       }
     }
@@ -215,6 +215,10 @@ export function continueList(view: EditorView): boolean {
   if (!m) return false;
 
   const [, indent, marker, numStr, gap, content] = m;
+  const contentStart = line.from + indent.length + marker.length + gap.length;
+  // Pressing Enter at column 0 or inside the list marker should behave as a
+  // normal newline rather than duplicating the marker into `- - item`.
+  if (sel.head < contentStart) return false;
 
   // Empty item → end the list: clear the line back to bare indentation.
   if (content.trim() === "") {

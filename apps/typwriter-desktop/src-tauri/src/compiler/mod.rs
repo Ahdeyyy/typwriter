@@ -12,14 +12,15 @@ mod page_diff;
 mod render;
 mod snapshot_world;
 
-pub use cache::{key_to_path, parse_key, zoom_to_bucket, PageCacheKey};
+pub use cache::{key_to_path, parse_key, parse_svg_key, zoom_to_bucket, PageCacheKey};
 pub use compile::{
     collect_workspace_diagnostics, compile_document, dedup_merge, CompileOutput,
     SerializedDiagnostic, WorkspaceDiagCache,
 };
-pub use diff::fingerprint_pages;
+pub use diff::{fingerprint_page, fingerprint_pages, PageFingerprint};
+pub use disk_cache::{open_default as open_disk_cache, DiskCache, ParsedManifest};
 pub use page_diff::{PageDiffEngine, PageDiffSide};
-pub use render::render_page;
+pub use render::{namespace_svg_ids, render_page, render_page_svg};
 
 use std::{
     sync::{
@@ -42,9 +43,23 @@ use crate::vcs::{CommitTrigger, SnapshotPolicy, VcsState};
 use crate::workspace::WorkspaceState;
 use crate::world::EditorWorld;
 use cache::PageCache;
-use disk_cache::DiskCache;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use lru::LruCache;
 use typst_layout::PagedDocument;
+
+/// Inline SVG payload for a single page, used by presentation mode to animate
+/// slides and `<g data-typst-label="...">` elements directly in the DOM.
+#[derive(Serialize, Clone, Debug)]
+pub struct PageSvgResponse {
+    pub page: usize,
+    pub fingerprint: String,
+    pub svg: String,
+    pub width_pt: f64,
+    pub height_pt: f64,
+}
+
+const SVG_CACHE_CAPACITY: usize = 256;
 
 // IPC payloads
 
@@ -266,27 +281,68 @@ fn parse_pdf_standard(s: &str) -> Result<typst_pdf::PdfStandards, String> {
 }
 
 /// How many pages the background render pass holds in memory at a time.
-const RENDER_BATCH: usize = 16;
+/// Smaller batches let adjacent pages emit sooner and let rapid typing cancel
+/// stale renders without waiting for 16 full page rasterizations.
+const RENDER_BATCH: usize = 8;
+
+/// Tasks sent to the dedicated background disk-cache writer thread so PNG
+/// persistence and manifest writes never sit on the live preview critical path
+/// or hold `page_cache.lock()`.
+enum DiskWriteTask {
+    Page {
+        dir: PathBuf,
+        key: PageCacheKey,
+        bytes: Arc<[u8]>,
+    },
+    Manifest {
+        root: PathBuf,
+        main_rel: String,
+        pages: Vec<Option<PageCacheKey>>,
+    },
+}
 
 #[derive(Default)]
 struct CompileQueueState {
     next_revision: u64,
 }
 
-/// Drain every pending request from `rx`, returning the most recent reason (or
-/// `None` if the channel was already empty).
-fn drain_latest(rx: &Receiver<CompileReason>) -> Option<CompileReason> {
-    let mut latest = None;
-    while let Ok(reason) = rx.try_recv() {
-        latest = Some(reason);
+/// Merge two queued compile reasons without letting a cheaper request (like
+/// `Zoom` or `Typing`) discard a pending full compile, workspace-diagnostics
+/// refresh, or post-compile snapshot.
+fn coalesce_reason(prev: CompileReason, next: CompileReason) -> CompileReason {
+    use CompileReason::*;
+    match (prev, next) {
+        // A full compile already renders at the latest `self.zoom`, so a
+        // subsequent `Zoom` must never downgrade a compile into a zoom-only
+        // reuse of the stale document.
+        (p, Zoom) if p != Zoom => p,
+        // Never let `Typing` drop a pending disk-backed diag refresh / snapshot.
+        (p @ (Save | Watcher | Explicit | MainFile), Typing) => p,
+        // Preserve `MainFile` warm-up semantics over non-disk-changing reasons.
+        (MainFile, _) => MainFile,
+        (_, n) => n,
     }
-    latest
 }
 
-/// Drain every pending request and return the most recent reason, falling back
-/// to `initial` if the channel was already empty.
+/// Drain every pending request from `rx`, coalescing reasons so a cheaper
+/// request (such as `Zoom`) never drops a queued compile or snapshot.
+fn drain_latest(rx: &Receiver<CompileReason>) -> Option<CompileReason> {
+    let mut merged: Option<CompileReason> = None;
+    while let Ok(reason) = rx.try_recv() {
+        merged = Some(match merged {
+            Some(prev) => coalesce_reason(prev, reason),
+            None => reason,
+        });
+    }
+    merged
+}
+
+/// Drain every pending request and coalesce it with `initial`.
 fn drain_latest_reason(rx: &Receiver<CompileReason>, initial: CompileReason) -> CompileReason {
-    drain_latest(rx).unwrap_or(initial)
+    match drain_latest(rx) {
+        Some(next) => coalesce_reason(initial, next),
+        None => initial,
+    }
 }
 
 pub struct PreviewPipeline {
@@ -312,11 +368,15 @@ pub struct PreviewPipeline {
     /// instead of the whole workspace.
     workspace_diag_cache: Mutex<WorkspaceDiagCache>,
     page_cache: Mutex<PageCache>,
+    /// Resolution-independent SVG cache keyed by `PageFingerprint`. Populated
+    /// lazily when SVG preview mode or inline presentation rendering asks for a
+    /// page so PNG-mode typing pays zero extra render cost.
+    svg_cache: Mutex<LruCache<PageFingerprint, Arc<str>>>,
     /// Persistent on-disk mirror of `page_cache`, scoped to the open workspace.
     /// `None` until a workspace is attached via [`Self::attach_disk_cache`].
     /// Lookups fall through to disk on in-memory LRU misses, and renders write
     /// to both layers so subsequent app sessions skip re-rendering.
-    disk_cache: Mutex<Option<DiskCache>>,
+    disk_cache: Arc<Mutex<Option<DiskCache>>>,
     /// Workspace root of the attached disk cache. Held so the preview manifest
     /// (which lives alongside the cached PNGs) can be read/written without
     /// threading the path through every call.
@@ -324,6 +384,11 @@ pub struct PreviewPipeline {
     // The most recently successfully compiled document.
     // Held so IDE features (hover, go-to-def, jump-from-click) can use it.
     pub last_document: Mutex<Option<Arc<PagedDocument>>>,
+    /// Fingerprints corresponding to `last_document`, cached so zoom-only
+    /// re-renders skip `typst::compile`, diagnostics, and re-fingerprinting.
+    last_fingerprints: Mutex<Option<Vec<PageFingerprint>>>,
+    /// Channel feeding the background disk-cache writer thread.
+    disk_writer_tx: Sender<DiskWriteTask>,
     app_handle: AppHandle,
     // Preview zoom: pixels per typst point. Default 2.0 (retina).
     pub zoom: Mutex<f32>,
@@ -357,15 +422,26 @@ pub struct PreviewPipeline {
 impl PreviewPipeline {
     pub fn new(world: Arc<EditorWorld>, app_handle: AppHandle, vcs: Arc<VcsState>) -> Self {
         let (compile_tx, compile_rx) = mpsc::channel();
+        let (disk_writer_tx, disk_writer_rx) = mpsc::channel::<DiskWriteTask>();
+        let disk_cache: Arc<Mutex<Option<DiskCache>>> = Arc::new(Mutex::new(None));
+        let disk_cache_bg = Arc::clone(&disk_cache);
+        let _ = thread::Builder::new()
+            .name("preview-disk-writer".into())
+            .spawn(move || Self::run_disk_writer(disk_cache_bg, disk_writer_rx));
         Self {
             world,
             last_emitted: Mutex::new(Vec::new()),
             workspace_diags: Mutex::new((Vec::new(), Vec::new())),
             workspace_diag_cache: Mutex::new(WorkspaceDiagCache::new()),
             page_cache: Mutex::new(PageCache::default()),
-            disk_cache: Mutex::new(None),
+            svg_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(SVG_CACHE_CAPACITY).expect("non-zero SVG cache capacity"),
+            )),
+            disk_cache,
             workspace_root: Mutex::new(None),
             last_document: Mutex::new(None),
+            last_fingerprints: Mutex::new(None),
+            disk_writer_tx,
             app_handle,
             zoom: Mutex::new(2.0),
             visible_page: Mutex::new(0),
@@ -385,6 +461,62 @@ impl PreviewPipeline {
         }
     }
 
+    fn run_disk_writer(
+        disk_cache: Arc<Mutex<Option<DiskCache>>>,
+        rx: Receiver<DiskWriteTask>,
+    ) {
+        while let Ok(first) = rx.recv() {
+            // Drain pending tasks so rapid consecutive manifest updates
+            // coalesce into a single write instead of rewriting JSON repeatedly.
+            let mut pages_to_write: Vec<(PathBuf, PageCacheKey, Arc<[u8]>)> = Vec::new();
+            let mut latest_manifest: Option<(PathBuf, String, Vec<Option<PageCacheKey>>)> = None;
+
+            let mut push_task = |task: DiskWriteTask| match task {
+                DiskWriteTask::Page { dir, key, bytes } => {
+                    pages_to_write.push((dir, key, bytes));
+                }
+                DiskWriteTask::Manifest {
+                    root,
+                    main_rel,
+                    pages,
+                } => {
+                    latest_manifest = Some((root, main_rel, pages));
+                }
+            };
+            push_task(first);
+            while let Ok(next) = rx.try_recv() {
+                push_task(next);
+            }
+
+            for (dir, key, bytes) in pages_to_write {
+                if !disk_cache::write_png_atomic(&dir, key, &bytes) {
+                    continue;
+                }
+                // Update LRU metadata under a brief lock; delete any evicted
+                // files outside the lock.
+                let evictions = {
+                    let mut guard = disk_cache.lock();
+                    if let Some(cache) = guard.as_mut() {
+                        if cache.dir() == dir {
+                            cache.track_and_collect_evictions(key, bytes.len() as u64)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for path in evictions {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+
+            if let Some((root, main_rel, pages)) = latest_manifest {
+                disk_cache::write_manifest(&root, &main_rel, &pages);
+            }
+        }
+    }
+
     pub fn start_worker(self: &Arc<Self>) {
         let Some(rx) = self.compile_rx.lock().take() else {
             return;
@@ -401,8 +533,13 @@ impl PreviewPipeline {
         // persistent layer and its keys (content-hash + zoom) are immune to
         // accidental collision with stale state.
         self.page_cache.lock().clear();
+        self.svg_cache.lock().clear();
         *self.last_emitted.lock() = Vec::new();
         *self.last_document.lock() = None;
+        *self.last_fingerprints.lock() = None;
+        // Drop dead comemo memoization entries from the previous workspace/file
+        // so switching sessions doesn't leak gigabytes of stale frames.
+        typst::comemo::evict(0);
         // The incoming workspace/main file inherits no staleness from the old one.
         self.last_compile_failed.store(false, Ordering::Release);
         // Drop cached cross-file diagnostics: they belong to the previous
@@ -412,30 +549,35 @@ impl PreviewPipeline {
         self.workspace_diag_cache.lock().clear();
     }
 
-    /// Bind the persistent on-disk cache to a workspace root. Subsequent
-    /// renders write PNGs into `<root>/.typwriter/cache/previews/`, and
-    /// page-byte lookups fall through to disk on LRU misses. Existing files
-    /// in that directory are picked up — that's what makes re-opening a
-    /// workspace serve the preview without recompiling.
-    pub fn attach_disk_cache(&self, workspace_root: &Path) {
-        let cache = disk_cache::open_default(workspace_root);
+    /// Bind a pre-opened disk cache to a workspace root (lets `open_folder` /
+    /// `open_document` run the directory scan BEFORE taking `session_gate.write()`).
+    pub fn attach_prepared_disk_cache(&self, workspace_root: &Path, cache: DiskCache) {
         *self.disk_cache.lock() = Some(cache);
         *self.workspace_root.lock() = Some(workspace_root.to_path_buf());
     }
 
+    /// Bind the persistent on-disk cache to a workspace root. Subsequent
+    /// renders write PNGs into `<root>/.typwriter/cache/previews/`, and
+    /// page-byte lookups fall through to disk on LRU misses.
+    #[allow(dead_code)]
+    pub fn attach_disk_cache(&self, workspace_root: &Path) {
+        let (cache, _) = disk_cache::open_default(workspace_root);
+        self.attach_prepared_disk_cache(workspace_root, cache);
+    }
+
     /// Paint the previously-rendered preview from disk *before* the next compile
-    /// runs. Reads the manifest written by the last successful compile; if it's
-    /// for `main_rel` and its pages still have bytes on disk, emits them and
-    /// seeds `last_emitted` so the subsequent (font-blocked) compile reconciles
-    /// via the normal diff instead of re-emitting unchanged pages.
-    ///
-    /// This is what lets a re-opened workspace show its preview immediately
-    /// while fonts load and the document recompiles in the background.
-    pub fn restore_preview(&self, main_rel: &str) {
-        let Some(root) = self.workspace_root.lock().clone() else {
-            return;
-        };
-        let Some((manifest_main, pages)) = disk_cache::read_manifest(&root) else {
+    /// runs, reusing an already-parsed manifest when available so workspace open
+    /// never reads `preview-manifest.json` twice.
+    pub fn restore_preview_with_manifest(
+        &self,
+        main_rel: &str,
+        manifest: Option<ParsedManifest>,
+    ) {
+        let manifest = manifest.or_else(|| {
+            let root = self.workspace_root.lock().clone()?;
+            disk_cache::read_manifest(&root)
+        });
+        let Some((manifest_main, pages)) = manifest else {
             return;
         };
         if manifest_main != main_rel || pages.is_empty() {
@@ -444,37 +586,45 @@ impl PreviewPipeline {
 
         let count = pages.len();
         let mut emitted: Vec<Option<PageCacheKey>> = vec![None; count];
-        let mut painted = 0usize;
+        let mut to_emit: Vec<(usize, PageCacheKey)> = Vec::with_capacity(count);
         {
             let mut disk = self.disk_cache.lock();
             let Some(disk) = disk.as_mut() else {
                 return;
             };
-            let _ = self
-                .app_handle
-                .emit("preview:total-pages", TotalPagesPayload { count });
             for (idx, slot) in pages.iter().enumerate() {
                 let Some(key) = slot else { continue };
                 if !disk.contains(*key) {
                     continue;
                 }
-                let _ = self.app_handle.emit(
-                    "preview:page-updated",
-                    PageUpdatedPayload {
-                        index: idx,
-                        fingerprint: key_to_path(*key),
-                    },
-                );
                 emitted[idx] = Some(*key);
-                painted += 1;
+                to_emit.push((idx, *key));
             }
         }
 
-        if painted == 0 {
+        if to_emit.is_empty() {
             return;
         }
+        let painted = to_emit.len();
         *self.last_emitted.lock() = emitted;
+        let _ = self
+            .app_handle
+            .emit("preview:total-pages", TotalPagesPayload { count });
+        for (idx, key) in to_emit {
+            let _ = self.app_handle.emit(
+                "preview:page-updated",
+                PageUpdatedPayload {
+                    index: idx,
+                    fingerprint: key_to_path(key),
+                },
+            );
+        }
         info!("restore_preview: painted {painted}/{count} cached page(s) for main={main_rel:?}");
+    }
+
+    #[allow(dead_code)]
+    pub fn restore_preview(&self, main_rel: &str) {
+        self.restore_preview_with_manifest(main_rel, None);
     }
 
     /// Re-emit total-pages and every previously-emitted page key. Used when a
@@ -508,21 +658,101 @@ impl PreviewPipeline {
         }
     }
 
+    /// Non-blocking in-memory LRU check for SVG markup.
+    pub fn try_page_svg_in_memory(&self, fp: PageFingerprint) -> Option<Arc<str>> {
+        self.svg_cache.try_lock()?.get(&fp).cloned()
+    }
+
+    fn get_or_render_svg(&self, fp: PageFingerprint, page: &typst_layout::Page) -> Arc<str> {
+        if let Some(cached) = self.svg_cache.lock().get(&fp).cloned() {
+            return cached;
+        }
+        let svg: Arc<str> = Arc::from(render_page_svg(page));
+        self.svg_cache.lock().put(fp, Arc::clone(&svg));
+        svg
+    }
+
+    /// Look up or lazily render SVG markup for a page fingerprint.
+    pub fn page_svg(&self, fp: PageFingerprint) -> Option<Arc<str>> {
+        if let Some(svg) = self.svg_cache.lock().get(&fp).cloned() {
+            return Some(svg);
+        }
+        let doc = self.last_document.lock().clone()?;
+        let fps = self.last_fingerprints.lock().clone()?;
+        let page_idx = fps.iter().position(|&candidate| candidate == fp)?;
+        let page = doc.pages().get(page_idx)?;
+        Some(self.get_or_render_svg(fp, page))
+    }
+
+    /// Fetch an inline SVG string for `page_index`, optionally prefixing its
+    /// `<defs>` IDs so multiple slides can coexist in the presentation DOM.
+    pub fn page_svg_inline(
+        &self,
+        page_index: usize,
+        id_prefix: Option<&str>,
+    ) -> Result<PageSvgResponse, String> {
+        let doc = self
+            .last_document
+            .lock()
+            .clone()
+            .ok_or_else(|| "No compiled document available".to_string())?;
+        let page = doc
+            .pages()
+            .get(page_index)
+            .ok_or_else(|| format!("Page index {page_index} out of bounds"))?;
+        let fp = self
+            .last_fingerprints
+            .lock()
+            .as_ref()
+            .and_then(|fps| fps.get(page_index).copied())
+            .unwrap_or_else(|| fingerprint_page(page));
+        let raw_svg = self.get_or_render_svg(fp, page);
+        let svg = match id_prefix {
+            Some(prefix) if !prefix.is_empty() => namespace_svg_ids(&raw_svg, prefix),
+            _ => raw_svg.to_string(),
+        };
+        let size = page.frame.size();
+        Ok(PageSvgResponse {
+            page: page_index,
+            fingerprint: format!("{fp:032x}"),
+            svg,
+            width_pt: size.x.to_pt(),
+            height_pt: size.y.to_pt(),
+        })
+    }
+
+    /// Non-blocking in-memory LRU check used by `previewimg://` to serve hot
+    /// pages immediately without even spawning a blocking threadpool task.
+    pub fn try_page_bytes_in_memory(&self, key: PageCacheKey) -> Option<Arc<[u8]>> {
+        self.page_cache.try_lock()?.get(key)
+    }
+
     /// Look up the PNG bytes for a cache key. Used by the `previewimg`
     /// URI scheme handler to serve images to the webview without going
     /// through the JS bridge.
     ///
-    /// Lookup order: in-memory LRU → on-disk cache. A disk hit re-hydrates the
-    /// LRU so a hot key stops hitting the filesystem after the first request.
-    pub fn page_bytes(&self, key: PageCacheKey) -> Option<Vec<u8>> {
-        if let Some(bytes) = self.page_cache.lock().get(key).cloned() {
+    /// Lookup order: in-memory LRU → on-disk cache. The `disk_cache` lock is
+    /// released BEFORE calling `fs::read` so concurrent WebView2 image fetches
+    /// read from disk in parallel instead of serializing behind one mutex.
+    pub fn page_bytes(&self, key: PageCacheKey) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self.page_cache.lock().get(key) {
             return Some(bytes);
         }
-        let bytes = {
+        let path = {
             let mut disk = self.disk_cache.lock();
-            disk.as_mut()?.get(key)?
+            disk.as_mut()?.path_if_present(key)?
         };
-        self.page_cache.lock().insert(key, bytes.clone());
+        let bytes: Arc<[u8]> = match std::fs::read(&path) {
+            Ok(raw) => Arc::from(raw),
+            Err(err) => {
+                warn!("DiskCache::get: read failed path={path:?} err=\"{err}\"");
+                if let Some(disk) = self.disk_cache.lock().as_mut() {
+                    disk.forget(key);
+                }
+                return None;
+            }
+        };
+        self.page_cache.lock().insert(key, Arc::clone(&bytes));
         Some(bytes)
     }
 
@@ -653,6 +883,7 @@ impl PreviewPipeline {
         }
         *self.last_emitted.lock() = Vec::new();
         *self.last_document.lock() = None;
+        *self.last_fingerprints.lock() = None;
         // Nothing is on screen to be stale.
         self.last_compile_failed.store(false, Ordering::Release);
     }
@@ -660,7 +891,7 @@ impl PreviewPipeline {
     fn compile_and_emit(&self, revision: u64, reason: CompileReason, request_mark: u64) {
         let _session = self.world.session_gate.read();
         let t = Instant::now();
-        info!("request_compile: starting revision={revision} reason={reason:?}");
+        log::debug!("request_compile: starting revision={revision} reason={reason:?}");
 
         // With no main file set, typst would synthesise "cannot find main file"
         // errors on every cycle. Clear preview + diagnostics and bail.
@@ -680,100 +911,112 @@ impl PreviewPipeline {
             return;
         }
 
-        // Fonts load lazily (first workspace open). Make sure the search has
-        // been kicked off and block until a font set is installed — compiling
-        // against the empty fallback book would render fonts-less pages and
-        // cache them to disk. The wait is usually already satisfied because the
-        // search was started at workspace-open time and overlapped the rest of
-        // the open path.
-        self.world.ensure_fonts_loading();
-        self.world.wait_until_fonts_loaded();
-        let font_wait_ms = t.elapsed().as_secs_f64() * 1000.0;
-        if font_wait_ms >= 50.0 {
-            info!("compile revision={revision} reason={reason:?} waited {font_wait_ms:.1}ms for fonts");
-        }
-
-        let CompileOutput {
-            document,
-            errors: main_errors,
-            warnings: main_warnings,
-        } = compile_document(&*self.world);
-
-        let compile_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-        if !main_errors.is_empty() {
-            warn!(
-                "compile revision={revision} reason={reason:?} finished with {} error(s), {} warning(s) ({compile_ms:.1}ms)",
-                main_errors.len(),
-                main_warnings.len(),
-            );
+        // Fast path for Zoom: nothing in the source changed, so if we already
+        // hold a laid-out document + fingerprints, skip `typst::compile`,
+        // diagnostics, and re-fingerprinting completely and jump straight to
+        // rendering missing pages at the new scale.
+        let cached_zoom_state = if reason == CompileReason::Zoom {
+            let doc = self.last_document.lock().clone();
+            let fps = self.last_fingerprints.lock().clone();
+            doc.zip(fps)
         } else {
-            info!(
-                "compile revision={revision} reason={reason:?} ok with {} warning(s) ({compile_ms:.1}ms)",
-                main_warnings.len(),
-            );
-        }
+            None
+        };
 
-        // The session is being replaced (another workspace or document is
-        // opening and is waiting on the gate we hold). Everything below would
-        // be invalidated the moment it gets in, so let it in now.
-        if self.world.session_change_pending() {
-            info!("compile revision={revision} reason={reason:?} abandoned — session is changing");
-            return;
-        }
+        let (doc_arc, new_fps, main_errors, main_warnings) = if let Some((doc, fps)) =
+            cached_zoom_state
+        {
+            (doc, fps, Vec::new(), Vec::new())
+        } else {
+            // Fonts load lazily (first workspace open). Wait cancellably so a
+            // workspace switch never stalls waiting out a cold font scan.
+            self.world.ensure_fonts_loading();
+            if !self.world.wait_until_fonts_loaded_cancellable() {
+                info!("compile revision={revision} reason={reason:?} abandoned while waiting for fonts — session is changing");
+                return;
+            }
+            let font_wait_ms = t.elapsed().as_secs_f64() * 1000.0;
+            if font_wait_ms >= 50.0 {
+                info!("compile revision={revision} reason={reason:?} waited {font_wait_ms:.1}ms for fonts");
+            }
 
-        // Diagnostics from other .typ files not reachable from the main file.
-        // Recomputing this fully recompiles every other file (seconds, cold,
-        // on a workspace with a few large documents), so it is only *marked*
-        // due here — for reasons that can change those files — and done by
-        // `refresh_workspace_diags` once the pages are out. Until then, and
-        // for Typing/Zoom, the main compile's diagnostics go out merged with
-        // the cached extras so the emitted set stays complete.
-        if refreshes_workspace_diags(reason) {
-            self.workspace_diags_dirty.store(true, Ordering::Release);
-        }
-        self.emit_diagnostics(&main_errors, &main_warnings);
+            let CompileOutput {
+                document,
+                errors: main_errors,
+                warnings: main_warnings,
+            } = compile_document(&*self.world);
 
-        let doc = match document {
-            Some(doc) => doc,
-            None => {
-                // No pages to render, so nothing to keep the refresh behind.
-                self.refresh_workspace_diags(
-                    revision,
-                    reason,
-                    request_mark,
-                    &main_errors,
-                    &main_warnings,
+            let compile_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            if !main_errors.is_empty() {
+                warn!(
+                    "compile revision={revision} reason={reason:?} finished with {} error(s), {} warning(s) ({compile_ms:.1}ms)",
+                    main_errors.len(),
+                    main_warnings.len(),
                 );
-                // Deliberately keep the last good render on screen instead of
-                // clearing it. Blanking costs more than the staleness: the
-                // frontend's scroll container collapses to zero height, so the
-                // recovering compile re-seeds its page counter from scrollTop 0
-                // and throws the reader back to page 1. Holding `last_emitted`
-                // also lets that compile diff against it and re-emit only the
-                // pages that actually changed (no reflow, no full re-decode),
-                // and holding `last_document` keeps click-to-source and
-                // cursor-sync alive while the document is broken — precisely
-                // when the user is navigating to fix it. The errors themselves
-                // went out on `compile:diagnostics` above, and the `stale` flag
-                // on the next compile-state event labels the pane.
-                self.last_compile_failed.store(true, Ordering::Release);
+            } else {
                 info!(
-                    "compile revision={revision} reason={reason:?} produced no document, keeping last render ({:.1}ms)",
-                    t.elapsed().as_secs_f64() * 1000.0
+                    "compile revision={revision} reason={reason:?} ok with {} warning(s) ({compile_ms:.1}ms)",
+                    main_warnings.len(),
+                );
+            }
+
+            // Evict old comemo memoization entries (matching typst-cli's watch
+            // loop) so RAM stays bounded across long sessions without hurting
+            // incremental hit rates.
+            typst::comemo::evict(10);
+
+            if self.world.session_change_pending() {
+                info!(
+                    "compile revision={revision} reason={reason:?} abandoned — session is changing"
                 );
                 return;
             }
+
+            if refreshes_workspace_diags(reason) {
+                self.workspace_diags_dirty.store(true, Ordering::Release);
+            }
+            self.emit_diagnostics(&main_errors, &main_warnings);
+
+            let doc = match document {
+                Some(doc) => doc,
+                None => {
+                    self.refresh_workspace_diags(
+                        revision,
+                        reason,
+                        request_mark,
+                        &main_errors,
+                        &main_warnings,
+                    );
+                    self.last_compile_failed.store(true, Ordering::Release);
+                    info!(
+                        "compile revision={revision} reason={reason:?} produced no document, keeping last render ({:.1}ms)",
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                    return;
+                }
+            };
+            self.last_compile_failed.store(false, Ordering::Release);
+
+            if self.is_stale_request(request_mark) {
+                info!("compile revision={revision} reason={reason:?} skipped stale render");
+                let fps = fingerprint_pages(&doc);
+                *self.last_document.lock() = Some(Arc::new(doc));
+                *self.last_fingerprints.lock() = Some(fps);
+                return;
+            }
+
+            let fps = fingerprint_pages(&doc);
+            (Arc::new(doc), fps, main_errors, main_warnings)
         };
-        self.last_compile_failed.store(false, Ordering::Release);
 
-        if self.is_stale_request(request_mark) {
-            info!("compile revision={revision} reason={reason:?} skipped stale render");
-            *self.last_document.lock() = Some(Arc::new(doc));
-            return;
-        }
+        // Publish the freshly compiled document and its fingerprints BEFORE
+        // emitting any `preview:page-updated` events so immediate SVG requests
+        // (`previewimg://.../{fp}.svg` and `get_page_svg`) never 404 against
+        // stale previous-compile state.
+        *self.last_document.lock() = Some(Arc::clone(&doc_arc));
+        *self.last_fingerprints.lock() = Some(new_fps.clone());
 
-        let new_fps = fingerprint_pages(&doc);
         let zoom = *self.zoom.lock();
         let zoom_bucket = zoom_to_bucket(zoom);
         let visible_page = *self.visible_page.lock();
@@ -781,9 +1024,7 @@ impl PreviewPipeline {
         // Snapshot the previous emit state (per slot). `new_emitted` is the
         // *working copy* we mutate as we successfully emit; it gets committed
         // to `self.last_emitted` exactly once, at the end of this function or
-        // at any stale-request exit. This is what fixes the blank-pages bug:
-        // an aborted compile no longer leaves the canonical state ahead of
-        // what the frontend has actually been told.
+        // at any stale-request exit.
         let prev_emitted: Vec<Option<PageCacheKey>> = self.last_emitted.lock().clone();
         let mut new_emitted: Vec<Option<PageCacheKey>> = Vec::with_capacity(new_fps.len());
         for i in 0..new_fps.len() {
@@ -791,49 +1032,34 @@ impl PreviewPipeline {
         }
         let removed_count = prev_emitted.len().saturating_sub(new_fps.len());
 
-        // Page-count change is the backend half of the "preview jumps" story:
-        // a different page count makes the frontend grow/shrink its scroll
-        // container. Log it explicitly so the trace timeline lines up with the
-        // frontend `event:total-pages` line.
-        info!(
+        log::debug!(
             "emit: revision={revision} reason={reason:?} total_pages={} prev_total={} removed={removed_count} visible={visible_page} zoom_bucket={zoom_bucket}",
             new_fps.len(),
             prev_emitted.len(),
         );
 
-        let _ = self.app_handle.emit(
-            "preview:total-pages",
-            TotalPagesPayload {
-                count: new_fps.len(),
-            },
-        );
+        // Only announce `total-pages` when the page count actually changed (or
+        // on initial emit), avoiding redundant IPC + frontend array checks on
+        // every keystroke.
+        if new_fps.len() != prev_emitted.len() {
+            let _ = self.app_handle.emit(
+                "preview:total-pages",
+                TotalPagesPayload {
+                    count: new_fps.len(),
+                },
+            );
+        }
 
         for i in (new_fps.len()..new_fps.len() + removed_count).rev() {
-            info!("emit: page-removed index={i} (revision={revision})");
+            log::debug!("emit: page-removed index={i} (revision={revision})");
             let _ = self
                 .app_handle
                 .emit("preview:page-removed", PageRemovedPayload { index: i });
         }
 
-        // A slot needs (re-)emission if either:
-        //   (a) the target key `(fp, zoom)` differs from what we last told
-        //       the frontend, OR
-        //   (b) the LRU has since evicted bytes for the previously-emitted
-        //       key (the frontend would 404 on fetch) and the disk cache
-        //       also doesn't have the bytes.
-        //
-        // The eviction case turns the otherwise quiet "nothing changed"
-        // path into a real recovery: a zoom + idle period that evicted
-        // cached pages will re-render them on the next compile cycle.
-        //
-        // "Bytes available" combines in-memory LRU and on-disk cache; a disk
-        // hit counts as a cache hit (no re-render needed) because the URI
-        // handler will lazily hydrate the LRU on the next fetch. This is
-        // what makes re-opening a workspace serve the preview without
-        // recompiling every page.
         let mut cache_hits: Vec<usize> = Vec::new();
         let mut cache_misses: Vec<usize> = Vec::new();
-        {
+        let disk_dir: Option<PathBuf> = {
             let cache = self.page_cache.lock();
             let mut disk = self.disk_cache.lock();
             for i in 0..new_fps.len() {
@@ -843,9 +1069,6 @@ impl PreviewPipeline {
                 let has_bytes = in_lru || on_disk;
                 let already_emitted = prev_emitted.get(i).copied().flatten() == Some(target);
                 if already_emitted && has_bytes {
-                    // Frontend already has this key and the bytes are still
-                    // reachable (LRU or disk). Nothing to do; new_emitted[i]
-                    // is already correct (copied from prev_emitted above).
                     continue;
                 }
                 if has_bytes {
@@ -854,25 +1077,22 @@ impl PreviewPipeline {
                     cache_misses.push(i);
                 }
             }
-        }
+            disk.as_ref().map(|d| d.dir().to_path_buf())
+        };
 
-        // Per-compile emit breakdown: how many slots are reused-as-is vs.
-        // re-emitted from cache vs. re-rendered. `re_emitted`/`re_rendered`
-        // are the page-updated events the frontend will receive — i.e. the
-        // images that swap, which is what can shift a skeleton→image height.
-        info!(
+        log::debug!(
             "emit: revision={revision} reason={reason:?} re_emitted_from_cache={} need_render={} (of {} pages, removed={removed_count})",
             cache_hits.len(),
             cache_misses.len(),
             new_fps.len(),
         );
 
-        // Render the visible page first, then everything else.
-        cache_hits.sort_by_key(|idx| if *idx == visible_page { 0 } else { 1 });
+        // Emit visible window hits first, then outwards.
+        cache_hits.sort_by_key(|&idx| idx.abs_diff(visible_page));
 
         for idx in cache_hits {
             if self.is_stale_request(request_mark) {
-                info!("compile revision={revision} reason={reason:?} stopped stale cache emit");
+                log::debug!("compile revision={revision} reason={reason:?} stopped stale cache emit");
                 *self.last_emitted.lock() = new_emitted;
                 return;
             }
@@ -888,30 +1108,32 @@ impl PreviewPipeline {
         }
 
         let render_t = Instant::now();
-        let (priority_misses, mut rest_misses): (Vec<usize>, Vec<usize>) = cache_misses
+        // Prioritize the visible page AND its immediate neighbors (visible±1)
+        // so the entire viewport renders immediately without waiting for a full
+        // background batch.
+        let (mut priority_misses, mut rest_misses): (Vec<usize>, Vec<usize>) = cache_misses
             .into_iter()
-            .partition(|&idx| idx == visible_page);
-
-        // Render outwards from the page on screen; in index order a long
-        // document makes the user wait for pages they aren't looking at.
+            .partition(|&idx| idx.abs_diff(visible_page) <= 1);
+        priority_misses.sort_by_key(|&idx| idx.abs_diff(visible_page));
         rest_misses.sort_by_key(|&idx| idx.abs_diff(visible_page));
 
         for idx in &priority_misses {
             if self.is_stale_request(request_mark) {
-                info!(
+                log::debug!(
                     "compile revision={revision} reason={reason:?} stopped stale priority render"
                 );
                 *self.last_emitted.lock() = new_emitted;
                 return;
             }
             let key: PageCacheKey = (new_fps[*idx], zoom_bucket);
-            let page = &doc.pages()[*idx];
+            let page = &doc_arc.pages()[*idx];
             match render_page(page, zoom) {
                 Ok(png) => {
-                    if let Some(disk) = self.disk_cache.lock().as_mut() {
-                        disk.insert(key, &png);
-                    }
-                    self.page_cache.lock().insert(key, png);
+                    let bytes: Arc<[u8]> = Arc::from(png);
+                    // Insert into RAM cache and emit IMMEDIATELY; persist to
+                    // disk asynchronously so disk I/O / AV scanners never add
+                    // latency to time-to-first-pixel.
+                    self.page_cache.lock().insert(key, Arc::clone(&bytes));
                     let _ = self.app_handle.emit(
                         "preview:page-updated",
                         PageUpdatedPayload {
@@ -920,29 +1142,38 @@ impl PreviewPipeline {
                         },
                     );
                     new_emitted[*idx] = Some(key);
+                    if let Some(dir) = &disk_dir {
+                        let _ = self.disk_writer_tx.send(DiskWriteTask::Page {
+                            dir: dir.clone(),
+                            key,
+                            bytes,
+                        });
+                    }
                 }
                 Err(err) => error!("render error page={idx} err=\"{err}\""),
             }
         }
 
-        // Batched rather than one `collect()` over every page: that would hold
-        // the whole document's PNGs in memory until the last one finished, and
-        // publish nothing until then.
         for batch in rest_misses.chunks(RENDER_BATCH) {
             if self.is_stale_request(request_mark) {
-                info!(
+                log::debug!(
                     "compile revision={revision} reason={reason:?} skipped stale background render"
                 );
                 *self.last_emitted.lock() = new_emitted;
                 return;
             }
-            let rendered: Vec<(usize, PageCacheKey, Vec<u8>)> = batch
+            let rendered: Vec<(usize, PageCacheKey, Arc<[u8]>)> = batch
                 .par_iter()
                 .filter_map(|&idx| {
+                    // Abort remaining renders in the batch immediately when a
+                    // newer keystroke arrives.
+                    if self.is_stale_request(request_mark) {
+                        return None;
+                    }
                     let key: PageCacheKey = (new_fps[idx], zoom_bucket);
-                    let page = &doc.pages()[idx];
+                    let page = &doc_arc.pages()[idx];
                     match render_page(page, zoom) {
-                        Ok(png) => Some((idx, key, png)),
+                        Ok(png) => Some((idx, key, Arc::from(png))),
                         Err(err) => {
                             error!("render error page={idx} err=\"{err}\"");
                             None
@@ -951,21 +1182,27 @@ impl PreviewPipeline {
                 })
                 .collect();
 
-            let mut cache = self.page_cache.lock();
-            for (idx, key, png) in rendered {
+            if self.is_stale_request(request_mark) {
+                log::debug!("compile revision={revision} reason={reason:?} stopped stale page emit");
+                *self.last_emitted.lock() = new_emitted;
+                return;
+            }
+
+            // Insert all rendered pages under a brief RAM-only lock, then
+            // release the lock BEFORE emitting IPC events or queuing disk
+            // writes so `previewimg://` requests never stall.
+            {
+                let mut cache = self.page_cache.lock();
+                for &(_, key, ref bytes) in &rendered {
+                    cache.insert(key, Arc::clone(bytes));
+                }
+            }
+
+            for (idx, key, bytes) in rendered {
                 if self.is_stale_request(request_mark) {
-                    info!("compile revision={revision} reason={reason:?} stopped stale page emit");
-                    drop(cache);
                     *self.last_emitted.lock() = new_emitted;
                     return;
                 }
-                // Disk write first (with bytes still owned by us) so the LRU
-                // insert can consume `png`. Order is functionally irrelevant
-                // — both layers see the same key on success.
-                if let Some(disk) = self.disk_cache.lock().as_mut() {
-                    disk.insert(key, &png);
-                }
-                cache.insert(key, png);
                 let _ = self.app_handle.emit(
                     "preview:page-updated",
                     PageUpdatedPayload {
@@ -974,44 +1211,53 @@ impl PreviewPipeline {
                     },
                 );
                 new_emitted[idx] = Some(key);
+                if let Some(dir) = &disk_dir {
+                    let _ = self.disk_writer_tx.send(DiskWriteTask::Page {
+                        dir: dir.clone(),
+                        key,
+                        bytes,
+                    });
+                }
             }
         }
 
         let render_ms = render_t.elapsed().as_secs_f64() * 1000.0;
 
-        // Persist the page manifest (best effort) so the next open can paint
-        // this preview from disk before the font-blocked recompile finishes.
-        if new_emitted.iter().any(Option::is_some) {
+        // Persist the page manifest asynchronously, and only when the emitted
+        // page sequence actually changed.
+        if new_emitted != prev_emitted && new_emitted.iter().any(Option::is_some) {
             if let (Some(root), Some(main_rel)) =
                 (self.workspace_root.lock().clone(), self.world.main_rel())
             {
-                disk_cache::write_manifest(&root, &main_rel, &new_emitted);
+                let _ = self.disk_writer_tx.send(DiskWriteTask::Manifest {
+                    root,
+                    main_rel,
+                    pages: new_emitted.clone(),
+                });
             }
         }
 
+        let first_page_fp = new_fps.first().copied();
         *self.last_emitted.lock() = new_emitted;
-        *self.last_document.lock() = Some(Arc::new(doc));
+        *self.last_document.lock() = Some(Arc::clone(&doc_arc));
+        *self.last_fingerprints.lock() = Some(new_fps);
 
-        // Generate thumbnail when the workspace is opened and the main file is compiled.
+        // Generate thumbnail asynchronously when the workspace is opened and
+        // the main file finishes compiling.
         if reason == CompileReason::MainFile {
             if let Some(ws) = self.app_handle.try_state::<Arc<WorkspaceState>>() {
-                ws.generate_thumbnail();
+                ws.spawn_generate_thumbnail(first_page_fp);
             }
         }
 
-        // Queue a "compile succeeded" restore point; the snapshot itself is
-        // taken on the VCS worker, never on this thread. We deliberately
-        // skip Zoom (purely a render change) and MainFile (just opened the
-        // workspace, the initial-commit hook already covered it). The
-        // dedupe inside `commit_if_changed` makes this a no-op when the
-        // working tree hasn't changed since the last commit (e.g. when save
-        // already committed a moment ago).
+        // Queue a "compile succeeded" restore point on disk-backed compiles
+        // only. `Typing` lives purely in memory (shadow buffers) — walking the
+        // disk workspace on every keystroke compile only wastes I/O; auto-save
+        // / Ctrl+S (`Save`) and external edits (`Watcher`) cover every on-disk
+        // state.
         let should_snapshot = matches!(
             reason,
-            CompileReason::Typing
-                | CompileReason::Save
-                | CompileReason::Watcher
-                | CompileReason::Explicit
+            CompileReason::Save | CompileReason::Watcher | CompileReason::Explicit
         );
         if should_snapshot {
             let policy = self
@@ -1027,7 +1273,15 @@ impl PreviewPipeline {
         }
 
         // Last, now that the preview is up to date.
-        self.refresh_workspace_diags(revision, reason, request_mark, &main_errors, &main_warnings);
+        if reason != CompileReason::Zoom {
+            self.refresh_workspace_diags(
+                revision,
+                reason,
+                request_mark,
+                &main_errors,
+                &main_warnings,
+            );
+        }
 
         info!(
             "compile revision={revision} reason={reason:?} done ({render_ms:.1}ms render, {:.1}ms total)",
@@ -1086,16 +1340,17 @@ impl PreviewPipeline {
         }
         let t = Instant::now();
         info!("compile revision={revision} reason={reason:?} refreshing workspace diagnostics");
-        // Checked between files, so a workspace switch waits for at most the
-        // compiles already running rather than the whole walk.
+        // Checked between files, so a newer keystroke OR a workspace switch
+        // stops workspace diagnostics immediately instead of blocking live preview.
         let Some(fresh) = collect_workspace_diagnostics(
             &*self.world,
             &self.workspace_diag_cache,
-            &|| self.world.session_change_pending(),
+            &|| self.is_stale_request(request_mark),
         ) else {
-            info!("compile revision={revision} reason={reason:?} workspace diagnostics abandoned — session is changing");
+            info!("compile revision={revision} reason={reason:?} workspace diagnostics abandoned — superseded");
             return;
         };
+        typst::comemo::evict(10);
         *self.workspace_diags.lock() = fresh;
         self.workspace_diags_dirty.store(false, Ordering::Release);
         self.emit_diagnostics(main_errors, main_warnings);
@@ -1155,9 +1410,33 @@ impl PreviewPipeline {
             _ => typst_pdf::PdfStandards::default(),
         };
 
+        let custom_title = config
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let custom_author = config
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let owned_doc = if custom_title.is_some() || custom_author.is_some() {
+            let mut cloned = (*doc).clone();
+            if let Some(title) = custom_title {
+                cloned.info_mut().title = Some(title.into());
+            }
+            if let Some(author) = custom_author {
+                cloned.info_mut().author = vec![author.into()];
+            }
+            Some(cloned)
+        } else {
+            None
+        };
+        let doc_ref: &PagedDocument = owned_doc.as_ref().unwrap_or(&doc);
+
         let timestamp = if config.include_date.unwrap_or(false) {
             use chrono::{Datelike, Timelike};
-            let now = chrono::Local::now();
+            let now = chrono::Utc::now();
             typst::foundations::Datetime::from_ymd_hms(
                 now.year(),
                 now.month() as u8,
@@ -1183,7 +1462,7 @@ impl PreviewPipeline {
             pretty: config.pretty.unwrap_or(false),
         };
 
-        typst_pdf::pdf(&doc, &options).map_err(|e| {
+        typst_pdf::pdf(doc_ref, &options).map_err(|e| {
             let msg = e
                 .iter()
                 .map(|d| d.message.to_string())
@@ -1210,13 +1489,44 @@ impl PreviewPipeline {
             e.to_string()
         })?;
 
-        let pages = self.export_png_pages(config)?;
-        let count = pages.len();
-        for (filename, bytes) in pages {
-            std::fs::write(dir_path.join(&filename), &bytes).map_err(|e| {
-                error!("export_png: write failed file={filename:?} err=\"{e}\"");
+        let doc = self
+            .last_document
+            .lock()
+            .as_ref()
+            .ok_or_else(|| {
+                let e = "No compiled document available";
+                error!("export_png: err=\"{e}\"");
                 e.to_string()
-            })?;
+            })?
+            .clone();
+
+        let scale = config.scale.unwrap_or(2.0);
+        let prefix = config.prefix.as_deref().unwrap_or("page").to_string();
+        let indices: Vec<usize> = match &config.page_range {
+            Some(s) if !s.trim().is_empty() => parse_page_indices(s, doc.pages().len())?,
+            _ => (0..doc.pages().len()).collect(),
+        };
+
+        // Render in parallel batches and write each batch before starting the
+        // next so peak RAM stays bounded while saturating all CPU cores.
+        let count = indices.len();
+        for batch in indices.chunks(RENDER_BATCH) {
+            let rendered: Result<Vec<(String, Vec<u8>)>, String> = batch
+                .par_iter()
+                .map(|&i| {
+                    let png = render_page(&doc.pages()[i], scale).map_err(|e| {
+                        error!("export_png: render failed page={i} err=\"{e}\"");
+                        e
+                    })?;
+                    Ok((format!("{}-{}.png", prefix, i + 1), png))
+                })
+                .collect();
+            for (filename, bytes) in rendered? {
+                std::fs::write(dir_path.join(&filename), &bytes).map_err(|e| {
+                    error!("export_png: write failed file={filename:?} err=\"{e}\"");
+                    e.to_string()
+                })?;
+            }
         }
 
         info!(
@@ -1229,6 +1539,7 @@ impl PreviewPipeline {
     /// Render the selected pages of the last compiled document as PNG bytes.
     /// Returns `(filename, bytes)` pairs. Destination handling is the caller's
     /// responsibility.
+    #[allow(dead_code)]
     pub fn export_png_pages(
         &self,
         config: PngExportConfig,
@@ -1252,17 +1563,17 @@ impl PreviewPipeline {
             _ => (0..doc.pages().len()).collect(),
         };
 
-        let mut out = Vec::with_capacity(indices.len());
-        for &i in &indices {
-            let page = &doc.pages()[i];
-            let png = render_page(page, scale).map_err(|e| {
-                error!("export_png_pages: render failed page={i} err=\"{e}\"");
-                e
-            })?;
-            let filename = format!("{}-{}.png", prefix, i + 1);
-            out.push((filename, png));
-        }
-        Ok(out)
+        indices
+            .par_iter()
+            .map(|&i| {
+                let page = &doc.pages()[i];
+                let png = render_page(page, scale).map_err(|e| {
+                    error!("export_png_pages: render failed page={i} err=\"{e}\"");
+                    e
+                })?;
+                Ok((format!("{}-{}.png", prefix, i + 1), png))
+            })
+            .collect()
     }
 
     pub fn export_svg(&self, config: SvgExportConfig) -> Result<(), String> {
@@ -1281,13 +1592,39 @@ impl PreviewPipeline {
             e.to_string()
         })?;
 
-        let pages = self.export_svg_pages(config)?;
-        let count = pages.len();
-        for (filename, bytes) in pages {
-            std::fs::write(dir_path.join(&filename), &bytes).map_err(|e| {
-                error!("export_svg: write failed file={filename:?} err=\"{e}\"");
+        let doc = self
+            .last_document
+            .lock()
+            .as_ref()
+            .ok_or_else(|| {
+                let e = "No compiled document available";
+                error!("export_svg: err=\"{e}\"");
                 e.to_string()
-            })?;
+            })?
+            .clone();
+
+        let prefix = config.prefix.as_deref().unwrap_or("page").to_string();
+        let indices: Vec<usize> = match &config.page_range {
+            Some(s) if !s.trim().is_empty() => parse_page_indices(s, doc.pages().len())?,
+            _ => (0..doc.pages().len()).collect(),
+        };
+
+        let count = indices.len();
+        let svg_opts = typst_svg::SvgOptions::default();
+        for batch in indices.chunks(RENDER_BATCH) {
+            let rendered: Vec<(String, Vec<u8>)> = batch
+                .par_iter()
+                .map(|&i| {
+                    let svg = typst_svg::svg(&doc.pages()[i], &svg_opts);
+                    (format!("{}-{}.svg", prefix, i + 1), svg.into_bytes())
+                })
+                .collect();
+            for (filename, bytes) in rendered {
+                std::fs::write(dir_path.join(&filename), &bytes).map_err(|e| {
+                    error!("export_svg: write failed file={filename:?} err=\"{e}\"");
+                    e.to_string()
+                })?;
+            }
         }
 
         info!(
@@ -1300,6 +1637,7 @@ impl PreviewPipeline {
     /// Render the selected pages of the last compiled document as SVG bytes.
     /// Returns `(filename, bytes)` pairs. Destination handling is the caller's
     /// responsibility.
+    #[allow(dead_code)]
     pub fn export_svg_pages(
         &self,
         config: SvgExportConfig,
@@ -1323,14 +1661,14 @@ impl PreviewPipeline {
         };
 
         let svg_opts = typst_svg::SvgOptions::default();
-        let mut out = Vec::with_capacity(indices.len());
-        for &i in &indices {
-            let page = &doc.pages()[i];
-            let svg = typst_svg::svg(page, &svg_opts);
-            let filename = format!("{}-{}.svg", prefix, i + 1);
-            out.push((filename, svg.into_bytes()));
-        }
-        Ok(out)
+        Ok(indices
+            .par_iter()
+            .map(|&i| {
+                let page = &doc.pages()[i];
+                let svg = typst_svg::svg(page, &svg_opts);
+                (format!("{}-{}.svg", prefix, i + 1), svg.into_bytes())
+            })
+            .collect())
     }
 
     /// Compile the current main file to a single standalone HTML document.
@@ -1341,6 +1679,7 @@ impl PreviewPipeline {
     /// and the output is minified unless `pretty` is set. Diagnostics are joined
     /// into one string, matching the other `export_*_bytes` helpers.
     pub fn export_html_bytes(&self, pretty: bool) -> Result<Vec<u8>, String> {
+        let _session = self.world.session_gate.read();
         if !self.world.has_main() {
             let e = "No main file set";
             error!("export_html_bytes: err=\"{e}\"");
@@ -1412,6 +1751,35 @@ mod tests {
         // Hot-path reasons reuse the cache.
         assert!(!refreshes_workspace_diags(CompileReason::Typing));
         assert!(!refreshes_workspace_diags(CompileReason::Zoom));
+    }
+
+    #[test]
+    fn coalesce_reason_never_downgrades_compile_or_snapshot_work() {
+        use super::coalesce_reason;
+        assert_eq!(
+            coalesce_reason(CompileReason::Typing, CompileReason::Zoom),
+            CompileReason::Typing
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Save, CompileReason::Zoom),
+            CompileReason::Save
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Save, CompileReason::Typing),
+            CompileReason::Save
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Watcher, CompileReason::Typing),
+            CompileReason::Watcher
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Zoom, CompileReason::Typing),
+            CompileReason::Typing
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Zoom, CompileReason::Zoom),
+            CompileReason::Zoom
+        );
     }
 
     // ─── parse_page_indices ─────────────────────────────────────────────────

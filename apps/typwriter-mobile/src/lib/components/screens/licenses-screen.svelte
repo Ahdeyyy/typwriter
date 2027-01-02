@@ -66,7 +66,7 @@
     {:else}
       <div class="flex flex-col gap-2">
         {#each visible as pkg (`${pkg.ecosystem}/${pkg.name}/${pkg.version}`)}
-          {@const id = `${pkg.ecosystem}/${pkg.name}/${pkg.version}`}
+          {const id = $derived(`${pkg.ecosystem}/${pkg.name}/${pkg.version}`)}
           <details class="rounded-lg border" open={expanded[id] ?? false}
             ontoggle={(event) => { expanded[id] = event.currentTarget.open; }}>
             <summary class="cursor-pointer rounded-lg p-3 focus-visible:outline-ring">
@@ -77,7 +77,7 @@
             </summary>
             <!-- Only mount long legal text while expanded. -->
             {#if expanded[id]}
-              {#each pkg.notices as notice (notice.title + notice.text)}
+              {#each pkg.notices as notice, i (i)}
                 <div class="border-t p-3">
                   <h3 class="text-muted-foreground mb-2 break-words text-xs font-medium">{notice.title}</h3>
                   <pre class={[

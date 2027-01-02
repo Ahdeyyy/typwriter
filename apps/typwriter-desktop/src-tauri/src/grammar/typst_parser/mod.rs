@@ -197,6 +197,14 @@ mod tests {
     }
 
     #[test]
+    fn function_let_binding_emits_strictly_non_overlapping_tokens() {
+        let source = "#let greet(name) = [Hello #name!]\n#greet(\"world\")\n";
+        assert_ordered(source);
+        assert_in_bounds(source);
+        assert!(text_of(source).contains(&"Hello".to_string()));
+    }
+
+    #[test]
     fn deep_nesting_terminates() {
         let source = "[".repeat(1000) + &"]".repeat(1000);
         Typst.parse_str(&source);

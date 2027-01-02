@@ -18,7 +18,7 @@
 // The caret sitting in a flagged word publishes it to the spell store; the
 // completion strip turns that into suggestion chips.
 
-import { StateEffect, StateField, type Extension, type EditorState } from "@codemirror/state";
+import { RangeSetBuilder, StateEffect, StateField, type Extension, type EditorState } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
 import { spellCheck } from "#lib/ipc/commands.ts";
@@ -87,13 +87,45 @@ const spellingMark = Decoration.mark({ class: "cm-spell cm-spell-spelling" });
 const grammarMark = Decoration.mark({ class: "cm-spell cm-spell-grammar" });
 
 function withDecorations(issues: DocSpellIssue[]): SpellFieldValue {
-  return {
-    issues,
-    decorations: Decoration.set(
-      issues.map((i) => (i.kind === "grammar" ? grammarMark : spellingMark).range(i.from, i.to)),
-      true,
-    ),
-  };
+  if (issues.length === 0) {
+    return { issues, decorations: Decoration.none };
+  }
+  let sorted = true;
+  for (let i = 1; i < issues.length; i++) {
+    const prev = issues[i - 1]!;
+    const cur = issues[i]!;
+    if (cur.from < prev.from || (cur.from === prev.from && cur.to < prev.to)) {
+      sorted = false;
+      break;
+    }
+  }
+  const sortedIssues = sorted
+    ? issues
+    : [...issues].sort((a, b) => a.from - b.from || a.to - b.to);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const issue of sortedIssues) {
+    builder.add(issue.from, issue.to, issue.kind === "grammar" ? grammarMark : spellingMark);
+  }
+  return { issues: sortedIssues, decorations: builder.finish() };
+}
+
+function sameIssues(a: readonly DocSpellIssue[], b: readonly DocSpellIssue[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ai = a[i]!;
+    const bi = b[i]!;
+    if (
+      ai.from !== bi.from ||
+      ai.to !== bi.to ||
+      ai.kind !== bi.kind ||
+      ai.word !== bi.word ||
+      ai.suggestions !== bi.suggestions
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const spellField = StateField.define<SpellFieldValue>({
@@ -103,10 +135,19 @@ const spellField = StateField.define<SpellFieldValue>({
     if (!tr.docChanged || !value.issues.length) return value;
     // An edit inside a flagged word drops its underline at once (the word is
     // being fixed); the rest follow the text until the next check.
+    let droppedAny = false;
     const issues: DocSpellIssue[] = [];
     for (const issue of value.issues) {
-      if (tr.changes.touchesRange(issue.from, issue.to)) continue;
+      if (tr.changes.touchesRange(issue.from, issue.to)) {
+        droppedAny = true;
+        continue;
+      }
       issues.push({ ...issue, from: tr.changes.mapPos(issue.from, 1), to: tr.changes.mapPos(issue.to, -1) });
+    }
+    // Fast path: no flagged word was touched — map existing decorations directly
+    // instead of allocating and sorting a fresh DecorationSet on every keystroke.
+    if (!droppedAny) {
+      return { issues, decorations: value.decorations.map(tr.changes) };
     }
     return withDecorations(issues);
   },
@@ -125,12 +166,28 @@ const spellTheme = EditorView.baseTheme({
   ".cm-spell-grammar": { textDecorationColor: "#3b82f6" },
 });
 
-/** The flagged range the caret is in (an empty selection touching it). */
+/** The flagged range the caret is in (an empty selection touching it).
+ *  Scans the sorted viewport issues directly so overlapping grammar and
+ *  spelling ranges (e.g. grammar [0, 20) containing spelling [5, 8)) are never
+ *  skipped by binary search. */
 export function issueAtCaret(state: EditorState): DocSpellIssue | null {
   const field = state.field(spellField, false);
   const sel = state.selection.main;
-  if (!field || !sel.empty) return null;
-  return field.issues.find((i) => i.from <= sel.head && sel.head <= i.to) ?? null;
+  if (!field || !sel.empty || !field.issues.length) return null;
+  const issues = field.issues;
+  const head = sel.head;
+  let match: DocSpellIssue | null = null;
+  for (const item of issues) {
+    if (item.from > head) break;
+    if (head <= item.to) {
+      // Prefer the tightest enclosing span (e.g. a misspelled word inside a
+      // wider grammar span) when ranges overlap.
+      if (!match || item.to - item.from < match.to - match.from) {
+        match = item;
+      }
+    }
+  }
+  return match;
 }
 
 // ─── Checking ───────────────────────────────────────────────────────────────
@@ -161,14 +218,45 @@ function visibleChunks(view: EditorView): ProseChunk[] {
   return extractProse(tree, (a, b) => doc.sliceString(a, b), from, to);
 }
 
+let ignoredSource: readonly string[] | null = null;
+let ignoredCache = new Set<string>();
+
+function ignoredWordsSet(): Set<string> {
+  const current = settings.spellIgnoredWords;
+  if (current !== ignoredSource) {
+    ignoredSource = current;
+    ignoredCache = new Set(current.map((w) => w.toLowerCase()));
+  }
+  return ignoredCache;
+}
+
 /** Turn cached answers for `chunks` into document issues, leaving out the
- *  one containing `holdBack` (the word being typed), if any. */
-function issuesFor(view: EditorView, chunks: ProseChunk[], holdBack: number): DocSpellIssue[] {
-  const ignored = new Set(settings.spellIgnoredWords.map((w) => w.toLowerCase()));
+ *  one containing `holdBack` (the word being typed), if any. Also collects
+ *  any uncached chunk texts into `missing` in the same pass. */
+function issuesFor(
+  view: EditorView,
+  chunks: ProseChunk[],
+  holdBack: number,
+  missing: string[],
+): DocSpellIssue[] {
+  const ignored = ignoredWordsSet();
   const issues: DocSpellIssue[] = [];
+  const seenMissing = new Set<string>();
+  let missingSize = 0;
   for (const chunk of chunks) {
     const answer = cached(chunk.text);
-    if (!answer) continue;
+    if (!answer) {
+      if (
+        missing.length < BATCH_TEXTS &&
+        missingSize + chunk.text.length <= BATCH_UTF16 &&
+        !seenMissing.has(chunk.text)
+      ) {
+        seenMissing.add(chunk.text);
+        missing.push(chunk.text);
+        missingSize += chunk.text.length;
+      }
+      continue;
+    }
     for (const issue of answer) {
       const range = chunkRangeToDoc(chunk, issue.start, issue.end);
       if (!range || (range.from <= holdBack && holdBack <= range.to)) continue;
@@ -197,6 +285,7 @@ class SpellChecker {
   }
 
   update(u: ViewUpdate) {
+    const wasHoldingBack = this.typingAt !== -1;
     if (u.docChanged) this.typingAt = u.state.selection.main.head;
     else if (u.selectionSet) this.typingAt = -1;
     if (u.transactions.some((tr) => tr.effects.some((e) => e.is(refreshSpell)))) {
@@ -205,10 +294,12 @@ class SpellChecker {
       // Typing pushes the check back; nothing else may pull it forward.
       this.schedule(IDLE_DELAY_MS, true);
     } else if (
-      u.viewportChanged || u.selectionSet || syntaxTree(u.state) !== syntaxTree(u.startState)
+      u.viewportChanged ||
+      (u.selectionSet && wasHoldingBack) ||
+      syntaxTree(u.state) !== syntaxTree(u.startState)
     ) {
-      // A caret move can end a composition, which lets the word held back
-      // from the last publish show. Cache hits only: this costs no request.
+      // A caret move after typing ends composition and lets a held-back word
+      // show; plain taps when nothing was held back don't need a re-extract.
       this.schedule(SETTLE_DELAY_MS);
     }
     if (u.docChanged || u.selectionSet || u.state.field(spellField) !== u.startState.field(spellField)) {
@@ -240,15 +331,11 @@ class SpellChecker {
 
     const chunks = visibleChunks(this.view);
     const holdBack = this.view.composing ? this.typingAt : -1;
-    this.view.dispatch({ effects: setIssues.of(issuesFor(this.view, chunks, holdBack)) });
-
     const batch: string[] = [];
-    let size = 0;
-    for (const chunk of chunks) {
-      if (batch.length >= BATCH_TEXTS || size + chunk.text.length > BATCH_UTF16) break;
-      if (cached(chunk.text) || batch.includes(chunk.text)) continue;
-      batch.push(chunk.text);
-      size += chunk.text.length;
+    const nextIssues = issuesFor(this.view, chunks, holdBack, batch);
+    const currentIssues = this.view.state.field(spellField).issues;
+    if (!sameIssues(currentIssues, nextIssues)) {
+      this.view.dispatch({ effects: setIssues.of(nextIssues) });
     }
     if (!batch.length) return;
 

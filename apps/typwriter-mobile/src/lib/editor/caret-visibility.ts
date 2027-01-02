@@ -108,7 +108,10 @@ class CaretVisibility implements PluginValue {
     if (e.pointerType === "mouse" || this.pointersDown === 0) return;
     this.pointersDown--;
     this.gestureEndedAt = Date.now();
-    this.settle(GESTURE_GRACE_MS);
+    // No keyboard occlusion and unfocused: skip scheduling the 5-timer settle ramp.
+    if (this.view.hasFocus && (keyboard.visible || this.predicting())) {
+      this.settle(GESTURE_GRACE_MS);
+    }
   };
 
   constructor(private readonly view: EditorView) {
@@ -127,7 +130,7 @@ class CaretVisibility implements PluginValue {
     });
     view.contentDOM.addEventListener("focus", this.onFocus);
     view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
-    view.dom.addEventListener("pointerdown", this.onPointerDown);
+    view.dom.addEventListener("pointerdown", this.onPointerDown, { passive: true });
     window.addEventListener("pointerup", this.onPointerEnd, true);
     window.addEventListener("pointercancel", this.onPointerEnd, true);
     if (typeof ResizeObserver !== "undefined") {

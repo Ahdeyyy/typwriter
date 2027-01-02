@@ -67,7 +67,13 @@ export function pathToUri(path: string): string {
     let p = path;
     if (/^[a-z]:\//.test(p)) p = p[0].toUpperCase() + p.slice(1);
     const withSlash = p.startsWith('/') ? p : `/${p}`;
-    return `file://${encodeURI(withSlash)}`;
+    // Encode per segment so `#` and `?` in file/folder names are percent-encoded
+    // instead of being parsed as URL fragment/query delimiters.
+    const encoded = withSlash
+        .split('/')
+        .map((seg, i) => (i === 1 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+        .join('/');
+    return `file://${encoded}`;
 }
 
 export function uriToPath(uri: string): string {

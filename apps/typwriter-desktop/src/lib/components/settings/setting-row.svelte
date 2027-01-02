@@ -59,8 +59,8 @@
 
   const rowClass = $derived(
     cn(
-      "flex items-center justify-between gap-4 rounded-md border border-border px-4 py-3",
-      label && "cursor-pointer",
+      "flex items-center justify-between gap-6 rounded-xl border border-border/80 bg-card/55 px-4 py-3.5 transition-colors duration-150 ease-(--ease-out)",
+      label && "cursor-pointer hover:bg-muted/35",
       dimmed && "opacity-50",
       className,
       // Last, so tailwind-merge lets it beat any display class from `class`.
@@ -71,25 +71,31 @@
 
 {#snippet body()}
   <div class="min-w-0">
-    <p id="{rowId}-title" class="text-sm font-medium"><Highlight text={title} /></p>
+    <p id="{rowId}-title" class="text-[0.84375rem] font-medium leading-snug text-foreground">
+      <Highlight text={title} />
+    </p>
     {#if typeof description === "string"}
-      <p id="{rowId}-description" class="text-xs text-muted-foreground"><Highlight text={description} /></p>
+      <p id="{rowId}-description" class="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+        <Highlight text={description} />
+      </p>
     {:else if description}
-      <p id="{rowId}-description" class="text-xs text-muted-foreground">{@render description()}</p>
+      <p id="{rowId}-description" class="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+        {@render description()}
+      </p>
     {/if}
     {@render children?.()}
   </div>
-  <div class="flex shrink-0 items-center gap-3">
+  <div class="flex shrink-0 items-center gap-2.5">
     {@render control?.()}
   </div>
 {/snippet}
 
 {#if label}
-  <label class={rowClass}>
+  <label data-slot="setting-row" class={rowClass}>
     {@render body()}
   </label>
 {:else}
-  <div class={rowClass}>
+  <div data-slot="setting-row" class={rowClass}>
     {@render body()}
   </div>
 {/if}

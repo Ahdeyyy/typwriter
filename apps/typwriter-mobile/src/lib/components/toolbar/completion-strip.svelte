@@ -77,6 +77,7 @@
 <div
   class="no-scrollbar mb-2 flex h-10 shrink-0 items-stretch gap-1 overflow-x-auto px-3"
   style="touch-action: pan-x;"
+  data-no-ripple
 >
   {#each completions.items as item, i (item.label + i)}
     <button
@@ -93,7 +94,7 @@
     {#if spellIssue.suggestions === null}
       <span class="text-muted-foreground flex shrink-0 items-center px-2 text-sm">Looking up “{spellIssue.word}”…</span>
     {:else}
-      {#each spellIssue.suggestions as suggestion, i (suggestion)}
+      {#each spellIssue.suggestions as suggestion, i (i)}
         <button
           class="bg-muted active:bg-foreground/10 flex shrink-0 items-center rounded-full border px-3 text-sm whitespace-nowrap shadow-sm {i === 0 ? 'border-foreground/40' : ''}"
           onmousedown={keepEditorFocus}

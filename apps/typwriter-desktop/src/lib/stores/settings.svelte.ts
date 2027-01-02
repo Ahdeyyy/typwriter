@@ -15,6 +15,7 @@ import {
 import { emitSettingsChanged } from '#lib/ipc/events.ts';
 import { commandById, normalizeKeybindings } from '#lib/keybindings/registry.ts';
 import { logError } from '#lib/logger.ts';
+import type { PreviewRenderer } from '#lib/types.ts';
 
 const LS_KEY = 'typwriter:settings:v1';
 
@@ -99,6 +100,12 @@ function isLinkUpdateMode(value: unknown): value is LinkUpdateMode {
     return LINK_UPDATE_MODES.includes(value as LinkUpdateMode);
 }
 
+const PREVIEW_RENDERERS: readonly PreviewRenderer[] = ['png', 'svg'];
+
+function isPreviewRenderer(value: unknown): value is PreviewRenderer {
+    return PREVIEW_RENDERERS.includes(value as PreviewRenderer);
+}
+
 export interface PersistedSettings {
     uiFontFamily: string;
     /** Root font size in pixels. The interface is sized in `rem`, so this
@@ -116,6 +123,7 @@ export interface PersistedSettings {
     // Preview defaults
     defaultPreviewZoom: number;
     defaultPreviewVisible: boolean;
+    previewRenderer: PreviewRenderer;
     /** Display to project onto in presentation mode, as an OS display id
      *  (`\\.\DISPLAY2`). `null` means auto: whichever display the main editor
      *  window isn't on — the right answer for a laptop + HDMI-extend rig. */
@@ -193,6 +201,7 @@ const DEFAULTS: PersistedSettings = {
 
     defaultPreviewZoom: 2.0,
     defaultPreviewVisible: true,
+    previewRenderer: 'png',
     presentationDisplay: null,
 
     showLineNumbers: false,
@@ -276,6 +285,7 @@ function normalizeSettings(value: RawSettings): PersistedSettings {
         ...settings,
         lightTheme: isThemeId(value.lightTheme) ? value.lightTheme : fallback,
         darkTheme: isThemeId(value.darkTheme) ? value.darkTheme : fallback,
+        previewRenderer: isPreviewRenderer(settings.previewRenderer) ? settings.previewRenderer : 'png',
         // Existing screen reader users have already made their choice.
         screenReaderModeChosen: settings.screenReaderModeChosen === true || settings.screenReaderMode === true,
         keybindings: normalizeKeybindings(settings.keybindings),
@@ -316,6 +326,7 @@ class SettingsStore {
 
     defaultPreviewZoom = $state(INITIAL.defaultPreviewZoom);
     defaultPreviewVisible = $state(INITIAL.defaultPreviewVisible);
+    previewRenderer = $state<PreviewRenderer>(INITIAL.previewRenderer);
     presentationDisplay = $state(INITIAL.presentationDisplay);
 
     showLineNumbers = $state(INITIAL.showLineNumbers);
@@ -369,6 +380,7 @@ class SettingsStore {
                     autoCheckUpdates: s.auto_check_updates,
                     defaultPreviewZoom: s.default_preview_zoom,
                     defaultPreviewVisible: s.default_preview_visible,
+                    previewRenderer: isPreviewRenderer(s.preview_renderer) ? s.preview_renderer : DEFAULTS.previewRenderer,
                     presentationDisplay: s.presentation_display ?? null,
                     showLineNumbers: s.show_line_numbers,
                     showIndentationMarkers: s.show_indentation_markers,
@@ -432,6 +444,7 @@ class SettingsStore {
             autoCheckUpdates: this.autoCheckUpdates,
             defaultPreviewZoom: this.defaultPreviewZoom,
             defaultPreviewVisible: this.defaultPreviewVisible,
+            previewRenderer: this.previewRenderer,
             presentationDisplay: this.presentationDisplay,
             showLineNumbers: this.showLineNumbers,
             showIndentationMarkers: this.showIndentationMarkers,
@@ -475,6 +488,7 @@ class SettingsStore {
         this.autoCheckUpdates = settings.autoCheckUpdates;
         this.defaultPreviewZoom = clampPreviewZoom(settings.defaultPreviewZoom);
         this.defaultPreviewVisible = settings.defaultPreviewVisible;
+        this.previewRenderer = isPreviewRenderer(settings.previewRenderer) ? settings.previewRenderer : DEFAULTS.previewRenderer;
         this.presentationDisplay = settings.presentationDisplay;
         this.showLineNumbers = settings.showLineNumbers;
         this.showIndentationMarkers = settings.showIndentationMarkers;
@@ -548,6 +562,7 @@ class SettingsStore {
             auto_check_updates: current.autoCheckUpdates,
             default_preview_zoom: current.defaultPreviewZoom,
             default_preview_visible: current.defaultPreviewVisible,
+            preview_renderer: current.previewRenderer,
             presentation_display: current.presentationDisplay,
             show_line_numbers: current.showLineNumbers,
             show_indentation_markers: current.showIndentationMarkers,
@@ -617,6 +632,12 @@ class SettingsStore {
 
     setDefaultPreviewVisible(value: boolean) {
         this.defaultPreviewVisible = value;
+        this.persist();
+    }
+
+    setPreviewRenderer(value: PreviewRenderer) {
+        if (this.previewRenderer === value) return;
+        this.previewRenderer = value;
         this.persist();
     }
 
@@ -809,6 +830,8 @@ class SettingsStore {
         this.autoCheckUpdates = DEFAULTS.autoCheckUpdates;
         this.defaultPreviewZoom = DEFAULTS.defaultPreviewZoom;
         this.defaultPreviewVisible = DEFAULTS.defaultPreviewVisible;
+        this.previewRenderer = DEFAULTS.previewRenderer;
+        this.presentationDisplay = DEFAULTS.presentationDisplay;
         this.showLineNumbers = DEFAULTS.showLineNumbers;
         this.showIndentationMarkers = DEFAULTS.showIndentationMarkers;
         this.spellcheck = DEFAULTS.spellcheck;

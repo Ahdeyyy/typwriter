@@ -33,12 +33,30 @@ function measured(insets: SystemInsets | null | undefined): insets is SystemInse
   return !!insets && SIDES.some((side) => (insets[side] ?? 0) > 0);
 }
 
-function applyInsets(insets: SystemInsets) {
+function normalizeInsets(insets: SystemInsets): SystemInsets {
+  return {
+    top: Math.max(0, Math.round(insets.top ?? 0)),
+    bottom: Math.max(0, Math.round(insets.bottom ?? 0)),
+    left: Math.max(0, Math.round(insets.left ?? 0)),
+    right: Math.max(0, Math.round(insets.right ?? 0)),
+  };
+}
+
+function sameInsets(a: SystemInsets | null, b: SystemInsets): boolean {
+  return !!a && a.top === b.top && a.bottom === b.bottom && a.left === b.left && a.right === b.right;
+}
+
+let lastAppliedInsets: SystemInsets | null = null;
+
+function applyInsets(insets: SystemInsets): boolean {
+  const norm = normalizeInsets(insets);
+  if (sameInsets(lastAppliedInsets, norm)) return false;
+  lastAppliedInsets = norm;
   const root = document.documentElement.style;
   for (const side of SIDES) {
-    const px = Math.max(0, Math.round(insets[side] ?? 0));
-    root.setProperty(`--safe-${side}`, `max(env(safe-area-inset-${side}, 0px), ${px}px)`);
+    root.setProperty(`--safe-${side}`, `max(env(safe-area-inset-${side}, 0px), ${norm[side]}px)`);
   }
+  return true;
 }
 
 class SystemBarsStore {
@@ -69,6 +87,7 @@ class SystemBarsStore {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let stopped = false;
     let applied = this.restore();
+    let lastWidth = window.innerWidth;
     /** Measure; on failure, keep the current values and retry `attempt`. */
     const measure = (attempt = 0) => {
       void getSystemInsets().match(
@@ -76,11 +95,12 @@ class SystemBarsStore {
           if (stopped) return;
           if (measured(insets)) {
             applied = true;
-            applyInsets(insets);
-            try {
-              localStorage.setItem(CACHE_KEY, JSON.stringify(insets));
-            } catch {
-              // Best effort.
+            if (applyInsets(insets)) {
+              try {
+                localStorage.setItem(CACHE_KEY, JSON.stringify(insets));
+              } catch {
+                // Best effort.
+              }
             }
           } else {
             retry(attempt);
@@ -102,7 +122,12 @@ class SystemBarsStore {
       if (retryTimer !== null) clearTimeout(retryTimer);
       retryTimer = setTimeout(() => measure(attempt + 1), RETRY_MS[attempt]);
     };
+    // Soft keyboard open/close changes height only (under adjustResize); system
+    // bar insets only change on rotation or multi-window width changes.
     const onResize = () => {
+      const width = window.innerWidth;
+      if (width === lastWidth) return;
+      lastWidth = width;
       measure();
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(() => measure(), REMEASURE_MS);

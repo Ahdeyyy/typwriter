@@ -3,12 +3,13 @@
 // through `WorkingTreeFs`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use log::{debug, info};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::fs::WorkingTreeFs;
+use super::fs::{FileStat, WorkingTreeFs};
 use super::index::TreeIndex;
 use super::paths::{is_ignored_name, object_path};
 use super::retention::{prune_snapshots, RetentionPolicy};
@@ -65,25 +66,115 @@ impl CommitTrigger {
     }
 }
 
+/// Per-workspace in-memory state carried across consecutive commits under
+/// `VcsState::commit_lock`:
+///   * `index` — stat cache (`path -> (len, mtime, hash)`).
+///   * `head_manifest` — cached HEAD `(id, manifest)` so every save doesn't
+///     scan `snapshots/` and re-parse HEAD JSON.
+///   * `verified_blobs` — hashes known to exist in `objects/` since the last
+///     prune, avoiding an `fs.exists()` syscall per unchanged file on every walk.
+pub struct CommitContext {
+    pub index: TreeIndex,
+    pub head_manifest: Option<SnapshotManifest>,
+    pub verified_blobs: HashSet<String>,
+}
+
+impl CommitContext {
+    pub fn load(fs: &impl WorkingTreeFs, root: &Path) -> Self {
+        Self {
+            index: TreeIndex::load(fs, root),
+            head_manifest: None,
+            verified_blobs: HashSet::new(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        self.index.root()
+    }
+}
+
+/// Walk the working tree, hash every file whose stat changed since the last
+/// walk (see [`TreeIndex`]), write blobs that aren't already in the object
+/// store, and compare the resulting (path → hash) map against HEAD. If
+/// identical, no-op. Otherwise persist the manifest and update HEAD.
+///
+/// Returns `(Option<new_snapshot_id>, working_tree_files)` so callers like
+/// `restore_workspace` can reuse the working-tree hash map without walking the
+/// workspace a second time.
+pub fn commit_if_changed_ctx(
+    workspace_root: &Path,
+    fs: &(impl WorkingTreeFs + Sync),
+    ctx: &mut CommitContext,
+    trigger: CommitTrigger,
+    message: &str,
+    retention: &RetentionPolicy,
+) -> Result<(Option<String>, BTreeMap<String, String>), String> {
+    let files = build_tree(workspace_root, fs, &mut ctx.index, &mut ctx.verified_blobs)?;
+
+    let parent_id = read_head(fs, workspace_root)?;
+    if let Some(parent) = parent_id.as_deref() {
+        let cached_matches = ctx
+            .head_manifest
+            .as_ref()
+            .is_some_and(|m| m.id == parent);
+        if !cached_matches {
+            ctx.head_manifest = find_snapshot_by_id(fs, workspace_root, parent).ok();
+        }
+        if let Some(parent_manifest) = &ctx.head_manifest {
+            if parent_manifest.files == files {
+                debug!("vcs::commit: working tree matches HEAD, skipping");
+                return Ok((None, files));
+            }
+        }
+    } else {
+        ctx.head_manifest = None;
+    }
+
+    let created_at_ms = now_ms();
+    let manifest = build_manifest(
+        parent_id,
+        created_at_ms,
+        trigger,
+        message,
+        files.clone(),
+    );
+
+    write_snapshot(fs, workspace_root, &manifest)?;
+    write_head(fs, workspace_root, &manifest.id)?;
+
+    let id = manifest.id.clone();
+    let short = &id[..id.len().min(8)];
+    info!("vcs::commit: {} {} -> {}", trigger.tag(), short, message);
+    ctx.head_manifest = Some(manifest);
+
+    // Pruning runs after each successful commit. Only clear `verified_blobs`
+    // if objects were actually swept from disk.
+    match prune_snapshots(fs, workspace_root, retention) {
+        Ok(true) => ctx.verified_blobs.clear(),
+        Ok(false) => {}
+        Err(err) => log::warn!("vcs::commit: prune failed: {err}"),
+    }
+
+    Ok((Some(id), files))
+}
+
 /// Walk the working tree, hash every file whose stat changed since the last
 /// walk (see [`TreeIndex`]), write blobs that aren't already in the object
 /// store, and compare the resulting (path → hash) map against HEAD. If
 /// identical, no-op. Otherwise persist the manifest and update HEAD.
 ///
 /// Returns the new snapshot id, or `None` when there was nothing to commit.
+#[allow(dead_code)]
 pub fn commit_if_changed(
     workspace_root: &Path,
-    fs: &impl WorkingTreeFs,
+    fs: &(impl WorkingTreeFs + Sync),
     index: &mut TreeIndex,
     trigger: CommitTrigger,
     message: &str,
     retention: &RetentionPolicy,
 ) -> Result<Option<String>, String> {
-    let files = build_tree(workspace_root, fs, index)?;
-
-    // Stash blobs first. If we're going to dedupe against HEAD we still want
-    // these on disk — but in the dedupe case they were already there from
-    // the previous snapshot, so this is mostly a no-op via `exists()`.
+    let mut verified = HashSet::new();
+    let files = build_tree(workspace_root, fs, index, &mut verified)?;
 
     let parent_id = read_head(fs, workspace_root)?;
     if let Some(parent) = parent_id.as_deref() {
@@ -110,9 +201,6 @@ pub fn commit_if_changed(
     let short = &manifest.id[..manifest.id.len().min(8)];
     info!("vcs::commit: {} {} -> {}", trigger.tag(), short, message);
 
-    // Pruning runs after each successful commit. Failures here are logged
-    // but never bubble — losing one prune pass is harmless, the next commit
-    // will catch up.
     if let Err(err) = prune_snapshots(fs, workspace_root, retention) {
         log::warn!("vcs::commit: prune failed: {err}");
     }
@@ -121,27 +209,61 @@ pub fn commit_if_changed(
 }
 
 /// Recursively walk `workspace_root`, skipping the ignored metadata dirs,
-/// and build a flat path → blob-hash map. Blob bytes are stored as a
-/// side-effect (zstd-compressed, deduped by content).
-fn build_tree(
+/// and build a flat path → blob-hash map. Uncached files are read, hashed, and
+/// zstd-compressed in parallel via Rayon.
+pub(crate) fn build_tree(
     workspace_root: &Path,
-    fs: &impl WorkingTreeFs,
+    fs: &(impl WorkingTreeFs + Sync),
     index: &mut TreeIndex,
+    verified_blobs: &mut HashSet<String>,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
-    walk(workspace_root, workspace_root, fs, index, &mut out)?;
-    let seen: HashSet<String> = out.keys().cloned().collect();
-    index.retain_seen(&seen);
+    let mut to_hash: Vec<(String, PathBuf, Option<FileStat>)> = Vec::new();
+    walk_collect(
+        workspace_root,
+        workspace_root,
+        fs,
+        index,
+        verified_blobs,
+        &mut out,
+        &mut to_hash,
+    )?;
+
+    if to_hash.len() > 1 {
+        let hashed: Result<Vec<(String, Option<FileStat>, String)>, String> = to_hash
+            .into_par_iter()
+            .map(|(rel_str, abs, stat)| {
+                let bytes = fs.read_file(&abs)?;
+                let hash = write_blob_if_missing(fs, workspace_root, &bytes)?;
+                Ok((rel_str, stat, hash))
+            })
+            .collect();
+        for (rel_str, stat, hash) in hashed? {
+            index.record(&rel_str, stat.as_ref(), &hash);
+            verified_blobs.insert(hash.clone());
+            out.insert(rel_str, hash);
+        }
+    } else if let Some((rel_str, abs, stat)) = to_hash.into_iter().next() {
+        let bytes = fs.read_file(&abs)?;
+        let hash = write_blob_if_missing(fs, workspace_root, &bytes)?;
+        index.record(&rel_str, stat.as_ref(), &hash);
+        verified_blobs.insert(hash.clone());
+        out.insert(rel_str, hash);
+    }
+
+    index.retain_matching(|rel| out.contains_key(rel));
     index.save(fs);
     Ok(out)
 }
 
-fn walk(
+fn walk_collect(
     workspace_root: &Path,
     dir: &Path,
     fs: &impl WorkingTreeFs,
-    index: &mut TreeIndex,
+    index: &TreeIndex,
+    verified_blobs: &mut HashSet<String>,
     out: &mut BTreeMap<String, String>,
+    to_hash: &mut Vec<(String, PathBuf, Option<FileStat>)>,
 ) -> Result<(), String> {
     let entries = fs.read_dir(dir)?;
     for entry in entries {
@@ -149,35 +271,44 @@ fn walk(
             continue;
         }
         if entry.is_dir {
-            walk(workspace_root, &entry.path, fs, index, out)?;
+            walk_collect(
+                workspace_root,
+                &entry.path,
+                fs,
+                index,
+                verified_blobs,
+                out,
+                to_hash,
+            )?;
         } else if entry.is_file {
             let rel = match entry.path.strip_prefix(workspace_root) {
-                Ok(p) => p.to_path_buf(),
+                Ok(p) => p,
                 Err(_) => continue,
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            // Stat before reading: a write that races the read then shows up
-            // as a stat mismatch on the next walk instead of a stale hash.
-            let stat = fs.stat(&entry.path);
-            // A cached hash is only usable while its blob is still in the
-            // store (a prune may have swept it) — one `exists`, not a read.
-            let cached = stat
-                .as_ref()
-                .and_then(|stat| index.lookup(&rel_str, stat))
-                .filter(|hash| fs.exists(&object_path(workspace_root, hash)))
-                .map(str::to_string);
-            let hash = match cached {
-                Some(hash) => hash,
-                None => {
-                    let bytes = fs.read_file(&entry.path)?;
-                    let hash = write_blob_if_missing(fs, workspace_root, &bytes)?;
-                    index.record(&rel_str, stat.as_ref(), &hash);
-                    hash
+            // Reuse metadata already fetched by `read_dir` (free on Windows)
+            // before falling back to a separate `stat()` syscall.
+            let stat = entry.stat.or_else(|| fs.stat(&entry.path));
+            let cached = stat.as_ref().and_then(|stat| {
+                let hash = index.lookup(&rel_str, stat)?;
+                if verified_blobs.contains(hash) {
+                    return Some(hash.to_string());
                 }
-            };
-            out.insert(rel_str, hash);
+                if fs.exists(&object_path(workspace_root, hash)) {
+                    verified_blobs.insert(hash.to_string());
+                    return Some(hash.to_string());
+                }
+                None
+            });
+            match cached {
+                Some(hash) => {
+                    out.insert(rel_str, hash);
+                }
+                None => {
+                    to_hash.push((rel_str, entry.path, stat));
+                }
+            }
         }
-        // Symlinks etc. silently dropped — not relevant for our use case.
     }
     Ok(())
 }
@@ -189,9 +320,9 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Convenience: take a manifest and return paths whose hashes differ from
-/// (or are absent in) the given parent map. Returns all paths if `parent`
-/// is `None` (initial snapshot).
+/// Convenience: take a manifest and return sorted paths whose hashes differ
+/// from (or are absent in) the given parent map. Linear O(N + M) merge over
+/// the two already-sorted `BTreeMap`s (zero sorting or deduplication).
 pub fn changed_files(
     manifest: &SnapshotManifest,
     parent: Option<&SnapshotManifest>,
@@ -200,18 +331,33 @@ pub fn changed_files(
         return manifest.files.keys().cloned().collect();
     };
     let mut out = Vec::new();
-    for (path, hash) in &manifest.files {
-        if parent.files.get(path) != Some(hash) {
-            out.push(path.clone());
+    let mut a = manifest.files.iter().peekable();
+    let mut b = parent.files.iter().peekable();
+    while let (Some(&(ak, av)), Some(&(bk, bv))) = (a.peek(), b.peek()) {
+        match ak.cmp(bk) {
+            std::cmp::Ordering::Less => {
+                out.push(ak.clone());
+                a.next();
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(bk.clone());
+                b.next();
+            }
+            std::cmp::Ordering::Equal => {
+                if av != bv {
+                    out.push(ak.clone());
+                }
+                a.next();
+                b.next();
+            }
         }
     }
-    for path in parent.files.keys() {
-        if !manifest.files.contains_key(path) {
-            out.push(path.clone());
-        }
+    for (ak, _) in a {
+        out.push(ak.clone());
     }
-    out.sort();
-    out.dedup();
+    for (bk, _) in b {
+        out.push(bk.clone());
+    }
     out
 }
 

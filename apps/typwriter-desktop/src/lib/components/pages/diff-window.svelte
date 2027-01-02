@@ -45,8 +45,8 @@
     onVcsPageDiffError,
     onVcsRestoreFileResult,
     emitVcsRestoreFileRequest,
-    type UnlistenFn,
   } from "#lib/ipc/events.ts";
+  import { ListenerScope } from "#lib/ipc/listener-scope.ts";
   import { logError } from "#lib/logger.ts";
   import DiffViewer from "#lib/components/vcs/diff-viewer.svelte";
   import PageDiffView from "#lib/components/vcs/page-diff-view.svelte";
@@ -111,7 +111,7 @@
     });
   }
 
-  let unlistens: UnlistenFn[] = [];
+  const listenerScope = new ListenerScope();
 
   onMount(() => {
     vcs
@@ -124,56 +124,61 @@
       })
       .mapErr((err) => toast.error(`Diff: ${err}`));
 
-    onVcsDiffSelection(({ primaryId, secondaryId, view: requestedView }) => {
-      if (requestedView) view = requestedView;
-      vcs
-        .setSelection(primaryId, secondaryId)
-        .map(() => {
-          // Retargeting invalidated the old page diff. Recompute only if the
-          // user is actually looking at it — otherwise wait for the tab.
-          if (view === "pages" && primaryId) requestPageDiff();
-        })
-        .mapErr((err) => toast.error(`Diff: ${err}`));
-      // The selection may reference a point created since boot.
-      vcs.refresh().mapErr((err) => logError("diff window history refresh failed:", err));
-    })
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("diff selection listener failed:", err));
+    listenerScope.listen(
+      onVcsDiffSelection,
+      ({ primaryId, secondaryId, view: requestedView }) => {
+        if (requestedView) view = requestedView;
+        vcs
+          .setSelection(primaryId, secondaryId)
+          .map(() => {
+            // Retargeting invalidated the old page diff. Recompute only if the
+            // user is actually looking at it — otherwise wait for the tab.
+            if (view === "pages" && primaryId) requestPageDiff();
+          })
+          .mapErr((err) => toast.error(`Diff: ${err}`));
+        // The selection may reference a point created since boot.
+        vcs.refresh().mapErr((err) => logError("diff window history refresh failed:", err));
+      },
+      (err) => logError("diff selection listener failed:", err),
+    );
 
     // The page diff is computed by a backend worker (it has to compile the
     // restore point), so its result arrives as an event rather than a command
     // return. The store drops anything tagged with a superseded request id.
-    onVcsPageDiff((payload) => vcs.applyPageDiff(payload))
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("page diff listener failed:", err));
+    listenerScope.listen(
+      onVcsPageDiff,
+      (payload) => vcs.applyPageDiff(payload),
+      (err) => logError("page diff listener failed:", err),
+    );
 
-    onVcsPageDiffError(({ request_id, message }) =>
-      vcs.applyPageDiffError(request_id, message)
-    )
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("page diff error listener failed:", err));
+    listenerScope.listen(
+      onVcsPageDiffError,
+      ({ request_id, message }) => vcs.applyPageDiffError(request_id, message),
+      (err) => logError("page diff error listener failed:", err),
+    );
 
-    onVcsRestoreFileResult(({ path, error }) => {
-      restoringPath = null;
-      if (error) {
-        toast.error(`Restore failed: ${error}`);
-        return;
-      }
-      toast.success(`Restored ${path}`);
-      // The working tree (and history — a pre-restore point may exist now)
-      // changed under us; recompute what this window shows.
-      vcs
-        .refresh()
-        .andThen(() => vcs.setSelection(vcs.primaryId, vcs.secondaryId))
-        .mapErr((err) => logError("diff window reload after restore failed:", err));
-    })
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("restore result listener failed:", err));
+    listenerScope.listen(
+      onVcsRestoreFileResult,
+      ({ path, error }) => {
+        restoringPath = null;
+        if (error) {
+          toast.error(`Restore failed: ${error}`);
+          return;
+        }
+        toast.success(`Restored ${path}`);
+        // The working tree (and history — a pre-restore point may exist now)
+        // changed under us; recompute what this window shows.
+        vcs
+          .refresh()
+          .andThen(() => vcs.setSelection(vcs.primaryId, vcs.secondaryId))
+          .mapErr((err) => logError("diff window reload after restore failed:", err));
+      },
+      (err) => logError("restore result listener failed:", err),
+    );
   });
 
   onDestroy(() => {
-    for (const unlisten of unlistens) unlisten();
-    unlistens = [];
+    listenerScope.destroy();
     vcs.destroy();
   });
 </script>
@@ -228,7 +233,7 @@
     <!-- Split / unified toggle. A real <ToggleGroup> would be overkill for two
          mutually-exclusive states; two buttons with `aria-pressed` is cleaner
          and avoids pulling in an extra shadcn component. -->
-    <div class="flex items-center rounded border border-border bg-background" class:hidden={view !== "files"}>
+    <div class={["flex items-center rounded border border-border bg-background", view !== "files" && "hidden"]}>
       <Tooltip.Root>
         <Tooltip.Trigger>
           {#snippet child({ props })}
@@ -283,15 +288,12 @@
           <section class="space-y-2">
             <header class="flex items-center gap-2 text-[0.6875rem]">
               <span
-                class="rounded px-1.5 py-0.5 font-mono uppercase"
-                class:bg-emerald-500-15={entry.status === "added"}
-                class:text-emerald-600={entry.status === "added"}
-                class:dark:text-emerald-400={entry.status === "added"}
-                class:bg-red-500-15={entry.status === "removed"}
-                class:text-red-600={entry.status === "removed"}
-                class:dark:text-red-400={entry.status === "removed"}
-                class:bg-muted={entry.status === "modified"}
-                class:text-muted-foreground={entry.status === "modified"}
+                class={[
+                  "rounded px-1.5 py-0.5 font-mono uppercase",
+                  entry.status === "added" && "bg-emerald-500-15 text-emerald-600 dark:text-emerald-400",
+                  entry.status === "removed" && "bg-red-500-15 text-red-600 dark:text-red-400",
+                  entry.status === "modified" && "bg-muted text-muted-foreground",
+                ]}
               >
                 {entry.status}
               </span>

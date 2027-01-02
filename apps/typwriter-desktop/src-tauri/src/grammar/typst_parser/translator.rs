@@ -367,8 +367,14 @@ impl<'a> Translator<'a> {
                 self.expr(node.body(), out);
             }
             Expr::LetBinding(node) => {
-                for binding in node.kind().bindings() {
-                    self.push(binding.span(), TokenKind::Unlintable, out);
+                // For function syntax sugar (`#let f(x) = ...`), `node.init()`
+                // is an `Expr::Closure` whose `name()` emits the exact same
+                // identifier span. Only emit bindings here for normal `let`
+                // bindings so tokens stay strictly non-overlapping.
+                if matches!(node.kind(), ast::LetBindingKind::Normal(_)) {
+                    for binding in node.kind().bindings() {
+                        self.push(binding.span(), TokenKind::Unlintable, out);
+                    }
                 }
                 if let Some(init) = node.init() {
                     self.expr(init, out);
