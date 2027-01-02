@@ -33,6 +33,23 @@ export const DIFF_WINDOW_LABEL = 'diff';
 function currentBackgroundHex(): string {
     if (typeof document === 'undefined') return '#000000';
     const computed = getComputedStyle(document.body).backgroundColor;
+    // Modern WebViews serialize CSS Color 4 backgrounds as `oklch(...)` or
+    // `color(...)` rather than `rgb(r, g, b)`. Rasterize through a 1×1 canvas
+    // so any CSS color space resolves accurately to 8-bit sRGB channels.
+    if (typeof HTMLCanvasElement !== 'undefined') {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+            ctx.fillStyle = '#000000';
+            ctx.fillStyle = computed;
+            ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            return `#${[r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('')}`;
+        }
+    }
+    if (!/^rgba?\(/i.test(computed)) return '#000000';
     const parts = computed.match(/[\d.]+/g);
     if (!parts || parts.length < 3) return '#000000';
     const hex = parts

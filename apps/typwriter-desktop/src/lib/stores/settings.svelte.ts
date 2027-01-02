@@ -830,6 +830,8 @@ class SettingsStore {
         this.autoCheckUpdates = DEFAULTS.autoCheckUpdates;
         this.defaultPreviewZoom = DEFAULTS.defaultPreviewZoom;
         this.defaultPreviewVisible = DEFAULTS.defaultPreviewVisible;
+        this.previewRenderer = DEFAULTS.previewRenderer;
+        this.presentationDisplay = DEFAULTS.presentationDisplay;
         this.showLineNumbers = DEFAULTS.showLineNumbers;
         this.showIndentationMarkers = DEFAULTS.showIndentationMarkers;
         this.spellcheck = DEFAULTS.spellcheck;

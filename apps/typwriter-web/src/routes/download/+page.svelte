@@ -28,13 +28,21 @@
 	let channel = $state<Channel>('stable');
 	let releases = $state<Record<Channel, Release | null>>({ stable: null, nightly: null });
 	let loaded = $state<Record<Channel, boolean>>({ stable: false, nightly: false });
+	let loading: Record<Channel, boolean> = { stable: false, nightly: false };
 	let platform = $state<Platform | null>(null);
 
 	function load(target: Channel) {
-		void getRelease(target).then((release) => {
-			releases[target] = release;
-			loaded[target] = true;
-		});
+		if (loading[target]) return;
+		loading[target] = true;
+		loaded[target] = false;
+		void getRelease(target)
+			.then((release) => {
+				releases[target] = release;
+				loaded[target] = true;
+			})
+			.finally(() => {
+				loading[target] = false;
+			});
 	}
 
 	onMount(() => {

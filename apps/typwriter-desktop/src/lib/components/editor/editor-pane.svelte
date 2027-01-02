@@ -13,10 +13,14 @@
   import { editor } from "#lib/stores/editor.svelte.ts";
   import { logError } from "#lib/logger.ts";
 
-  const isTypstActive = $derived(
-    editor.activeTab?.viewMode === "text" &&
+  const isLoadedTextTab = $derived(
+    editor.activeTab !== null &&
     !editor.activeTab.isLoading &&
-    editor.activeTab.relPath.endsWith(".typ"),
+    editor.activeTab.viewMode === "text",
+  );
+
+  const isTypstActive = $derived(
+    isLoadedTextTab && (editor.activeTab?.relPath.endsWith(".typ") ?? false),
   );
 
   // Navigating to another page (Settings, Home, …) unmounts the workspace and
@@ -42,6 +46,20 @@
   {/if}
 
   <div class="relative flex-1 min-h-0 overflow-hidden">
+    {#if editor.tabs.length > 0}
+      <!-- Keep TextEditorTab mounted across loading/image/unsupported switches
+           so background CodeMirror views keep undo history, scroll, and folds. -->
+      <div
+        class={[
+          "relative h-full w-full overflow-hidden",
+          !isLoadedTextTab && "hidden",
+        ]}
+      >
+        <TextEditorTab />
+        <SearchPanel />
+      </div>
+    {/if}
+
     {#if !editor.activeTab}
       <div class="flex h-full flex-col items-center justify-center gap-2 select-none text-muted-foreground">
         <HugeiconsIcon icon={FileCodeIcon} class="size-10 opacity-30" />
@@ -64,12 +82,6 @@
 
     {:else if editor.activeTab.viewMode === "unsupported"}
       <FileInfoTab tab={editor.activeTab} />
-
-    {:else}
-      <div class="relative h-full w-full overflow-hidden">
-        <TextEditorTab />
-        <SearchPanel />
-      </div>
     {/if}
   </div>
 

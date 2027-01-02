@@ -306,20 +306,43 @@ struct CompileQueueState {
     next_revision: u64,
 }
 
-/// Drain every pending request from `rx`, returning the most recent reason (or
-/// `None` if the channel was already empty).
-fn drain_latest(rx: &Receiver<CompileReason>) -> Option<CompileReason> {
-    let mut latest = None;
-    while let Ok(reason) = rx.try_recv() {
-        latest = Some(reason);
+/// Merge two queued compile reasons without letting a cheaper request (like
+/// `Zoom` or `Typing`) discard a pending full compile, workspace-diagnostics
+/// refresh, or post-compile snapshot.
+fn coalesce_reason(prev: CompileReason, next: CompileReason) -> CompileReason {
+    use CompileReason::*;
+    match (prev, next) {
+        // A full compile already renders at the latest `self.zoom`, so a
+        // subsequent `Zoom` must never downgrade a compile into a zoom-only
+        // reuse of the stale document.
+        (p, Zoom) if p != Zoom => p,
+        // Never let `Typing` drop a pending disk-backed diag refresh / snapshot.
+        (p @ (Save | Watcher | Explicit | MainFile), Typing) => p,
+        // Preserve `MainFile` warm-up semantics over non-disk-changing reasons.
+        (MainFile, _) => MainFile,
+        (_, n) => n,
     }
-    latest
 }
 
-/// Drain every pending request and return the most recent reason, falling back
-/// to `initial` if the channel was already empty.
+/// Drain every pending request from `rx`, coalescing reasons so a cheaper
+/// request (such as `Zoom`) never drops a queued compile or snapshot.
+fn drain_latest(rx: &Receiver<CompileReason>) -> Option<CompileReason> {
+    let mut merged: Option<CompileReason> = None;
+    while let Ok(reason) = rx.try_recv() {
+        merged = Some(match merged {
+            Some(prev) => coalesce_reason(prev, reason),
+            None => reason,
+        });
+    }
+    merged
+}
+
+/// Drain every pending request and coalesce it with `initial`.
 fn drain_latest_reason(rx: &Receiver<CompileReason>, initial: CompileReason) -> CompileReason {
-    drain_latest(rx).unwrap_or(initial)
+    match drain_latest(rx) {
+        Some(next) => coalesce_reason(initial, next),
+        None => initial,
+    }
 }
 
 pub struct PreviewPipeline {
@@ -1387,9 +1410,33 @@ impl PreviewPipeline {
             _ => typst_pdf::PdfStandards::default(),
         };
 
+        let custom_title = config
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let custom_author = config
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let owned_doc = if custom_title.is_some() || custom_author.is_some() {
+            let mut cloned = (*doc).clone();
+            if let Some(title) = custom_title {
+                cloned.info_mut().title = Some(title.into());
+            }
+            if let Some(author) = custom_author {
+                cloned.info_mut().author = vec![author.into()];
+            }
+            Some(cloned)
+        } else {
+            None
+        };
+        let doc_ref: &PagedDocument = owned_doc.as_ref().unwrap_or(&doc);
+
         let timestamp = if config.include_date.unwrap_or(false) {
             use chrono::{Datelike, Timelike};
-            let now = chrono::Local::now();
+            let now = chrono::Utc::now();
             typst::foundations::Datetime::from_ymd_hms(
                 now.year(),
                 now.month() as u8,
@@ -1415,7 +1462,7 @@ impl PreviewPipeline {
             pretty: config.pretty.unwrap_or(false),
         };
 
-        typst_pdf::pdf(&doc, &options).map_err(|e| {
+        typst_pdf::pdf(doc_ref, &options).map_err(|e| {
             let msg = e
                 .iter()
                 .map(|d| d.message.to_string())
@@ -1632,6 +1679,7 @@ impl PreviewPipeline {
     /// and the output is minified unless `pretty` is set. Diagnostics are joined
     /// into one string, matching the other `export_*_bytes` helpers.
     pub fn export_html_bytes(&self, pretty: bool) -> Result<Vec<u8>, String> {
+        let _session = self.world.session_gate.read();
         if !self.world.has_main() {
             let e = "No main file set";
             error!("export_html_bytes: err=\"{e}\"");
@@ -1703,6 +1751,35 @@ mod tests {
         // Hot-path reasons reuse the cache.
         assert!(!refreshes_workspace_diags(CompileReason::Typing));
         assert!(!refreshes_workspace_diags(CompileReason::Zoom));
+    }
+
+    #[test]
+    fn coalesce_reason_never_downgrades_compile_or_snapshot_work() {
+        use super::coalesce_reason;
+        assert_eq!(
+            coalesce_reason(CompileReason::Typing, CompileReason::Zoom),
+            CompileReason::Typing
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Save, CompileReason::Zoom),
+            CompileReason::Save
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Save, CompileReason::Typing),
+            CompileReason::Save
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Watcher, CompileReason::Typing),
+            CompileReason::Watcher
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Zoom, CompileReason::Typing),
+            CompileReason::Typing
+        );
+        assert_eq!(
+            coalesce_reason(CompileReason::Zoom, CompileReason::Zoom),
+            CompileReason::Zoom
+        );
     }
 
     // ─── parse_page_indices ─────────────────────────────────────────────────

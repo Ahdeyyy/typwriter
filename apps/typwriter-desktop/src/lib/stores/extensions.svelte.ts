@@ -17,6 +17,7 @@ import {
     extensionsInstallFromGithub,
     extensionsList,
     extensionsOpenDir,
+    extensionsRevealPath,
     extensionsPresentationPlan,
     extensionsReload,
     extensionsResetSettings,
@@ -26,7 +27,6 @@ import {
     extensionsSetPasteOrder,
     extensionsSetSetting,
     extensionsTrustWorkspace,
-    revealFileInManager,
 } from '#lib/ipc/commands.ts';
 import { crossWindowState } from '#lib/ipc/cross-window-state.svelte.ts';
 import { logError } from '#lib/logger.ts';
@@ -175,13 +175,19 @@ class ExtensionsStore {
         await this.refresh();
     }
 
+    async revealPath(path: string): Promise<void> {
+        const res = await extensionsRevealPath(path);
+        if (res.isErr()) {
+            logError('extensions: revealPath failed:', res.error);
+            toast.error(`Could not open extensions folder: ${res.error}`);
+        }
+    }
+
     async openFolder(): Promise<void> {
         const res = await extensionsOpenDir();
         res.match(
             (dir) => {
-                void revealFileInManager(dir).mapErr((err) =>
-                    logError('extensions: reveal dir failed:', err),
-                );
+                void this.revealPath(dir);
             },
             (err) => {
                 logError('extensions: openFolder failed:', err);
@@ -336,10 +342,17 @@ class ExtensionsStore {
         commandId: string,
         view: EditorView | null,
     ): Promise<void> {
+        const docBefore = view?.state.doc ?? null;
         const ctx = buildEditorContext(view, true);
         const res = await extensionsRunCommand(extId, commandId, ctx);
         res.match(
             (eff) => {
+                if (view && (!view.dom.isConnected || (docBefore && !docBefore.eq(view.state.doc)))) {
+                    if (eff.edits.length > 0) {
+                        toast.warning('Document changed while extension was running — edits skipped');
+                    }
+                    return;
+                }
                 applyEditorEffect(eff, view, { isPaste: false });
             },
             (err) => {

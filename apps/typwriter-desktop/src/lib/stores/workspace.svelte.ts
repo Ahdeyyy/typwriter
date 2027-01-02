@@ -203,6 +203,11 @@ class WorkspaceStore {
         }
         const normalized = normalize(absPath);
         const prefix = this.rootPath.endsWith('/') ? this.rootPath : `${this.rootPath}/`;
+        if (/^[A-Za-z]:\//.test(prefix)) {
+            return normalized.toLowerCase().startsWith(prefix.toLowerCase())
+                ? normalized.slice(prefix.length)
+                : normalized;
+        }
         return normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;
     }
 
@@ -358,6 +363,9 @@ class WorkspaceStore {
             getWorkspaceTabs(root),
         ]);
         if (openResult.isErr()) {
+            this._disposeFilesChangedListener();
+            this._generation++;
+            this.rootPath = null;
             throw new Error(openResult.error);
         }
         this._openedRoot = normalize(root);

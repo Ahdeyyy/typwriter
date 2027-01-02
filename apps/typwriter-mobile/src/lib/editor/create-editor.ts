@@ -103,7 +103,7 @@ function extensionPasteHandler(): Extension {
  *  text); `relPath` names the inline title and decides whether the
  *  Typst-only extras (keymap, spellcheck) apply. */
 export function createExtensions(lang: Extension | null, relPath: string): Extension[] {
-  const isTypst = relPath.endsWith(".typ");
+  const isTypst = /\.typ$/i.test(relPath);
   return [
     history(),
     indentOnInput(),

@@ -29,7 +29,7 @@
   }: { onFormat: () => void; side?: "top" | "bottom"; triggerClass?: string } = $props();
 
   // Only typst buffers can be formatted; disable otherwise.
-  const canFormat = $derived(editor.fileKind === "text" && !!editor.relPath?.endsWith(".typ"));
+  const canFormat = $derived(editor.fileKind === "text" && /\.typ$/i.test(editor.relPath ?? ""));
   const hasCommands = $derived(extensions.applicableCommands.length > 0);
 
   // Copy the whole open workspace to a user-chosen folder. Flush pending edits
@@ -95,7 +95,7 @@
     </DropdownMenu.Item>
     <DropdownMenu.Item
       class={itemClass}
-      disabled={exportingWorkspace}
+      disabled={exportingWorkspace || !workspace.id}
       onclick={() => void exportWorkspaceCopy()}
     >
       <Icon icon={FolderExportIcon} /> Export workspace…

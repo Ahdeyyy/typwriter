@@ -208,6 +208,40 @@ impl ExtensionManager {
         Ok(dir)
     }
 
+    /// Reveal or open an extension directory/file in the OS file manager,
+    /// restricted to the user extensions directory or the active workspace's
+    /// `.typwriter/extensions` directory.
+    pub fn reveal_extension_path(&self, raw_path: &str) -> Result<(), String> {
+        let user_dir = self.user_extensions_dir()?;
+        let _ = std::fs::create_dir_all(&user_dir);
+        let canon_user = dunce::canonicalize(&user_dir).unwrap_or(user_dir);
+
+        let canon_ws = self
+            .workspace_root
+            .read()
+            .as_ref()
+            .map(|r| r.join(".typwriter").join("extensions"))
+            .and_then(|d| dunce::canonicalize(&d).ok());
+
+        let target = PathBuf::from(raw_path);
+        let canon_target = dunce::canonicalize(&target)
+            .map_err(|e| format!("extension path does not exist ({raw_path}): {e}"))?;
+
+        let allowed = canon_target.starts_with(&canon_user)
+            || canon_ws
+                .as_ref()
+                .is_some_and(|ws| canon_target.starts_with(ws));
+        if !allowed {
+            return Err("Path is outside allowed extension directories".into());
+        }
+
+        if canon_target.is_dir() && (canon_target == canon_user || canon_ws.as_deref() == Some(canon_target.as_path())) {
+            tauri_plugin_opener::open_path(&canon_target, None::<&str>).map_err(|e| e.to_string())
+        } else {
+            tauri_plugin_opener::reveal_item_in_dir(&canon_target).map_err(|e| e.to_string())
+        }
+    }
+
     /// Update the active workspace root (pass `None` for standalone or closed
     /// sessions) and rescan only workspace extensions, preserving already-loaded
     /// built-in and user extensions (along with their cached modules and
@@ -235,19 +269,18 @@ impl ExtensionManager {
             if !had_ws && ws_exts.is_empty() {
                 return;
             }
-            exts.retain(|e| e.scope != ExtensionScope::Workspace);
-            if !ws_exts.is_empty() {
-                let ws_ids: std::collections::HashSet<&str> =
-                    ws_exts.iter().map(|e| e.manifest.id.as_str()).collect();
-                exts.retain(|e| !ws_ids.contains(e.manifest.id.as_str()));
-                exts.extend(ws_exts);
-            } else {
-                // If a workspace extension previously shadowed a built-in/user
-                // extension, restore any shadowed entries via a full reload.
+            if had_ws {
+                // Any previous workspace extension may have shadowed a built-in
+                // or user extension; reload so shadowed lower-scope extensions
+                // are restored even when the new workspace also has extensions.
                 drop(exts);
                 self.reload_inner(false);
                 return;
             }
+            let ws_ids: std::collections::HashSet<&str> =
+                ws_exts.iter().map(|e| e.manifest.id.as_str()).collect();
+            exts.retain(|e| !ws_ids.contains(e.manifest.id.as_str()));
+            exts.extend(ws_exts);
             exts.sort_by(|a, b| {
                 scope_rank(a.scope)
                     .cmp(&scope_rank(b.scope))
@@ -1137,7 +1170,7 @@ pub(crate) fn run_paste_pipeline(
             Ok(raw) => match validate_editor_effect_with_selection(&raw, sel_range) {
                 Ok(eff) if eff.handled && !eff.edits.is_empty() => {
                     let is_single_selection_replace = eff.edits.len() == 1
-                        && sel_range.is_none_or(|(from, to)| {
+                        && sel_range.is_some_and(|(from, to)| {
                             eff.edits[0].from == from && eff.edits[0].to == to
                         });
                     if is_single_selection_replace {
@@ -1161,7 +1194,14 @@ pub(crate) fn run_paste_pipeline(
                         break;
                     }
                 }
-                Ok(_) => continue,
+                Ok(eff) => {
+                    if eff.handled && eff.toast.is_some() {
+                        last_toast = eff.toast;
+                    }
+                    if eff.stop {
+                        break;
+                    }
+                }
                 Err(err) => {
                     on_validation_error(&cand.id, err);
                 }
@@ -1171,7 +1211,10 @@ pub(crate) fn run_paste_pipeline(
     }
 
     if !changed {
-        return EditorEffectPayload::default();
+        return EditorEffectPayload {
+            toast: last_toast,
+            ..EditorEffectPayload::default()
+        };
     }
 
     let (from, to) = sel_range.unwrap_or((0, 0));
@@ -1270,8 +1313,9 @@ fn has_dependency_cycle(start_id: &str, next_id: &str, exts: &[LoadedExtension])
     false
 }
 
-/// Resolve every peer extension declared in `ext.manifest.uses`. Active,
-/// trusted peers that explicitly opt in via `[api].exports` are mounted with
+/// Resolve every peer extension declared in `ext.manifest.uses` (and their
+/// transitive `uses` dependencies, with cycle detection). Active, trusted
+/// peers that explicitly opt in via `[api].exports` are mounted with
 /// `available = true` and their resolved settings; disabled, untrusted,
 /// quarantined, cyclic, or missing peers resolve to an `available = false` stub.
 fn resolve_peers_for(
@@ -1283,17 +1327,34 @@ fn resolve_peers_for(
         return Vec::new();
     }
     let mut peers = Vec::with_capacity(ext.manifest.uses.len());
-    for peer_id in &ext.manifest.uses {
-        let Some(peer) = exts.iter().find(|e| e.manifest.id == *peer_id) else {
-            peers.push(PeerExtension::unavailable(peer_id));
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(ext.manifest.id.clone());
+    let mut queue: std::collections::VecDeque<(String, String)> = ext
+        .manifest
+        .uses
+        .iter()
+        .map(|dep| (ext.manifest.id.clone(), dep.clone()))
+        .collect();
+
+    while let Some((requester_id, peer_id)) = queue.pop_front() {
+        if !seen.insert(peer_id.clone()) {
+            continue;
+        }
+        let Some(peer) = exts.iter().find(|e| e.manifest.id == peer_id) else {
+            peers.push(PeerExtension::unavailable(&peer_id));
             continue;
         };
         if !is_active(peer, prefs)
             || peer.manifest.api.exports.is_empty()
-            || has_dependency_cycle(&ext.manifest.id, peer_id, exts)
+            || has_dependency_cycle(&requester_id, &peer_id, exts)
         {
-            peers.push(PeerExtension::unavailable(peer_id));
+            peers.push(PeerExtension::unavailable(&peer_id));
             continue;
+        }
+        for transitive in &peer.manifest.uses {
+            if !seen.contains(transitive.as_str()) {
+                queue.push_back((peer.manifest.id.clone(), transitive.clone()));
+            }
         }
         let settings = peer
             .manifest

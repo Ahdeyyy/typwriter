@@ -47,7 +47,7 @@ class CompletionStore {
   onCursorActivity(update: ViewUpdate) {
     const sel = update.state.selection.main;
     const head = sel.head;
-    if (!editor.relPath?.endsWith(".typ") || !sel.empty) {
+    if (!/\.typ$/i.test(editor.relPath ?? "") || !sel.empty) {
       this.clear();
       return;
     }
@@ -86,7 +86,7 @@ class CompletionStore {
   /** Manual trigger (Sparkle button) — reaches places auto-trigger declines. */
   trigger(view: EditorView) {
     const scope = completionScope(view.state);
-    if (!editor.relPath?.endsWith(".typ") || !view.state.selection.main.empty || scope === "comment" || scope === "raw") {
+    if (!/\.typ$/i.test(editor.relPath ?? "") || !view.state.selection.main.empty || scope === "comment" || scope === "raw") {
       this.clear();
       return;
     }
@@ -108,7 +108,7 @@ class CompletionStore {
   private async request(view: EditorView, explicit: boolean) {
     this.debounceTimer = null;
     const relPath = editor.relPath;
-    if (!relPath?.endsWith(".typ") || editor.view !== view || !view.state.selection.main.empty) return;
+    if (!relPath || !/\.typ$/i.test(relPath) || editor.view !== view || !view.state.selection.main.empty) return;
     const seq = this.requestSeq;
     const head = view.state.selection.main.head;
     const startDoc = view.state.doc;

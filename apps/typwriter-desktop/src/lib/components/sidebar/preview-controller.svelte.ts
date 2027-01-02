@@ -1056,7 +1056,7 @@ export class PreviewController {
       }
       if (!workspace.rootPath) return;
       const relPath = workspace.toRel(jump.path);
-      editor
+      workspace
         .openFile(relPath)
         .map(() => editor.requestCursorJump(relPath, jump.start_byte))
         .mapErr((err) => logError("jump from click failed:", err));

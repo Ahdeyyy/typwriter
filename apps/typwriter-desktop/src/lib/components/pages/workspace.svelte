@@ -38,6 +38,8 @@
   import * as Tooltip from "#lib/components/ui/tooltip/index.ts";
   import { listDisplays } from "#lib/ipc/commands.ts";
 
+  import { ListenerScope } from "#lib/ipc/listener-scope.ts";
+
   const PREVIEW_WINDOW_LABEL = "preview";
 
   let previewVisible = $state(settings.defaultPreviewVisible);
@@ -70,8 +72,8 @@
   );
 
   let popoutCloseUnlisten: (() => void) | null = null;
-  let sourceJumpUnlisten: (() => void) | null = null;
-  let restoreRequestUnlisten: (() => void) | null = null;
+  let workspaceDestroyed = false;
+  const listenerScope = new ListenerScope();
 
   // Start/stop tinymist as the setting or workspace root changes. `reconcile`
   // is idempotent and handles both toggling and root changes (tear down before
@@ -139,6 +141,8 @@
 
   function attachPopoutCloseListener(win: WebviewWindow) {
     popoutCloseUnlisten?.();
+    popoutCloseUnlisten = null;
+    if (workspaceDestroyed) return;
     win
       .onCloseRequested(() => {
         preview.poppedOut = false;
@@ -152,6 +156,10 @@
         popoutCloseUnlisten = null;
       })
       .then((unlisten) => {
+        if (workspaceDestroyed) {
+          unlisten();
+          return;
+        }
         popoutCloseUnlisten = unlisten;
       })
       .catch((err) => logError("preview popout close listener failed:", err));
@@ -252,45 +260,47 @@
         .map((tab) => ({ relPath: tab.relPath, text: tab.content }));
     preview.init().catch((err) => logError("preview init failed:", err));
 
-    onPreviewSourceJump(({ path, offset }) => {
-      if (!workspace.rootPath) return;
-      const relPath = workspace.toRel(path);
-      editor
-        .openFile(relPath)
-        .map(() => editor.requestCursorJump(relPath, offset))
-        .mapErr((err) => logError("preview source-jump failed:", err));
-    })
-      .map((unlisten) => {
-        sourceJumpUnlisten = unlisten;
-      })
-      .mapErr((err) => logError("preview source-jump listener failed:", err));
+    listenerScope.listen(
+      onPreviewSourceJump,
+      ({ path, offset }) => {
+        if (!workspace.rootPath) return;
+        const relPath = workspace.toRel(path);
+        workspace
+          .openFile(relPath)
+          .map(() => editor.requestCursorJump(relPath, offset))
+          .mapErr((err) => logError("preview source-jump failed:", err));
+      },
+      (err) => logError("preview source-jump listener failed:", err),
+    );
 
     // Single-file restores initiated from the standalone diff window are
     // executed here: the editor tabs that must be flushed before — and
     // reloaded after — the restore live in this window's stores. The outcome
     // goes back over the event bus so the diff window can toast + reload.
-    onVcsRestoreFileRequest(async ({ pointId, path }) => {
-      if (workspace.isStandalone) return;
-      const result = await vcs.restoreSingleFile(pointId, path);
-      emitVcsRestoreFileResult({
-        path,
-        error: result.isErr() ? result.error : null,
-      }).mapErr((err) => logError("vcs restore-file result emit failed:", err));
-    })
-      .map((unlisten) => {
-        restoreRequestUnlisten = unlisten;
-      })
-      .mapErr((err) => logError("vcs restore-file listener failed:", err));
+    listenerScope.listen(
+      onVcsRestoreFileRequest,
+      async ({ pointId, path }) => {
+        if (workspace.isStandalone) return;
+        const result = await vcs.restoreSingleFile(pointId, path);
+        emitVcsRestoreFileResult({
+          path,
+          error: result.isErr() ? result.error : null,
+        }).mapErr((err) => logError("vcs restore-file result emit failed:", err));
+      },
+      (err) => logError("vcs restore-file listener failed:", err),
+    );
 
     WebviewWindow.getByLabel(PREVIEW_WINDOW_LABEL)
       .then((existing) => {
-        if (!existing) return;
+        if (!existing || workspaceDestroyed) return;
         preview.poppedOut = true;
         attachPopoutCloseListener(existing);
       })
       .catch((err) => logError("preview popout lookup failed:", err));
   });
   onDestroy(() => {
+    workspaceDestroyed = true;
+    listenerScope.destroy();
     lspClient.destroy();
     diagnostics.destroy();
     grammar.openBuffers = null;
@@ -298,10 +308,6 @@
     preview.destroy();
     popoutCloseUnlisten?.();
     popoutCloseUnlisten = null;
-    sourceJumpUnlisten?.();
-    sourceJumpUnlisten = null;
-    restoreRequestUnlisten?.();
-    restoreRequestUnlisten = null;
     // The diff window shows this workspace's history — it has no subject once
     // the workspace closes.
     void closeDiffWindow();

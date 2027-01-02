@@ -108,6 +108,14 @@ pub fn extensions_open_dir(mgr: State<'_, Arc<ExtensionManager>>) -> Result<Stri
 }
 
 #[tauri::command(async)]
+pub fn extensions_reveal_path(
+    path: String,
+    mgr: State<'_, Arc<ExtensionManager>>,
+) -> Result<(), String> {
+    mgr.reveal_extension_path(&path)
+}
+
+#[tauri::command(async)]
 pub fn extensions_set_setting(
     id: String,
     key: String,

@@ -61,8 +61,15 @@ pub fn render_page(page: &Page, scale: f32) -> Result<Vec<u8>, String> {
             writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
         } else {
             encoder.set_color(ColorType::Rgba);
+            // `tiny_skia::Pixmap` stores premultiplied RGBA, while PNG requires
+            // straight (unpremultiplied) RGBA.
+            let mut rgba = Vec::with_capacity(data.len());
+            for px in pixmap.pixels() {
+                let c = px.demultiply();
+                rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+            }
             let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-            writer.write_image_data(data).map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
         }
     }
     Ok(buf)

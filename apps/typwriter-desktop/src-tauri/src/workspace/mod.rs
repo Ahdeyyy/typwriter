@@ -886,9 +886,13 @@ impl WorkspaceState {
             error!("WorkspaceState::rename_file: rename failed src={src_abs:?} dst={dst_abs:?} err=\"{e}\"");
             e
         })?;
-        // Invalidate old id; new id will be cached on next access.
+        // Invalidate both old and destination ids so stale cached entries are
+        // never served after a rename or overwrite.
         if let Some(id) = self.world.path_to_id(&src_abs) {
             self.world.shadow_remove(id);
+            self.world.invalidate_file(id);
+        }
+        if let Some(id) = self.world.path_to_id(&dst_abs) {
             self.world.invalidate_file(id);
         }
         self.update_main_file_path(&src_abs, &dst_abs, false)?;
@@ -1155,6 +1159,10 @@ impl WorkspaceState {
             );
             e
         })?;
+        // Watcher events for both subtrees were suppressed by `note_tree`, so
+        // evict any cached/shadowed world entries under the old and new paths.
+        self.world.invalidate_dir_rel(&src.replace('\\', "/"));
+        self.world.invalidate_dir_rel(&dst.replace('\\', "/"));
         self.update_main_file_path(&src_abs, &dst_abs, true)?;
         let message = if dirname(src) == dirname(dst) {
             format!("Renamed folder {} → {}", basename(src), basename(dst))

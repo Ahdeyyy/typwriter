@@ -144,7 +144,11 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
             group: 'File',
             enabled: () => !!editor.activeTabId,
             run: () => {
-                if (editor.activeTabId) void editor.closeTab(editor.activeTabId);
+                if (editor.activeTabId) {
+                    void editor.closeTab(editor.activeTabId).then(() => {
+                        workspace.activeFilePath = editor.activeTab?.relPath ?? null;
+                    });
+                }
             },
         },
         {
@@ -153,7 +157,11 @@ export function buildCommands(ctx: CommandContext): AppCommand[] {
             group: 'File',
             enabled: () => editor.tabs.length > 1,
             run: () => {
-                if (editor.activeTabId) void editor.closeOtherTabs(editor.activeTabId);
+                if (editor.activeTabId) {
+                    void editor.closeOtherTabs(editor.activeTabId).then(() => {
+                        workspace.activeFilePath = editor.activeTab?.relPath ?? null;
+                    });
+                }
             },
         },
         {

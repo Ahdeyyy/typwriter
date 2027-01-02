@@ -217,7 +217,8 @@ class WorkspaceStore {
   /** Delete an app-storage workspace, or take a folder workspace off the list. */
   delete(id: string): ResultAsync<void, string> {
     return ipc.deleteWorkspace(id).andThen(() => {
-      if (settings.lastWorkspace === id) settings.setLastWorkspace(null);
+      const last = settings.lastWorkspace;
+      if (last === id || `app:${last}` === id) settings.setLastWorkspace(null);
       return this.refreshList();
     });
   }
@@ -412,8 +413,8 @@ class WorkspaceStore {
 
     editor.applyExternalChanges(changes);
     // Disk is what the compiler reads, so anything that changed there makes the
-    // current render stale — whether or not a buffer was involved.
-    compileStore.onSaved();
+    // current render stale — unless the main file itself was just deleted.
+    if (this.mainFile) compileStore.onSaved();
   }
 
   /** Re-read the tree whenever the app comes back to the foreground.

@@ -284,6 +284,15 @@ struct SessionTabsFile {
 /// unsaved text buffers on every tab switch, cursor move, or edit.
 fn session_tabs_path(handle: &AppHandle, root: &Path) -> Option<std::path::PathBuf> {
     let dir = handle.path().app_data_dir().ok()?.join("sessions");
+    let normalized = root.to_string_lossy().replace('\\', "/");
+    let hash = crate::workspace::document::document_id(Path::new(&normalized));
+    Some(dir.join(format!("{hash}.json")))
+}
+
+/// Legacy session path hash that did not normalize Windows backslashes.
+/// Kept only as a read fallback in [`get_workspace_tabs`].
+fn legacy_session_tabs_path(handle: &AppHandle, root: &Path) -> Option<std::path::PathBuf> {
+    let dir = handle.path().app_data_dir().ok()?.join("sessions");
     let key = root.to_string_lossy();
     let hash = crate::workspace::document::document_id(Path::new(key.as_ref()));
     Some(dir.join(format!("{hash}.json")))
@@ -386,7 +395,13 @@ pub fn get_workspace_tabs(
     HashMap<String, String>,
     Option<usize>,
 )> {
-    if let Some(path) = session_tabs_path(handle, root) {
+    for path in [
+        session_tabs_path(handle, root),
+        legacy_session_tabs_path(handle, root),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(file) = serde_json::from_slice::<SessionTabsFile>(&bytes) {
                 return Some((file.tabs, file.active_tab_id, file.unsaved, file.cursor));

@@ -358,11 +358,13 @@ impl PageDiffEngine {
 
     fn run_job(&self, job: &PageDiffJob) {
         let t = Instant::now();
+        let from_short: String = job.from_id.chars().take(8).collect();
+        let to_short: Option<String> = job.to_id.as_ref().map(|id| id.chars().take(8).collect());
         info!(
             "page_diff: start request={} from={} to={:?}",
             job.request_id,
-            &job.from_id[..job.from_id.len().min(8)],
-            job.to_id.as_ref().map(|id| &id[..id.len().min(8)])
+            from_short,
+            to_short
         );
         let _ = self.app_handle.emit(
             "vcs:page-diff-started",

@@ -282,6 +282,12 @@ fn dispatch_loop(
         document_paths,
         generation,
     } = scope;
+    // On macOS (e.g. `/var` -> `/private/var`) and symlinked workspace roots,
+    // OS watchers deliver canonicalized paths that would otherwise fail
+    // `strip_prefix(&root)` and be silently dropped. Rewrite them back onto
+    // `root` so ignore filtering, self-write matching, and `world.path_to_id`
+    // all see one consistent prefix.
+    let canon_root = dunce::canonicalize(&root).ok().filter(|c| c != &root);
     let debounce = Duration::from_millis(100);
     // Hard cap on how long continuous chatter in an external directory can
     // delay dispatching real edits.
@@ -312,13 +318,23 @@ fn dispatch_loop(
             .flatten()
             .filter(is_relevant)
             .map(|mut ev| {
-                if document_paths.is_some() {
-                    ev.paths = ev
-                        .paths
-                        .into_iter()
-                        .map(|path| dunce::simplified(&path).to_path_buf())
-                        .collect();
-                }
+                ev.paths = ev
+                    .paths
+                    .into_iter()
+                    .map(|path| {
+                        let path = if document_paths.is_some() {
+                            dunce::simplified(&path).to_path_buf()
+                        } else {
+                            path
+                        };
+                        if let Some(ref cr) = canon_root {
+                            if let Ok(rel) = path.strip_prefix(cr) {
+                                return root.join(rel);
+                            }
+                        }
+                        path
+                    })
+                    .collect();
                 ev
             })
             .filter(|ev| {

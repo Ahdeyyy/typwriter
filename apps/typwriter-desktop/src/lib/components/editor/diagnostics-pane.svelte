@@ -35,12 +35,17 @@
   const totalCount = $derived(diagnostics.errors.length + diagnostics.warnings.length);
 
   function lineColToOffset(content: string, line: number, col: number): number {
+    // CodeMirror 6 normalizes `\r\n` to `\n`, so strip trailing `\r` from each
+    // line to match CM's UTF-16 document offsets on Windows CRLF files.
     const lines = content.split("\n");
     let offset = 0;
     for (let i = 0; i < line && i < lines.length; i++) {
-      offset += lines[i].length + 1;
+      const len = lines[i].endsWith("\r") ? lines[i].length - 1 : lines[i].length;
+      offset += len + 1;
     }
-    return offset + Math.min(col, lines[line]?.length ?? 0);
+    const target = lines[line] ?? "";
+    const targetLen = target.endsWith("\r") ? target.length - 1 : target.length;
+    return offset + Math.min(col, targetLen);
   }
 
   async function jumpToDiagnostic(diag: SerializedDiagnostic) {

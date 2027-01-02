@@ -556,10 +556,9 @@ pub fn save_file(
         })?;
 
     // Disk now matches the editor content, so the shadow override is no longer
-    // needed. `shadow_commit` (not `shadow_remove`) keeps the parsed tree: it
-    // already holds these exact bytes, and the `request_compile` below would
-    // otherwise re-read and fully reparse the file we just wrote.
-    world.shadow_commit(id);
+    // needed. `shadow_commit` keeps/updates the parsed tree in sync with the
+    // exact saved bytes and evicts `file_cache` for non-`.typ` assets.
+    world.shadow_commit(id, &content);
 
     if workspace.should_generate_thumbnail_for(abs) {
         workspace.inner().spawn_generate_thumbnail(None);
@@ -887,7 +886,10 @@ pub fn get_definitions(
 
 /// Convert a UTF-8 byte offset to a UTF-16 code unit offset.
 pub(crate) fn byte_to_utf16(text: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(text.len());
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     // Fast path. In all-ASCII text one byte is one UTF-16 code unit, so the
     // offset is already correct. `is_ascii` is vectorised, where the
     // `encode_utf16` walk below is a per-character loop -- and Typst sources

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -170,7 +171,8 @@ pub fn find_snapshot_by_id(
     // matters because every commit looks up HEAD this way.
     let dir = snapshots_dir(root);
     if fs.exists(&dir) {
-        let suffix = format!("_{}.json", &id[..id.len().min(8)]);
+        let short_id: String = id.chars().take(8).collect();
+        let suffix = format!("_{short_id}.json");
         for entry in fs.read_dir(&dir)? {
             if !entry.is_file || !entry.name.ends_with(&suffix) {
                 continue;
@@ -226,6 +228,8 @@ fn compress_blob(bytes: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     })
 }
 
+static BLOB_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Hash the raw bytes and write the zstd-compressed blob if it isn't already
 /// in the object store. Returns the hex sha-256 of the *uncompressed* bytes.
 pub fn write_blob_if_missing(
@@ -243,7 +247,29 @@ pub fn write_blob_if_missing(
     }
     let compressed = compress_blob(bytes)
         .map_err(|e| format!("zstd compress object {hash}: {e}"))?;
-    fs.write_file(&path, &compressed)?;
+    // Multiple Rayon threads can hash identical files concurrently. Write to a
+    // unique sibling temp path and atomically rename into place so concurrent
+    // writers never collide (ERROR_SHARING_VIOLATION on Windows / torn writes
+    // on POSIX).
+    let seq = BLOB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("blob"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs.write_file(&tmp_path, &compressed)?;
+    if let Err(err) = fs.rename(&tmp_path, &path) {
+        let _ = fs.remove_file(&tmp_path);
+        // Content-addressed blobs are immutable: if another thread won the
+        // race and placed the object first, the final blob is already valid.
+        if !fs.exists(&path) {
+            return Err(err);
+        }
+    }
     Ok(hash)
 }
 

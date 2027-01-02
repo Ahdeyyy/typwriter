@@ -45,8 +45,8 @@
     onVcsPageDiffError,
     onVcsRestoreFileResult,
     emitVcsRestoreFileRequest,
-    type UnlistenFn,
   } from "#lib/ipc/events.ts";
+  import { ListenerScope } from "#lib/ipc/listener-scope.ts";
   import { logError } from "#lib/logger.ts";
   import DiffViewer from "#lib/components/vcs/diff-viewer.svelte";
   import PageDiffView from "#lib/components/vcs/page-diff-view.svelte";
@@ -111,7 +111,7 @@
     });
   }
 
-  let unlistens: UnlistenFn[] = [];
+  const listenerScope = new ListenerScope();
 
   onMount(() => {
     vcs
@@ -124,56 +124,61 @@
       })
       .mapErr((err) => toast.error(`Diff: ${err}`));
 
-    onVcsDiffSelection(({ primaryId, secondaryId, view: requestedView }) => {
-      if (requestedView) view = requestedView;
-      vcs
-        .setSelection(primaryId, secondaryId)
-        .map(() => {
-          // Retargeting invalidated the old page diff. Recompute only if the
-          // user is actually looking at it — otherwise wait for the tab.
-          if (view === "pages" && primaryId) requestPageDiff();
-        })
-        .mapErr((err) => toast.error(`Diff: ${err}`));
-      // The selection may reference a point created since boot.
-      vcs.refresh().mapErr((err) => logError("diff window history refresh failed:", err));
-    })
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("diff selection listener failed:", err));
+    listenerScope.listen(
+      onVcsDiffSelection,
+      ({ primaryId, secondaryId, view: requestedView }) => {
+        if (requestedView) view = requestedView;
+        vcs
+          .setSelection(primaryId, secondaryId)
+          .map(() => {
+            // Retargeting invalidated the old page diff. Recompute only if the
+            // user is actually looking at it — otherwise wait for the tab.
+            if (view === "pages" && primaryId) requestPageDiff();
+          })
+          .mapErr((err) => toast.error(`Diff: ${err}`));
+        // The selection may reference a point created since boot.
+        vcs.refresh().mapErr((err) => logError("diff window history refresh failed:", err));
+      },
+      (err) => logError("diff selection listener failed:", err),
+    );
 
     // The page diff is computed by a backend worker (it has to compile the
     // restore point), so its result arrives as an event rather than a command
     // return. The store drops anything tagged with a superseded request id.
-    onVcsPageDiff((payload) => vcs.applyPageDiff(payload))
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("page diff listener failed:", err));
+    listenerScope.listen(
+      onVcsPageDiff,
+      (payload) => vcs.applyPageDiff(payload),
+      (err) => logError("page diff listener failed:", err),
+    );
 
-    onVcsPageDiffError(({ request_id, message }) =>
-      vcs.applyPageDiffError(request_id, message)
-    )
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("page diff error listener failed:", err));
+    listenerScope.listen(
+      onVcsPageDiffError,
+      ({ request_id, message }) => vcs.applyPageDiffError(request_id, message),
+      (err) => logError("page diff error listener failed:", err),
+    );
 
-    onVcsRestoreFileResult(({ path, error }) => {
-      restoringPath = null;
-      if (error) {
-        toast.error(`Restore failed: ${error}`);
-        return;
-      }
-      toast.success(`Restored ${path}`);
-      // The working tree (and history — a pre-restore point may exist now)
-      // changed under us; recompute what this window shows.
-      vcs
-        .refresh()
-        .andThen(() => vcs.setSelection(vcs.primaryId, vcs.secondaryId))
-        .mapErr((err) => logError("diff window reload after restore failed:", err));
-    })
-      .map((unlisten) => unlistens.push(unlisten))
-      .mapErr((err) => logError("restore result listener failed:", err));
+    listenerScope.listen(
+      onVcsRestoreFileResult,
+      ({ path, error }) => {
+        restoringPath = null;
+        if (error) {
+          toast.error(`Restore failed: ${error}`);
+          return;
+        }
+        toast.success(`Restored ${path}`);
+        // The working tree (and history — a pre-restore point may exist now)
+        // changed under us; recompute what this window shows.
+        vcs
+          .refresh()
+          .andThen(() => vcs.setSelection(vcs.primaryId, vcs.secondaryId))
+          .mapErr((err) => logError("diff window reload after restore failed:", err));
+      },
+      (err) => logError("restore result listener failed:", err),
+    );
   });
 
   onDestroy(() => {
-    for (const unlisten of unlistens) unlisten();
-    unlistens = [];
+    listenerScope.destroy();
     vcs.destroy();
   });
 </script>

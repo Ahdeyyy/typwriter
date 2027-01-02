@@ -124,6 +124,16 @@
   async function replaceAll() {
     if (!query.trim() || hits.length === 0) return;
 
+    // Persist dirty open buffers before rewriting files on disk so Replace All
+    // sees the latest edits and `reloadAllTabsFromDisk` never discards unsaved work.
+    try {
+      await editor.flushAllTabs();
+    } catch (err) {
+      logError("search: flush before replace failed:", err);
+      toast.error(`Could not save open files before replace: ${err}`);
+      return;
+    }
+
     const result = await replaceInWorkspace(currentQuery(), replacement);
     result.match(
       (outcome) => {

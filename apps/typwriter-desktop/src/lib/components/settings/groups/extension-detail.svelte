@@ -20,7 +20,6 @@
   import SliderControl from "../slider-control.svelte";
   import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { platform } from "#lib/stores/platform.svelte.ts";
-  import { revealFileInManager } from "#lib/ipc/commands.ts";
   import { formatChord, normalizeChord } from "#lib/keybindings/keys.ts";
   import type { ExtensionInfo, ExtensionSettingDef } from "#lib/types.ts";
 
@@ -132,7 +131,7 @@
           variant="outline"
           size="sm"
           class="h-7 gap-1.5 px-2.5 text-xs"
-          onclick={() => void revealFileInManager(ext.dir_path!)}
+          onclick={() => void extensions.revealPath(ext.dir_path!)}
         >
           <HugeiconsIcon icon={Folder01Icon} class="size-3.5" />
           Open folder

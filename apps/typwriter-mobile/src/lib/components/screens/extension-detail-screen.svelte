@@ -85,7 +85,7 @@
   }
 
   function runCommand(cmd: ExtensionCommandDef) {
-    app.closeOverlay();
+    app.closeAllOverlays();
     void extensions.runCommand(ext.id, cmd.id, editor.view);
   }
 

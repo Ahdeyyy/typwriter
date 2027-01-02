@@ -42,8 +42,9 @@ pub async fn page_for_cursor(
     // Scanning every glyph of a long document is measured in tens of ms — keep
     // it off the runtime's worker threads.
     tauri::async_runtime::spawn_blocking(move || {
+        let _gate = world.session_gate.read();
         let t = Instant::now();
-        let Some(doc) = compile.document.lock().clone() else {
+        let Some(doc) = compile.doc() else {
             return Ok(None);
         };
         let id = world.rel_to_id(&rel_path)?;

@@ -59,8 +59,9 @@ pub async fn jump_from_click(
     // The hit test walks the page frame (and resolves link destinations through
     // the introspector) — keep it off the runtime's worker threads.
     tauri::async_runtime::spawn_blocking(move || {
+        let _gate = world.session_gate.read();
         let t = Instant::now();
-        let Some(doc) = compile.document.lock().clone() else {
+        let Some(doc) = compile.doc() else {
             return Ok(None);
         };
         if page >= doc.pages().len() {

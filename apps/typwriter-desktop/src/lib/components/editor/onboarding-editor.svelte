@@ -67,9 +67,7 @@
   const fontCompartment = new Compartment();
 
   function resolvedTheme() {
-    const m = mode.current;
-    const sys = systemPrefersMode.current;
-    return m === "dark" || sys === "dark" ? dark : light;
+    return (mode.current ?? systemPrefersMode.current) === "dark" ? dark : light;
   }
 
   function fontExtension() {

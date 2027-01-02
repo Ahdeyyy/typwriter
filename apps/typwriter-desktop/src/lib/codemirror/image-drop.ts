@@ -34,18 +34,20 @@ async function importAndInsert(files: File[], view: EditorView): Promise<void> {
             return;
         }
 
-        const snippet = written.map(imageCall).join('\n');
-        // Always the document's first line. Anchoring to the cursor made the
-        // insertion point depend on a selection the drop never sets — an
-        // editor that wasn't focused when the drag started would take the
-        // image wherever the caret happened to be left.
-        const insert = view.state.doc.length > 0 ? `${snippet}\n` : snippet;
+        if (view.dom.isConnected) {
+            const snippet = written.map(imageCall).join('\n');
+            // Always the document's first line. Anchoring to the cursor made the
+            // insertion point depend on a selection the drop never sets — an
+            // editor that wasn't focused when the drag started would take the
+            // image wherever the caret happened to be left.
+            const insert = view.state.doc.length > 0 ? `${snippet}\n` : snippet;
 
-        // No explicit selection: CodeMirror maps the existing one through the
-        // change, so the caret stays on the text the user left it on rather
-        // than jumping to the top of the file.
-        view.dispatch({ changes: { from: 0, insert }, scrollIntoView: false });
-        view.focus();
+            // No explicit selection: CodeMirror maps the existing one through the
+            // change, so the caret stays on the text the user left it on rather
+            // than jumping to the top of the file.
+            view.dispatch({ changes: { from: 0, insert }, scrollIntoView: false });
+            view.focus();
+        }
 
         toast.success(
             `Imported ${written.length} image${written.length === 1 ? '' : 's'} into the workspace root`,

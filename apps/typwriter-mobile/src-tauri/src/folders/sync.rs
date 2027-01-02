@@ -317,6 +317,9 @@ impl FolderSync {
             persist(&self.mirror, &snapshot);
         }
         drop(snapshot);
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         self.set_state(SyncState::Synced, None, None);
         self.report(changes.clone());
         Ok(changes)
@@ -357,6 +360,9 @@ impl FolderSync {
             persist(&self.mirror, &snapshot);
         }
         drop(snapshot);
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         self.set_state(SyncState::Synced, None, None);
         self.report(changes.clone());
         Ok(changes)

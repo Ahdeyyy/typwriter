@@ -216,11 +216,31 @@ class ExtensionsStore {
   // ── Command & paste execution ──────────────────────────────────────────────
 
   async runCommand(extId: string, commandId: string, view: EditorView | null): Promise<void> {
+    const docBefore = view?.state.doc ?? null;
+    const docTextBefore = docBefore?.toString() ?? null;
+    const relPathBefore = editor.relPath;
     const ctx = buildEditorContext(view, true);
     const res = await extensionsRunCommand(extId, commandId, ctx);
     res.match(
       (eff) => {
-        applyEditorEffect(eff, view, { isPaste: false });
+        if (view) {
+          const stale =
+            !view.dom.isConnected ||
+            editor.view !== view ||
+            editor.relPath !== relPathBefore ||
+            (docBefore !== null && !docBefore.eq(view.state.doc));
+          if (stale) {
+            if (eff.edits.length > 0) {
+              toast.warning("Document changed while extension was running — edits skipped");
+            }
+            return;
+          }
+        }
+        const effUtf16 =
+          view && docTextBefore !== null
+            ? translateEffectToUtf16(eff, docTextBefore)
+            : eff;
+        applyEditorEffect(effUtf16, view, { isPaste: false, alreadyUtf16: true });
       },
       (err) => {
         toast.error(`Extension error: ${err}`);

@@ -24,7 +24,7 @@ pub fn trigger_preview(
 #[tauri::command]
 pub fn set_zoom(scale: f32, workspace: State<'_, Arc<WorkspaceState>>) -> Result<(), String> {
     debug!("set_zoom: scale={scale}");
-    if scale <= 0.0 || scale > 16.0 {
+    if !scale.is_finite() || scale <= 0.0 || scale > 16.0 {
         let e = format!("zoom must be in (0, 16], got {scale}");
         error!("set_zoom: err=\"{e}\"");
         return Err(e);

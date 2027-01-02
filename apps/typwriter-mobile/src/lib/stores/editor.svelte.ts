@@ -363,7 +363,14 @@ class EditorStore {
           // *deleted* path and write it out as the active tab — over the
           // metadata the backend just remapped correctly. That metadata is
           // already right; `loadFile` refreshes it once the switch lands.
-          void this.loadFile(this.tabs[Math.min(survivorsBeforeActive, this.tabs.length - 1)]);
+          const fallback = this.tabs[Math.min(survivorsBeforeActive, this.tabs.length - 1)]!;
+          void this.loadFile(fallback).mapErr(() => {
+            if (this.relPath === active) {
+              this.newTabOpen = true;
+              this.clearFile();
+              this.persistTabsNow();
+            }
+          });
           return;
         }
         this.newTabOpen = true;
@@ -393,21 +400,61 @@ class EditorStore {
    */
   applyExternalChanges(changes: WorkspaceFileChange[]) {
     const active = this.newTabOpen ? null : this.relPath;
+    const removedPaths = changes
+      .filter((c) => c.kind === "removed")
+      .map((c) => c.relPath);
+
+    // Process every removal in a single pass before loading a fallback tab so a
+    // batch deleting both the active file and its neighbor never starts a
+    // doomed `loadFile` or persists the deleted path as active.
+    if (removedPaths.length > 0) {
+      const isRemoved = (path: string) =>
+        removedPaths.some((rem) => remapPath(path, rem, null).kind === "gone");
+      let survivorsBeforeActive = 0;
+      let reachedActive = false;
+      const kept: string[] = [];
+      let tabsChanged = false;
+      for (const tab of this.tabs) {
+        if (tab === active) reachedActive = true;
+        if (isRemoved(tab)) {
+          tabsChanged = true;
+          continue;
+        }
+        kept.push(tab);
+        if (!reachedActive) survivorsBeforeActive++;
+      }
+      if (this.pendingCursor && isRemoved(this.pendingCursor.relPath)) {
+        this.pendingCursor = null;
+        this.pendingCursorReady = false;
+      }
+      const activeGone = active !== null && isRemoved(active);
+      if (tabsChanged || activeGone) {
+        this.tabs = kept;
+        if (activeGone) {
+          this.discardPendingWrites();
+          if (this.tabs.length) {
+            const fallback = this.tabs[Math.min(survivorsBeforeActive, this.tabs.length - 1)]!;
+            void this.loadFile(fallback).mapErr(() => {
+              if (this.relPath === active) {
+                this.newTabOpen = true;
+                this.clearFile();
+                this.persistTabsNow();
+              }
+            });
+          } else {
+            this.newTabOpen = true;
+            this.clearFile();
+            this.persistTabsNow();
+          }
+        } else {
+          this.persistTabsNow();
+        }
+      }
+      if (activeGone) return;
+    }
 
     for (const change of changes) {
-      if (change.kind === "removed") {
-        // `applyEntryChange` already drops the tabs a deleted path took with it,
-        // moves the active buffer somewhere sensible and cancels its pending
-        // writes — exactly what an external delete needs too. It matches by
-        // whole path segments, so a deleted folder takes its children.
-        const hitsUs =
-          this.tabs.some((tab) => remapPath(tab, change.relPath, null).kind === "gone") ||
-          (active !== null && remapPath(active, change.relPath, null).kind === "gone");
-        if (hitsUs) {
-          this.applyEntryChange(change.relPath, null);
-        }
-        continue;
-      }
+      if (change.kind === "removed") continue;
       if (change.isDir || change.relPath !== active) {
         // Nothing to reload: a folder has no buffer, and an inactive tab holds
         // no text to go stale.
@@ -631,7 +678,7 @@ class EditorStore {
   formatActive(): ResultAsync<void, string> {
     const view = this.view;
     if (this.fileKind !== "text" || !this.relPath || !view) return okAsync(undefined);
-    if (!this.relPath.endsWith(".typ")) return okAsync(undefined);
+    if (!/\.typ$/i.test(this.relPath)) return okAsync(undefined);
 
     const original = view.state.doc.toString();
     const cursor = view.state.selection.main.head;

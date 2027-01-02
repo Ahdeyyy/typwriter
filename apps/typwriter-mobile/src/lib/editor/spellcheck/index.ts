@@ -99,20 +99,14 @@ function withDecorations(issues: DocSpellIssue[]): SpellFieldValue {
       break;
     }
   }
-  if (sorted) {
-    const builder = new RangeSetBuilder<Decoration>();
-    for (const issue of issues) {
-      builder.add(issue.from, issue.to, issue.kind === "grammar" ? grammarMark : spellingMark);
-    }
-    return { issues, decorations: builder.finish() };
+  const sortedIssues = sorted
+    ? issues
+    : [...issues].sort((a, b) => a.from - b.from || a.to - b.to);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const issue of sortedIssues) {
+    builder.add(issue.from, issue.to, issue.kind === "grammar" ? grammarMark : spellingMark);
   }
-  return {
-    issues,
-    decorations: Decoration.set(
-      issues.map((i) => (i.kind === "grammar" ? grammarMark : spellingMark).range(i.from, i.to)),
-      true,
-    ),
-  };
+  return { issues: sortedIssues, decorations: builder.finish() };
 }
 
 function sameIssues(a: readonly DocSpellIssue[], b: readonly DocSpellIssue[]): boolean {
@@ -172,23 +166,28 @@ const spellTheme = EditorView.baseTheme({
   ".cm-spell-grammar": { textDecorationColor: "#3b82f6" },
 });
 
-/** The flagged range the caret is in (an empty selection touching it). */
+/** The flagged range the caret is in (an empty selection touching it).
+ *  Scans the sorted viewport issues directly so overlapping grammar and
+ *  spelling ranges (e.g. grammar [0, 20) containing spelling [5, 8)) are never
+ *  skipped by binary search. */
 export function issueAtCaret(state: EditorState): DocSpellIssue | null {
   const field = state.field(spellField, false);
   const sel = state.selection.main;
   if (!field || !sel.empty || !field.issues.length) return null;
   const issues = field.issues;
   const head = sel.head;
-  let lo = 0;
-  let hi = issues.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const item = issues[mid]!;
-    if (head < item.from) hi = mid - 1;
-    else if (head > item.to) lo = mid + 1;
-    else return item;
+  let match: DocSpellIssue | null = null;
+  for (const item of issues) {
+    if (item.from > head) break;
+    if (head <= item.to) {
+      // Prefer the tightest enclosing span (e.g. a misspelled word inside a
+      // wider grammar span) when ranges overlap.
+      if (!match || item.to - item.from < match.to - match.from) {
+        match = item;
+      }
+    }
   }
-  return null;
+  return match;
 }
 
 // ─── Checking ───────────────────────────────────────────────────────────────

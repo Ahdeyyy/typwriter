@@ -14,6 +14,7 @@
   // anchor instead of moving the caret, so a selection is built the same way it
   // is navigated. Nothing here is obscured by the hand doing it.
 
+  import { onDestroy } from "svelte";
   import {
     ArrowLeft01Icon,
     ArrowRight01Icon,
@@ -88,6 +89,10 @@
     if (holdTimer) clearTimeout(holdTimer);
     holdTimer = null;
   }
+
+  onDestroy(() => {
+    stopHold();
+  });
 
   // ── Grip scrubbing ────────────────────────────────────────────────────────
   // Distance per step. Roughly a fingertip's width, so a deliberate nudge moves

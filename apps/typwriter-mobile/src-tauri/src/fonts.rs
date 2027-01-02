@@ -107,6 +107,9 @@ fn try_load_cached_dirs(cache_dir: &Path, dirs: &[PathBuf]) -> Option<FontStore>
 }
 
 fn save_font_index_async(cache_dir: PathBuf, index: FontIndexFile) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("font-index-save".into())
         .spawn(move || {
@@ -119,7 +122,10 @@ fn save_font_index_async(cache_dir: PathBuf, index: FontIndexFile) {
             let Ok(json) = serde_json::to_vec(&index) else {
                 return;
             };
-            let tmp = path.with_extension("json.tmp");
+            let tmp = cache_dir.join(format!(
+                "{FONT_INDEX_FILENAME}.{}.{seq}.tmp",
+                std::process::id()
+            ));
             if std::fs::write(&tmp, &json).is_err() {
                 return;
             }
@@ -230,6 +236,9 @@ fn scan_dirs_and_save_index(cache_dir: Option<&Path>, dirs: &[PathBuf]) -> FontS
 /// font changes apply without an app restart. A corrupt font file or a hung
 /// SAF read must never take the app down: panics fall back to embedded-only.
 pub fn load_in_background(app: AppHandle, world: Arc<MobileWorld>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FONT_LOAD_GEN: AtomicU64 = AtomicU64::new(0);
+    let gen = FONT_LOAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     // Marked before the thread starts, so a `get_fonts_status` issued straight
     // after a pick can't catch the gap and report the pre-load count as final.
     world.begin_font_load();
@@ -243,7 +252,11 @@ pub fn load_in_background(app: AppHandle, world: Arc<MobileWorld>) {
             error!("fonts: background load panicked; falling back to embedded fonts");
             embedded_store()
         });
-        world.install_fonts(store);
+        // Only install if no newer font reload superseded this one while our
+        // scan was in flight.
+        if FONT_LOAD_GEN.load(Ordering::SeqCst) == gen {
+            world.install_fonts(store);
+        }
         world.end_font_load();
     });
 }

@@ -27,6 +27,9 @@ pub struct WorkspaceState {
     /// The open folder workspace's sync engine. `None` for app-storage
     /// workspaces and standalone documents, whose root is the real thing.
     pub sync: Mutex<Option<Arc<FolderSync>>>,
+    /// Serializes saves so concurrent disk writes and `apply_saved_source`
+    /// updates cannot interleave and leave stale text stamped with newer mtime.
+    pub save_lock: Mutex<()>,
 }
 
 impl WorkspaceState {
@@ -250,6 +253,39 @@ pub fn resolve_in_root(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(root.join(rel_path))
 }
 
+/// Resolve a workspace-relative path strictly *inside* `root` (rejecting empty
+/// paths, `"."`, trailing separators, or anything that resolves to `root`
+/// itself). Required for destructive or mutating entry operations such as
+/// rename, move, and delete.
+pub fn resolve_entry_in_root(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.ends_with(['/', '\\']) {
+        return Err(format!("invalid entry path: {rel}"));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(format!("absolute paths are not allowed: {rel}"));
+    }
+    let mut normal_count = 0usize;
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(_) => normal_count += 1,
+            Component::CurDir => return Err(format!("invalid entry path: {rel}")),
+            Component::ParentDir => return Err(format!("path traversal is not allowed: {rel}")),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("absolute paths are not allowed: {rel}"))
+            }
+        }
+    }
+    if normal_count == 0 {
+        return Err(format!("invalid entry path: {rel}"));
+    }
+    let abs = root.join(rel_path);
+    if abs == root {
+        return Err("cannot target the workspace root".into());
+    }
+    Ok(abs)
+}
+
 /// The directory all managed workspaces live in. Created on first use.
 pub fn workspaces_root(documents: Option<PathBuf>, app_data: PathBuf) -> PathBuf {
     let root = match documents {
@@ -412,7 +448,7 @@ fn first_typ_in_tree(node: &FileNode) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{remap_rel, resolve_in_root, PathRemap};
+    use super::{remap_rel, resolve_entry_in_root, resolve_in_root, PathRemap};
     use std::path::Path;
 
     fn moved(path: &str) -> PathRemap {
@@ -423,6 +459,24 @@ mod tests {
     fn remaps_the_renamed_file_itself() {
         assert_eq!(remap_rel("a.typ", "a.typ", Some("b.typ")), moved("b.typ"));
         assert_eq!(remap_rel("a.typ", "a.typ", None), PathRemap::Gone);
+    }
+
+    #[test]
+    fn resolve_entry_in_root_rejects_root_and_empty_paths() {
+        let root = Path::new("/ws");
+        assert!(resolve_entry_in_root(root, "").is_err());
+        assert!(resolve_entry_in_root(root, ".").is_err());
+        assert!(resolve_entry_in_root(root, "..").is_err());
+        assert!(resolve_entry_in_root(root, "notes/").is_err());
+        assert!(resolve_entry_in_root(root, "./main.typ").is_err());
+        assert_eq!(
+            resolve_entry_in_root(root, "main.typ").unwrap(),
+            root.join("main.typ")
+        );
+        assert_eq!(
+            resolve_entry_in_root(root, "notes/ch1.typ").unwrap(),
+            root.join("notes/ch1.typ")
+        );
     }
 
     #[test]

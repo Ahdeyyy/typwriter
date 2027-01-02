@@ -295,8 +295,8 @@
 
 {#if !layout.sidebarDocked}
   <TreeSheet />
-  <SyncDetails />
 {/if}
+<SyncDetails />
 <PreviewOverlay startPage={previewStartPage} />
 <QuickSwitcher />
 <CommandPalette />

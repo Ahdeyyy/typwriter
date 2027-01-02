@@ -132,7 +132,7 @@
     () => settings.spellcheck,
     (on) => {
       editor.view?.dispatch({
-        effects: spellC.reconfigure(spellcheckFor(editor.relPath?.endsWith(".typ") ?? false, on)),
+        effects: spellC.reconfigure(spellcheckFor(/\.typ$/i.test(editor.relPath ?? ""), on)),
       });
     },
     { lazy: true },

@@ -151,7 +151,7 @@ pub struct ExtensionManager {
     app_handle: AppHandle,
     workspace_root: RwLock<Option<PathBuf>>,
     extensions: RwLock<Vec<LoadedExtension>>,
-    prefs: RwLock<PersistedExtensionPrefs>,
+    prefs: std::sync::OnceLock<RwLock<PersistedExtensionPrefs>>,
 }
 
 impl ExtensionManager {
@@ -179,8 +179,15 @@ impl ExtensionManager {
             app_handle,
             workspace_root: RwLock::new(None),
             extensions: RwLock::new(builtins),
-            prefs: RwLock::new(PersistedExtensionPrefs::default()),
+            prefs: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Lazily load persisted preferences once so no early mutation can race
+    /// with `load_in_background` and overwrite `app_data.json` with defaults.
+    fn prefs(&self) -> &RwLock<PersistedExtensionPrefs> {
+        self.prefs
+            .get_or_init(|| RwLock::new(load_prefs(&self.app_handle)))
     }
 
     /// Hydrate persisted extension preferences and scan user-installed
@@ -190,12 +197,13 @@ impl ExtensionManager {
         std::thread::Builder::new()
             .name("ext-init".into())
             .spawn(move || {
-                let prefs = load_prefs(&mgr.app_handle);
-                let has_prefs = !prefs.enabled.is_empty()
-                    || !prefs.trusted_workspace_hashes.is_empty()
-                    || !prefs.settings.is_empty()
-                    || !prefs.paste_order.is_empty();
-                *mgr.prefs.write() = prefs;
+                let has_prefs = {
+                    let prefs = mgr.prefs().read();
+                    !prefs.enabled.is_empty()
+                        || !prefs.trusted_workspace_hashes.is_empty()
+                        || !prefs.settings.is_empty()
+                        || !prefs.paste_order.is_empty()
+                };
 
                 let user_exts = mgr
                     .user_extensions_dir()
@@ -206,14 +214,27 @@ impl ExtensionManager {
 
                 if !user_exts.is_empty() {
                     let mut exts = mgr.extensions.write();
-                    let user_ids: std::collections::HashSet<&str> =
-                        user_exts.iter().map(|e| e.manifest.id.as_str()).collect();
+                    // Workspace extensions already loaded via `set_workspace_root`
+                    // take precedence over user extensions with the same id.
+                    let ws_ids: HashSet<String> = exts
+                        .iter()
+                        .filter(|e| e.scope == ExtensionScope::Workspace)
+                        .map(|e| e.manifest.id.clone())
+                        .collect();
+                    let effective_user: Vec<LoadedExtension> = user_exts
+                        .into_iter()
+                        .filter(|e| !ws_ids.contains(&e.manifest.id))
+                        .collect();
+                    let user_ids: HashSet<&str> = effective_user
+                        .iter()
+                        .map(|e| e.manifest.id.as_str())
+                        .collect();
                     exts.retain(|e| {
                         e.scope != ExtensionScope::User
                             && !(e.scope == ExtensionScope::Builtin
                                 && user_ids.contains(e.manifest.id.as_str()))
                     });
-                    exts.extend(user_exts);
+                    exts.extend(effective_user);
                     exts.sort_by(|a, b| {
                         scope_rank(a.scope)
                             .cmp(&scope_rank(b.scope))
@@ -265,17 +286,18 @@ impl ExtensionManager {
             if !had_ws && ws_exts.is_empty() {
                 return;
             }
-            exts.retain(|e| e.scope != ExtensionScope::Workspace);
-            if !ws_exts.is_empty() {
-                let ws_ids: std::collections::HashSet<&str> =
-                    ws_exts.iter().map(|e| e.manifest.id.as_str()).collect();
-                exts.retain(|e| !ws_ids.contains(e.manifest.id.as_str()));
-                exts.extend(ws_exts);
-            } else {
+            if had_ws {
+                // Any previous workspace extension may have shadowed a built-in
+                // or user extension; reload so shadowed entries are restored
+                // even when the new workspace also has extensions.
                 drop(exts);
                 self.reload_inner(false);
                 return;
             }
+            let ws_ids: std::collections::HashSet<&str> =
+                ws_exts.iter().map(|e| e.manifest.id.as_str()).collect();
+            exts.retain(|e| !ws_ids.contains(e.manifest.id.as_str()));
+            exts.extend(ws_exts);
             exts.sort_by(|a, b| {
                 scope_rank(a.scope)
                     .cmp(&scope_rank(b.scope))
@@ -379,7 +401,7 @@ impl ExtensionManager {
 
     fn prewarm_paste_hooks(&self) {
         let targets: Vec<(ExtensionSource, String, Vec<PeerExtension>)> = {
-            let prefs = self.prefs.read();
+            let prefs = self.prefs().read();
             let exts = self.extensions.read();
             exts.iter()
                 .filter(|e| {
@@ -403,7 +425,7 @@ impl ExtensionManager {
     }
 
     pub fn list(&self) -> Vec<ExtensionInfo> {
-        let prefs = self.prefs.read();
+        let prefs = self.prefs().read();
         let exts = self.extensions.read();
         let paste_ranks = compute_paste_ranks(&exts, &prefs.paste_order);
         exts.iter()
@@ -448,7 +470,7 @@ impl ExtensionManager {
             .filter(|id| !id.is_empty() && seen.insert(id.clone()))
             .collect();
         {
-            let mut prefs = self.prefs.write();
+            let mut prefs = self.prefs().write();
             prefs.paste_order = deduped;
             save_prefs(&self.app_handle, &prefs);
         }
@@ -466,7 +488,7 @@ impl ExtensionManager {
             ext.manifest.validate_setting(key, &value)?
         };
         {
-            let mut prefs = self.prefs.write();
+            let mut prefs = self.prefs().write();
             prefs
                 .settings
                 .entry(id.to_string())
@@ -486,7 +508,7 @@ impl ExtensionManager {
             }
         }
         {
-            let mut prefs = self.prefs.write();
+            let mut prefs = self.prefs().write();
             prefs.settings.remove(id);
             save_prefs(&self.app_handle, &prefs);
         }
@@ -624,7 +646,7 @@ impl ExtensionManager {
             }
         }
         {
-            let mut prefs = self.prefs.write();
+            let mut prefs = self.prefs().write();
             prefs.enabled.insert(id.to_string(), enabled);
             save_prefs(&self.app_handle, &prefs);
         }
@@ -679,7 +701,7 @@ impl ExtensionManager {
             }
         }
         {
-            let mut prefs = self.prefs.write();
+            let mut prefs = self.prefs().write();
             prefs.trusted_workspace_hashes.insert(key, fresh_hash);
             save_prefs(&self.app_handle, &prefs);
         }
@@ -695,7 +717,7 @@ impl ExtensionManager {
         mut ctx: JsonValue,
     ) -> Result<EditorEffectPayload, String> {
         let (source, entry, handler, can_edit, settings_map, peers) = {
-            let prefs = self.prefs.read();
+            let prefs = self.prefs().read();
             let exts = self.extensions.read();
             let ext = exts
                 .iter()
@@ -752,7 +774,7 @@ impl ExtensionManager {
     /// `transformed_by` list, unless an earlier hook sets `stop: true`.
     pub fn run_paste(&self, ctx: JsonValue) -> Result<EditorEffectPayload, String> {
         let candidates: Vec<PasteCandidate> = {
-            let prefs = self.prefs.read();
+            let prefs = self.prefs().read();
             let exts = self.extensions.read();
             let mut active: Vec<&LoadedExtension> = exts
                 .iter()
@@ -834,7 +856,7 @@ impl ExtensionManager {
                 Ok(raw) => match validate_editor_effect_with_selection(&raw, sel_range) {
                     Ok(eff) if eff.handled && !eff.edits.is_empty() => {
                         let is_single_selection_replace = eff.edits.len() == 1
-                            && sel_range.is_none_or(|(from, to)| {
+                            && sel_range.is_some_and(|(from, to)| {
                                 eff.edits[0].from == from && eff.edits[0].to == to
                             });
                         if is_single_selection_replace {
@@ -858,7 +880,14 @@ impl ExtensionManager {
                             break;
                         }
                     }
-                    Ok(_) => continue,
+                    Ok(eff) => {
+                        if eff.handled && eff.toast.is_some() {
+                            last_toast = eff.toast;
+                        }
+                        if eff.stop {
+                            break;
+                        }
+                    }
                     Err(err) => {
                         self.record_error(&cand.id, err, false);
                     }
@@ -868,7 +897,10 @@ impl ExtensionManager {
         }
 
         if !changed {
-            return Ok(EditorEffectPayload::default());
+            return Ok(EditorEffectPayload {
+                toast: last_toast,
+                ..EditorEffectPayload::default()
+            });
         }
 
         let (from, to) = sel_range.unwrap_or((0, 0));
@@ -1075,17 +1107,34 @@ fn resolve_peers_for(
         return Vec::new();
     }
     let mut peers = Vec::with_capacity(ext.manifest.uses.len());
-    for peer_id in &ext.manifest.uses {
-        let Some(peer) = exts.iter().find(|e| e.manifest.id == *peer_id) else {
-            peers.push(PeerExtension::unavailable(peer_id));
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(ext.manifest.id.clone());
+    let mut queue: std::collections::VecDeque<(String, String)> = ext
+        .manifest
+        .uses
+        .iter()
+        .map(|dep| (ext.manifest.id.clone(), dep.clone()))
+        .collect();
+
+    while let Some((requester_id, peer_id)) = queue.pop_front() {
+        if !seen.insert(peer_id.clone()) {
+            continue;
+        }
+        let Some(peer) = exts.iter().find(|e| e.manifest.id == peer_id) else {
+            peers.push(PeerExtension::unavailable(&peer_id));
             continue;
         };
         if !is_active(peer, prefs)
             || peer.manifest.api.exports.is_empty()
-            || has_dependency_cycle(&ext.manifest.id, peer_id, exts)
+            || has_dependency_cycle(&requester_id, &peer_id, exts)
         {
-            peers.push(PeerExtension::unavailable(peer_id));
+            peers.push(PeerExtension::unavailable(&peer_id));
             continue;
+        }
+        for transitive in &peer.manifest.uses {
+            if !seen.contains(transitive.as_str()) {
+                queue.push_back((peer.manifest.id.clone(), transitive.clone()));
+            }
         }
         let settings = peer
             .manifest

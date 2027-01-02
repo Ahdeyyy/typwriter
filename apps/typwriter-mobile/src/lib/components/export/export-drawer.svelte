@@ -311,7 +311,7 @@
                     class="border-input flex items-center justify-between rounded-lg border px-2.5 py-2 text-xs transition-colors {pdfStandard === std.value ? 'bg-accent border-primary text-foreground font-medium' : 'bg-background text-muted-foreground hover:bg-muted'}"
                     onclick={() => selectStandard(std.value)}
                   >
-                    <span>{std.label.split(' ')[0]}</span>
+                    <span>{std.label.split(' (')[0]}</span>
                     <span class="text-[10px] opacity-70">{std.label.split('(')[1]?.replace(')', '') || ''}</span>
                   </button>
                 {/each}

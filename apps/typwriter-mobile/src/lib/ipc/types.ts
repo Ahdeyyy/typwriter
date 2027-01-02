@@ -282,6 +282,7 @@ export interface ExportShareConfig {
   standard?: string | null;
   title?: string | null;
   author?: string | null;
+  includeDate?: boolean;
   pretty?: boolean;
   packageMode?: "zip" | "folder";
 }

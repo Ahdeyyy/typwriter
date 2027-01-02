@@ -233,6 +233,7 @@ class PreviewStore {
             }),
         ]);
 
+        const registered: UnlistenFn[] = [];
         const register = (
             label: string,
             res: Awaited<ReturnType<typeof onPreviewTotalPages>> | null,
@@ -243,7 +244,7 @@ class PreviewStore {
                     res.value();
                     return false;
                 }
-                this._unlisteners.push(res.value);
+                registered.push(res.value);
             } else {
                 logError(`preview: ${label} listener failed:`, res.error);
             }
@@ -258,10 +259,10 @@ class PreviewStore {
             register('onPreviewCompileState', compileStateResult);
 
         if (!active || gen !== this._initGen) {
-            for (const unlisten of this._unlisteners) unlisten();
-            this._unlisteners = [];
+            for (const unlisten of registered) unlisten();
             return;
         }
+        this._unlisteners.push(...registered);
 
         syncPreview().mapErr((err) =>
             logError('preview: initial syncPreview failed:', err)
@@ -279,6 +280,8 @@ class PreviewStore {
             this._cursorTimer = null;
         }
         this._clearHighlight();
+        this._pendingPageUpdates.clear();
+        this._pageFlushScheduled = false;
         // Reset only window-local state. `totalPages`/`scrollTarget` are
         // crossWindowState channels — writing them here would broadcast the
         // reset and blank a still-open popout; `sync_preview` re-seeds a

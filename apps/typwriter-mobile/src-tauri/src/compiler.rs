@@ -27,6 +27,11 @@ use crate::world::MobileWorld;
 /// same frame differently never collides with cached WebView HTTP responses.
 const FINGERPRINT_SALT: (&str, u32) = (env!("CARGO_PKG_VERSION"), 1);
 
+pub struct CompiledSnapshot {
+    pub document: Arc<PagedDocument>,
+    pub page_lookup: HashMap<String, usize>,
+}
+
 #[derive(Default)]
 pub struct CompileState {
     /// Serializes compilations so overlapping compile calls never race on
@@ -36,10 +41,33 @@ pub struct CompileState {
     /// Monotonic id; one per compile call. The frontend discards responses
     /// whose generation is older than the newest it has seen.
     pub generation: AtomicU64,
-    /// Last successfully compiled document (for render + export + IDE calls).
-    pub document: Mutex<Option<Arc<PagedDocument>>>,
-    /// fingerprint (hex) -> page index in `document`, rebuilt per compile.
-    pub page_lookup: Mutex<HashMap<String, usize>>,
+    /// Last successfully compiled document paired atomically with its
+    /// fingerprint -> page index map so renders never index a mismatched doc.
+    snapshot: Mutex<Option<CompiledSnapshot>>,
+}
+
+impl CompileState {
+    pub fn doc(&self) -> Option<Arc<PagedDocument>> {
+        self.snapshot.lock().as_ref().map(|s| s.document.clone())
+    }
+
+    pub fn page_for(&self, fp: &str) -> Option<(Arc<PagedDocument>, usize)> {
+        let guard = self.snapshot.lock();
+        let snap = guard.as_ref()?;
+        let &index = snap.page_lookup.get(fp)?;
+        Some((snap.document.clone(), index))
+    }
+
+    pub fn set_snapshot(&self, document: Arc<PagedDocument>, page_lookup: HashMap<String, usize>) {
+        *self.snapshot.lock() = Some(CompiledSnapshot {
+            document,
+            page_lookup,
+        });
+    }
+
+    pub fn clear(&self) {
+        *self.snapshot.lock() = None;
+    }
 }
 
 // ─── Stable visual page fingerprinting ──────────────────────────────────────
@@ -273,10 +301,17 @@ fn resolve_span(
         Some(id.vpath().get_without_slash().to_string())
     };
     // 0.15: spans resolve to byte ranges via `WorldExt::range`, not `Source`.
+    // Convert column offsets to UTF-16 code units to match CodeMirror's
+    // coordinate space (important on lines containing non-BMP characters).
     let range = world.range(diag.span).and_then(|r| {
         let lines = source.lines();
-        let (sl, sc) = lines.byte_to_line_column(r.start)?;
-        let (el, ec) = lines.byte_to_line_column(r.end)?;
+        let text = source.text();
+        let sl = lines.byte_to_line(r.start)?;
+        let el = lines.byte_to_line(r.end)?;
+        let sl_start = lines.line_to_byte(sl)?;
+        let el_start = lines.line_to_byte(el)?;
+        let sc = crate::commands::editor::byte_to_utf16(&text[sl_start..], r.start.saturating_sub(sl_start));
+        let ec = crate::commands::editor::byte_to_utf16(&text[el_start..], r.end.saturating_sub(el_start));
         Some(DiagnosticRange {
             start_line: sl,
             start_col: sc,

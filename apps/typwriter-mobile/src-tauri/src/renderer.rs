@@ -71,8 +71,11 @@ impl Renderer {
         let mut inner = self.inner.lock();
 
         let incoming = bytes.len();
-        if let Some(previous) = inner.lru.put(key, bytes) {
-            inner.cached_bytes = inner.cached_bytes.saturating_sub(previous.len());
+        // Use `push` (not `put`) so capacity evictions also return the evicted
+        // entry and keep `cached_bytes` accurate instead of leaking until the
+        // budget permanently collapses the cache to 1 entry.
+        if let Some((_, evicted)) = inner.lru.push(key, bytes) {
+            inner.cached_bytes = inner.cached_bytes.saturating_sub(evicted.len());
         }
         inner.cached_bytes += incoming;
 
@@ -93,10 +96,9 @@ impl Renderer {
             return Some(bytes.clone());
         }
         let scale = bucket_to_scale(bucket)?;
-        // Clone the Arc out of the mutex so we don't hold the lock while
-        // rendering (rendering can take tens to hundreds of ms).
-        let index = *state.page_lookup.lock().get(fp)?;
-        let doc = state.document.lock().clone()?;
+        // Grab document + page index atomically so a concurrent recompile can
+        // never pair one document's page index with another document's pages.
+        let (doc, index) = state.page_for(fp)?;
         let page = doc.pages().get(index)?;
         let bytes: Arc<[u8]> = Arc::from(render_page(page, scale).ok()?);
         self.insert_bounded(key, bytes.clone());
@@ -164,8 +166,15 @@ pub(crate) fn render_page(page: &Page, scale: f32) -> Result<Vec<u8>, String> {
             writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
         } else {
             encoder.set_color(ColorType::Rgba);
+            // `tiny_skia::Pixmap` stores premultiplied RGBA; PNG requires
+            // straight (unpremultiplied) RGBA.
+            let mut rgba = Vec::with_capacity(data.len());
+            for px in pixmap.pixels() {
+                let c = px.demultiply();
+                rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+            }
             let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-            writer.write_image_data(data).map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
         }
     }
     Ok(buf)
@@ -249,6 +258,23 @@ mod tests {
         let inner = renderer.inner.lock();
         assert_eq!(inner.cached_bytes, 1500);
         assert_eq!(inner.lru.len(), 1);
+    }
+
+    #[test]
+    fn capacity_evictions_keep_cached_bytes_accurate() {
+        use super::CACHE_MAX_ENTRIES;
+        // Inserting more than CACHE_MAX_ENTRIES small pages must subtract
+        // capacity-evicted entries from `cached_bytes` rather than leaking
+        // until the cache permanently collapses to 1 entry.
+        let renderer = Renderer::new();
+        let entry_size = 4096;
+        for i in 0..(CACHE_MAX_ENTRIES + 50) {
+            renderer.insert_bounded((format!("p{i}"), 1), page(entry_size));
+        }
+
+        let inner = renderer.inner.lock();
+        assert_eq!(inner.lru.len(), CACHE_MAX_ENTRIES);
+        assert_eq!(inner.cached_bytes, CACHE_MAX_ENTRIES * entry_size);
     }
 
     #[test]

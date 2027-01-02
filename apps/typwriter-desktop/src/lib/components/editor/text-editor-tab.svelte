@@ -242,7 +242,7 @@
   }
 
   function isDarkMode() {
-    return mode.current === "dark" || systemPrefersMode.current === "dark";
+    return (mode.current ?? systemPrefersMode.current) === "dark";
   }
 
   // Chrome theme only (colors/gutters/etc.) — the Lezer highlight style is a
@@ -346,9 +346,9 @@
     const startLine = doc.line(sl);
     const endLine = doc.line(el);
     const from = Math.min(startLine.from + d.range.start_col, startLine.to);
-    const to = Math.max(
-      Math.min(endLine.from + d.range.end_col, endLine.to),
-      from + 1,
+    const to = Math.min(
+      doc.length,
+      Math.max(Math.min(endLine.from + d.range.end_col, endLine.to), from + 1),
     );
     return {
       from,
@@ -870,15 +870,15 @@
     };
   });
 
-  // ── Store → Editor: push externally-replaced content (e.g. format) into CM.
-  // Cursor maintenance lives on the Rust side (see commands/format.rs) so it
-  // can work in UTF-8 byte space without confusing JavaScript's UTF-16 string
-  // indexing. Here we just diff to a minimal changeset and, if the store
-  // supplied a cursor, set the selection to it.
-  watch([() => editor.contentSyncRequest, () => mountedTabId], ([req]) => {
-    if (!req) return;
-    const view = tabViews.get(req.tabId);
-    if (!view) return;
+  // ── Store → Editor: push externally-replaced content (e.g. format, VCS
+  // restore, external reload) into every mounted CM view that has a pending
+  // sync. Cursor maintenance for formatting lives on the Rust side; callers
+  // without an explicit cursor rely on CodeMirror's own changeset mapping so
+  // the selection is never double-shifted.
+  function applyContentSync(
+    view: EditorView,
+    req: { content: string; cursor?: number },
+  ) {
     const oldText = view.state.doc.toString();
     const newText = req.content;
     const cursorAlreadyMatches =
@@ -894,6 +894,11 @@
     ) {
       lcp++;
     }
+    // Never split a UTF-16 surrogate pair at the prefix boundary.
+    if (lcp > 0) {
+      const prev = oldText.charCodeAt(lcp - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) lcp--;
+    }
     let lcs = 0;
     while (
       lcs < maxLen - lcp &&
@@ -902,49 +907,43 @@
     ) {
       lcs++;
     }
+    // Never split a UTF-16 surrogate pair at the suffix boundary.
+    if (lcs > 0) {
+      const next = oldText.charCodeAt(oldText.length - lcs);
+      if (next >= 0xdc00 && next <= 0xdfff) lcs--;
+    }
 
     const oldEnd = oldText.length - lcs;
     const newEnd = newText.length - lcs;
 
-    // Apply the content change first, with no selection — combining changes
-    // and selection in a single dispatch causes CM to map the selection
-    // through the change set (old-doc space), which corrupts positions from
-    // the Rust cursor maintenance algorithm (which are in new-doc space).
     const scrollTop = view.scrollDOM.scrollTop;
-    view.dispatch({
-      changes: { from: lcp, to: oldEnd, insert: newText.slice(lcp, newEnd) },
-      scrollIntoView: false,
-      // Not user movement — typewriter scrolling must leave the viewport
-      // alone; the scrollTop below restores whatever the dispatch displaced.
-      annotations: programmaticSync.of(true),
-    });
-
-    // Now set the cursor in the new document. If Rust returned one, use it —
-    // the algorithm already works in the correct coordinate space. Otherwise
-    // fall back to a simple delta map for cursors outside the changed region
-    // (callers without a cursor don't need precision here).
-    const oldCursor = view.state.selection.main.head;
-    let newCursor: number;
-    if (typeof req.cursor === "number") {
-      newCursor = req.cursor;
-    } else if (oldCursor <= lcp) {
-      newCursor = oldCursor;
-    } else if (oldCursor >= oldEnd) {
-      newCursor = oldCursor + (newText.length - oldText.length);
-    } else {
-      newCursor = Math.min(oldCursor, newEnd);
+    if (oldText !== newText) {
+      // Apply the content change first without setting selection: CodeMirror
+      // maps the existing selection through the change automatically, and any
+      // Rust-computed cursor (in new-doc space) is applied right afterwards.
+      view.dispatch({
+        changes: { from: lcp, to: oldEnd, insert: newText.slice(lcp, newEnd) },
+        scrollIntoView: false,
+        annotations: programmaticSync.of(true),
+      });
     }
 
-    // Clamp defensively: an out-of-bounds anchor makes dispatch throw a
-    // RangeError, killing this effect mid-sync. The doc is `newText` at this
-    // point, but read the live length in case anything intervened.
-    newCursor = Math.max(0, Math.min(newCursor, view.state.doc.length));
-    view.dispatch({
-      selection: { anchor: newCursor },
-      scrollIntoView: false,
-      annotations: programmaticSync.of(true),
-    });
+    if (typeof req.cursor === "number") {
+      const newCursor = Math.max(0, Math.min(req.cursor, view.state.doc.length));
+      view.dispatch({
+        selection: { anchor: newCursor },
+        scrollIntoView: false,
+        annotations: programmaticSync.of(true),
+      });
+    }
     view.scrollDOM.scrollTop = scrollTop;
+  }
+
+  watch([() => editor.contentSyncSeq, () => mountedTabId], () => {
+    for (const [tabId, view] of tabViews) {
+      const req = editor.takeContentSync(tabId);
+      if (req) applyContentSync(view, req);
+    }
   });
 
   // ── Preview → Editor: apply cursor jump requested by preview click.

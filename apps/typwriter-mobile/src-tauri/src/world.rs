@@ -214,7 +214,12 @@ impl MobileWorld {
     /// `wait_for_fonts`, and acquire `session_gate.write()`.
     pub fn lock_session_for_change(&self) -> SessionChangeGuard<'_> {
         self.session_changes_pending.fetch_add(1, Ordering::AcqRel);
-        self.fonts_cv.notify_all();
+        // Hold `fonts_ready` around the notify so we cannot lose the wakeup
+        // if a waiter just checked `session_change_pending()` before sleeping.
+        {
+            let _ready = self.fonts_ready.lock();
+            self.fonts_cv.notify_all();
+        }
         let guard = self.session_gate.write();
         SessionChangeGuard {
             world: self,
@@ -313,6 +318,15 @@ impl MobileWorld {
     /// resolved against the old root, so none of them survive a root change.
     pub fn set_root(&self, path: PathBuf) {
         *self.root.write() = Some(path);
+        *self.main.write() = None;
+        self.slots.write().clear();
+        *self.now.lock() = None;
+        typst::comemo::evict(0);
+    }
+
+    /// Detach the current workspace/document session and flush all caches.
+    pub fn clear_session(&self) {
+        *self.root.write() = None;
         *self.main.write() = None;
         self.slots.write().clear();
         *self.now.lock() = None;

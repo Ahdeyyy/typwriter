@@ -404,7 +404,7 @@
     >
       {#if recentOthers.length > 0}
         <div class="bg-muted/40 divide-border/60 divide-y overflow-hidden rounded-xl">
-          {#each recentOthers as meta (meta.path)}
+          {#each recentOthers as meta (meta.id)}
             {const location = $derived(pathDisplay.location(meta.path))}
             <button
               type="button"

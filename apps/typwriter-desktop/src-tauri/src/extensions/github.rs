@@ -110,11 +110,15 @@ pub fn parse_github_url(raw: &str) -> Result<ParsedGitHubSource, String> {
         return Err("Invalid GitHub owner or repository name.".into());
     }
 
-    let (git_ref, subdir_segs): (Option<String>, &[&str]) = if segments.len() == 2 {
-        (None, &[])
+    let (git_ref, subdir_segs): (Option<String>, Vec<String>) = if segments.len() == 2 {
+        (None, Vec::new())
     } else if matches!(segments[2], "tree" | "blob") {
         if segments.len() < 4 {
             return Err("GitHub tree/blob URL is missing a branch or tag name.".into());
+        }
+        let decoded_ref = percent_decode_segment(segments[3])?;
+        if decoded_ref.is_empty() || decoded_ref.contains('\0') {
+            return Err("GitHub branch or tag name is invalid.".into());
         }
         let mut rest = &segments[4..];
         if segments[2] == "blob"
@@ -124,7 +128,11 @@ pub fn parse_github_url(raw: &str) -> Result<ParsedGitHubSource, String> {
         {
             rest = &rest[..rest.len() - 1];
         }
-        (Some(segments[3].to_string()), rest)
+        let mut decoded_rest = Vec::with_capacity(rest.len());
+        for seg in rest {
+            decoded_rest.push(percent_decode_segment(seg)?);
+        }
+        (Some(decoded_ref), decoded_rest)
     } else {
         return Err(
             "Unsupported GitHub URL path. Use https://github.com/owner/repo or a /tree/<branch>/<subdir> URL."
@@ -132,8 +140,8 @@ pub fn parse_github_url(raw: &str) -> Result<ParsedGitHubSource, String> {
         );
     };
 
-    for seg in subdir_segs {
-        if *seg == ".." || *seg == "." || seg.contains('\\') || seg.contains('\0') {
+    for seg in &subdir_segs {
+        if seg.is_empty() || seg == ".." || seg == "." || seg.contains('/') || seg.contains('\\') || seg.contains('\0') {
             return Err("Extension subdirectory contains invalid path segments.".into());
         }
     }
@@ -145,6 +153,31 @@ pub fn parse_github_url(raw: &str) -> Result<ParsedGitHubSource, String> {
         git_ref,
         subdir,
     })
+}
+
+fn percent_decode_segment(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Invalid percent-encoding in GitHub URL.".into());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding in GitHub URL.".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding in GitHub URL.".to_string())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "GitHub URL contains invalid UTF-8.".into())
 }
 
 fn is_safe_repo_segment(s: &str) -> bool {
@@ -417,7 +450,8 @@ pub fn install_from_github(
     let manifest = ExtensionManifest::parse_str(manifest_str)
         .map_err(|e| format!("Invalid extension.toml: {e}"))?;
 
-    if !files.contains_key(&manifest.entry) {
+    let entry_key = manifest.entry.replace('\\', "/");
+    if !files.contains_key(&entry_key) {
         return Err(format!(
             "Entry file {:?} declared in extension.toml was not found in the repository.",
             manifest.entry
@@ -538,6 +572,22 @@ mod tests {
                 subdir: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn percent_decodes_subdir_and_branch_without_double_encoding() {
+        assert_eq!(
+            parse_github_url("https://github.com/acme/repo/tree/release%201/my%20ext/sub").unwrap(),
+            ParsedGitHubSource {
+                owner: "acme".into(),
+                repo: "repo".into(),
+                git_ref: Some("release 1".into()),
+                subdir: "my ext/sub".into(),
+            }
+        );
+        // Encoded separators / null bytes must be rejected after decoding.
+        assert!(parse_github_url("https://github.com/acme/repo/tree/main/a%2f..%2fescape").is_err());
+        assert!(parse_github_url("https://github.com/acme/repo/tree/main/a%5cb").is_err());
     }
 
     #[test]

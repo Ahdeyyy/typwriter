@@ -242,7 +242,6 @@ struct CachedDirModule {
     peers_fp: u64,
     world: Arc<ExtensionWorld>,
     module: Module,
-    stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
 }
 
 #[derive(Debug)]
@@ -266,8 +265,11 @@ impl DirectoryBundle {
         if cached.entry != entry || cached.peers_fp != peers_fp {
             return None;
         }
-        let fresh = !cached.stamps.is_empty()
-            && cached.stamps.iter().all(|(path, mtime, len)| {
+        // Check live stamps from `cached.world` so files read lazily inside
+        // command/hook handlers also invalidate the cached module.
+        let stamps = cached.world.read_stamps();
+        let fresh = !stamps.is_empty()
+            && stamps.iter().all(|(path, mtime, len)| {
                 std::fs::metadata(path)
                     .ok()
                     .is_some_and(|m| m.modified().ok() == *mtime && m.len() == *len)
@@ -296,7 +298,6 @@ impl DirectoryBundle {
             peers_fp,
             world,
             module,
-            stamps,
         });
 
         let mut ring = DIR_CACHE_RING.lock();
@@ -333,10 +334,11 @@ impl MemoryBundle {
         peers_fp: u64,
     ) -> Option<(Arc<ExtensionWorld>, Module)> {
         let mut guard = self.cached_module.lock();
-        let (cached_entry, cached_fp, world, module, peer_stamps) = guard.as_ref()?;
+        let (cached_entry, cached_fp, world, module, _) = guard.as_ref()?;
         if cached_entry != entry || *cached_fp != peers_fp {
             return None;
         }
+        let peer_stamps = world.read_stamps();
         let fresh = peer_stamps.iter().all(|(path, mtime, len)| {
             std::fs::metadata(path)
                 .ok()
@@ -437,6 +439,7 @@ fn to_world_store(source: ExtensionSource) -> Result<WorldStore, String> {
 }
 
 impl ExtensionWorld {
+    #[cfg(test)]
     pub fn new(source_store: ExtensionSource, entry: &str) -> Result<Self, String> {
         Self::new_with_peers(source_store, entry, Vec::new())
     }

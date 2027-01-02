@@ -869,6 +869,10 @@ export function extensionsOpenDir() {
     return ResultAsync.fromPromise(invoke<string>('extensions_open_dir'), toErrString);
 }
 
+export function extensionsRevealPath(path: string) {
+    return ResultAsync.fromPromise(invoke<void>('extensions_reveal_path', { path }), toErrString);
+}
+
 export function extensionsSetSetting(id: string, key: string, value: unknown) {
     return ResultAsync.fromPromise(
         invoke<void>('extensions_set_setting', { id, key, value }),

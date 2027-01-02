@@ -218,9 +218,13 @@ impl EditorWorld {
     /// cycle whose results are about to be thrown away anyway.
     pub fn lock_session_for_change(&self) -> RwLockWriteGuard<'_, ()> {
         self.session_changes_pending.fetch_add(1, Ordering::AcqRel);
-        // Wake any compile worker blocked in `wait_until_fonts_loaded_cancellable`
-        // so switching workspaces during a cold font scan doesn't stall for seconds.
-        self.fonts_cv.notify_all();
+        // Hold `fonts_ready` while notifying so we cannot miss a waiter that
+        // already checked `session_change_pending()` and is about to enter
+        // `fonts_cv.wait(...)`.
+        {
+            let _ready = self.fonts_ready.lock();
+            self.fonts_cv.notify_all();
+        }
         let guard = self.session_gate.write();
         self.session_changes_pending.fetch_sub(1, Ordering::AcqRel);
         guard
@@ -480,6 +484,9 @@ impl EditorWorld {
             let mut cache = self.source_cache.write();
             apply_edit_to_cache(&mut cache, id, &content);
         }
+        // Evict any cached binary/raw bytes so `World::file` serves the updated
+        // shadow buffer (e.g. live edits to `.bib`, `.csv`, `.json`, `.svg`).
+        self.file_cache.write().remove(&id);
         // The shadow is still the authority for `has_shadow` and for rebuilding
         // the source after an `invalidate_file` / root change drops the cache.
         self.shadow.write().insert(id, content);
@@ -488,12 +495,27 @@ impl EditorWorld {
 
     /// Called after the buffer has been written to disk.
     ///
-    /// The shadow goes away — disk is authoritative again — but the parsed
-    /// [`Source`] is deliberately *kept*: it already holds exactly the bytes
-    /// that were just written, so dropping it would make the compile that
-    /// `save_file` kicks off immediately afterwards re-read and fully reparse a
-    /// file whose tree we are already holding.
-    pub fn shadow_commit(&self, id: FileId) {
+    /// The shadow goes away — disk is authoritative again — while the parsed
+    /// [`Source`] is updated incrementally to match the exact bytes just
+    /// written (covering saves that race ahead of a throttled shadow write or
+    /// follow `shadow_remove`). Raw `file_cache` bytes are evicted so assets
+    /// read through `World::file` (`.bib`, `.csv`, `.json`, `.svg`, etc.) are
+    /// reloaded from disk on the next compile.
+    pub fn shadow_commit(&self, id: FileId, content: &str) {
+        {
+            let mut cache = self.source_cache.write();
+            if cache.contains_key(&id)
+                || id
+                    .vpath()
+                    .get_without_slash()
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+            {
+                apply_edit_to_cache(&mut cache, id, content);
+            }
+        }
+        self.file_cache.write().remove(&id);
         self.shadow.write().remove(&id);
     }
 
@@ -503,6 +525,7 @@ impl EditorWorld {
     pub fn shadow_remove(&self, id: FileId) {
         self.shadow.write().remove(&id);
         self.source_cache.write().remove(&id);
+        self.file_cache.write().remove(&id);
     }
 
     /// Full cache reset – call this after file system events for non-open files
@@ -691,6 +714,9 @@ impl World for EditorWorld {
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         self.track_document_file(id)?;
+        if let Some(content) = self.shadow.read().get(&id) {
+            return Ok(Bytes::from_string(content.clone()));
+        }
         if let Some(bytes) = self.file_cache.read().get(&id) {
             return Ok(bytes.clone());
         }

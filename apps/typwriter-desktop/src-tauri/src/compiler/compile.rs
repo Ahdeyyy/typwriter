@@ -97,9 +97,11 @@ impl CachedFileDiags {
     /// invalidation rule — the part that decides whether stale diagnostics get
     /// shown — can be unit-tested without constructing a Tauri `AppHandle`.
     fn is_fresh(&self, mut current_hash: impl FnMut(FileId) -> Option<u128>) -> bool {
-        self.deps
-            .iter()
-            .all(|&(id, hash)| current_hash(id) == Some(hash))
+        !self.deps.is_empty()
+            && self
+                .deps
+                .iter()
+                .all(|&(id, hash)| current_hash(id) == Some(hash))
     }
 }
 

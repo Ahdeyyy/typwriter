@@ -191,7 +191,9 @@ fn hits_in_text_limited(
             }
         }
 
-        line_start_utf16 += utf16_len(line);
+        // CodeMirror 6 normalizes `\r\n` to `\n` (1 UTF-16 code unit per line
+        // break), so count only the trimmed content plus a single newline unit.
+        line_start_utf16 += utf16_len(trimmed) + usize::from(line.ends_with('\n'));
     }
 
     hits
@@ -559,6 +561,16 @@ mod tests {
         let hits = hits_in_text(&matcher, "a.typ", text);
         // Line 1 is 2 UTF-16 units plus the newline.
         assert_eq!(hits[0].offset, 3);
+    }
+
+    #[test]
+    fn crlf_line_offsets_match_codemirror_lf_coordinates() {
+        let matcher = build_matcher(&query("target")).unwrap();
+        let text = "alpha\r\nbeta\r\ntarget";
+        let hits = hits_in_text(&matcher, "a.typ", text);
+        assert_eq!(hits.len(), 1);
+        // "alpha\nbeta\n" has length 11 in CodeMirror's LF-normalized doc.
+        assert_eq!(hits[0].offset, 11);
     }
 
     #[test]

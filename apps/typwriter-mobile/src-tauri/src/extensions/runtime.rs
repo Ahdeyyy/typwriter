@@ -112,6 +112,7 @@ pub enum RuntimeError {
 /// - Panics are contained via `catch_unwind`.
 /// - A runaway loop times out cleanly so the caller can quarantine the
 ///   extension without spawning unbounded worker threads.
+#[cfg(test)]
 pub fn invoke_typst_function(
     source: ExtensionSource,
     entry: String,

@@ -48,6 +48,7 @@ pub fn jump_from_click(
     let zoom = *pipeline.zoom.lock() as f64;
     let point = Point::new(Abs::pt(x / zoom), Abs::pt(y / zoom));
 
+    let _session = world.session_gate.read();
     let doc_arc = pipeline.last_document.lock().clone().ok_or_else(|| {
         let e = "No compiled document available";
         error!(
@@ -98,6 +99,7 @@ pub fn jump_from_cursor(
     world: State<'_, Arc<EditorWorld>>,
     pipeline: State<'_, Arc<PreviewPipeline>>,
 ) -> Result<Option<PreviewPositionResponse>, String> {
+    let _session = world.session_gate.read();
     let t = Instant::now();
     debug!("jump_from_cursor: path={path:?} cursor={cursor}");
 

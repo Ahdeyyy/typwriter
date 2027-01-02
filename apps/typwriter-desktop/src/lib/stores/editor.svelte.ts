@@ -99,13 +99,28 @@ class EditorStore {
     get cursorOffset(): number {
         return this.selection.to;
     }
-    contentSyncRequest = $state<{
-        tabId: string;
-        content: string;
-        version: number;
-        cursor?: number;
-    } | null>(null);
+    contentSyncSeq = $state(0);
+    private _pendingContentSyncs = new Map<
+        string,
+        { tabId: string; content: string; version: number; cursor?: number }
+    >();
     private _contentSyncVersion = 0;
+
+    /** Enqueue a programmatic content sync for `tabId`. Keyed per tab so
+     *  multi-tab reloads (VCS restore, Replace All, batch watcher writes)
+     *  never overwrite earlier tabs' pending updates before Svelte flushes. */
+    private _queueContentSync(tabId: string, content: string, cursor?: number): void {
+        const version = ++this._contentSyncVersion;
+        this._pendingContentSyncs.set(tabId, { tabId, content, version, cursor });
+        this.contentSyncSeq = version;
+    }
+
+    /** Consume a pending sync request for `tabId`, if any. */
+    takeContentSync(tabId: string): { tabId: string; content: string; version: number; cursor?: number } | null {
+        const req = this._pendingContentSyncs.get(tabId) ?? null;
+        if (req) this._pendingContentSyncs.delete(tabId);
+        return req;
+    }
 
     /** Live cursor lookup registered by the editor component (maps a tab id to
      *  the head of its CodeMirror selection, in UTF-16 code units). Lets format
@@ -365,6 +380,7 @@ class EditorStore {
         id = tab.id;
 
         this._clearTimers(id);
+        this._pendingContentSyncs.delete(id);
         grammar.forget(tab.relPath);
         if (tab.viewMode === 'text') {
             discardShadow(tab.absPath).mapErr((err) =>
@@ -495,12 +511,7 @@ class EditorStore {
             if (formatted === original) return;
             tab.content = formatted;
             tab.hasUnsavedChanges = true;
-            this.contentSyncRequest = {
-                tabId: tab.id,
-                content: formatted,
-                version: ++this._contentSyncVersion,
-                cursor: newCursor,
-            };
+            this._queueContentSync(tab.id, formatted, newCursor);
             void this._writeShadowNow(tab);
         };
 
@@ -682,11 +693,7 @@ class EditorStore {
                 const content = response.value.content;
                 tab.content = content;
                 tab.hasUnsavedChanges = false;
-                this.contentSyncRequest = {
-                    tabId: tab.id,
-                    content,
-                    version: ++this._contentSyncVersion,
-                };
+                this._queueContentSync(tab.id, content);
             })
         );
     }
@@ -869,11 +876,7 @@ class EditorStore {
         // The sync channel diffs against the live document and applies a
         // minimal changeset, so CodeMirror maps the caret through the edit
         // instead of dropping it at the top of the file.
-        this.contentSyncRequest = {
-            tabId: tab.id,
-            content,
-            version: ++this._contentSyncVersion
-        };
+        this._queueContentSync(tab.id, content);
         void grammar.checkNow(tab.relPath, content);
     }
 
@@ -923,6 +926,7 @@ class EditorStore {
         }
         this.activeTabId = null;
         this.cursorJumpRequest = null;
+        this._pendingContentSyncs.clear();
     }
 
     updateTabPath(oldId: string, newRelPath: string): void {
@@ -957,6 +961,11 @@ class EditorStore {
         if (shadowVersion !== undefined) {
             this._shadowWriteVersions.delete(oldId);
             this._shadowWriteVersions.set(newId, shadowVersion);
+        }
+        const pendingSync = this._pendingContentSyncs.get(oldId);
+        if (pendingSync !== undefined) {
+            this._pendingContentSyncs.delete(oldId);
+            this._pendingContentSyncs.set(newId, { ...pendingSync, tabId: newId });
         }
 
         tab.id = newId;

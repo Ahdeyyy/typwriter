@@ -240,24 +240,48 @@ class VcsStore {
         this.pageDiffError = null;
         this.pageDiffLoading = true;
         this.pageDiffRequestId = null;
+        this._earlyPageDiffs.clear();
+        this._earlyPageDiffErrors.clear();
         const request = ++this.pageRequest;
         return vcsPageDiffRequest(this.primaryId, this.secondaryId)
             .map((requestId) => {
                 if (request !== this.pageRequest) return;
                 this.pageDiffRequestId = requestId;
+                const early = this._earlyPageDiffs.get(requestId);
+                if (early) {
+                    this._earlyPageDiffs.clear();
+                    this._earlyPageDiffErrors.clear();
+                    this.applyPageDiff(early);
+                    return;
+                }
+                const earlyErr = this._earlyPageDiffErrors.get(requestId);
+                if (earlyErr !== undefined) {
+                    this._earlyPageDiffs.clear();
+                    this._earlyPageDiffErrors.clear();
+                    this.applyPageDiffError(requestId, earlyErr);
+                }
             })
             .mapErr((err) => {
                 if (request !== this.pageRequest) return err;
                 this.pageDiffLoading = false;
                 this.pageDiffRequestId = null;
+                this._earlyPageDiffs.clear();
+                this._earlyPageDiffErrors.clear();
                 this.pageDiffError = err;
                 logError('vcs: requestPageDiff failed:', err);
                 return err;
             });
     }
 
+    private _earlyPageDiffs = new Map<number, PageDiffPayload>();
+    private _earlyPageDiffErrors = new Map<number, string>();
+
     /** Apply a result from the worker, ignoring anything we no longer want. */
     applyPageDiff(payload: PageDiffPayload): void {
+        if (this.pageDiffRequestId === null && this.pageDiffLoading) {
+            this._earlyPageDiffs.set(payload.request_id, payload);
+            return;
+        }
         if (payload.request_id !== this.pageDiffRequestId) return;
         this.pageDiff = payload;
         this.pageDiffError = null;
@@ -267,6 +291,10 @@ class VcsStore {
 
     /** Record a worker-side failure for the request we're waiting on. */
     applyPageDiffError(requestId: number, message: string): void {
+        if (this.pageDiffRequestId === null && this.pageDiffLoading) {
+            this._earlyPageDiffErrors.set(requestId, message);
+            return;
+        }
         if (requestId !== this.pageDiffRequestId) return;
         this.pageDiff = null;
         this.pageDiffError = message;
@@ -289,6 +317,8 @@ class VcsStore {
         this.pageDiffError = null;
         this.pageDiffLoading = false;
         this.pageDiffRequestId = null;
+        this._earlyPageDiffs.clear();
+        this._earlyPageDiffErrors.clear();
     }
 
     /** Forget the page diff *and* tell the backend to stand down: stop any
@@ -312,7 +342,10 @@ class VcsStore {
         // commit (created server-side) captures the user's actual current
         // state rather than what was last saved. Without this, unsaved
         // shadow edits would be silently discarded by the restore.
-        return ResultAsync.fromSafePromise(editor.flushAllTabs())
+        return ResultAsync.fromPromise(
+            editor.flushAllTabs(),
+            (err) => (err instanceof Error ? err.message : String(err))
+        )
             .andThen(() => vcsRestoreWorkspace(id))
             .andThen(() => this.refresh())
             .andThen(() =>
@@ -338,7 +371,10 @@ class VcsStore {
     }
 
     restoreSingleFile(id: string, path: string): ResultAsync<void, string> {
-        return ResultAsync.fromSafePromise(editor.flushAllTabs())
+        return ResultAsync.fromPromise(
+            editor.flushAllTabs(),
+            (err) => (err instanceof Error ? err.message : String(err))
+        )
             .andThen(() => vcsRestoreFile(id, path))
             .andThen(() => this.refresh())
             .andThen(() => ResultAsync.fromSafePromise(this.reloadAfterRestore()))

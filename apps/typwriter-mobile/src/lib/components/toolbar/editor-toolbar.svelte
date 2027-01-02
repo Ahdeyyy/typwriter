@@ -199,7 +199,12 @@
           aria-label="Heading"
           aria-expanded={headingOpen}
           onmousedown={keepEditorFocus}
-          onpointerup={(e) => { e.preventDefault(); headingOpen = !headingOpen; }}
+          onpointerdown={tapDown}
+          onpointerup={(e) => {
+            if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) return;
+            e.preventDefault();
+            headingOpen = !headingOpen;
+          }}
         >
           H
         </button>

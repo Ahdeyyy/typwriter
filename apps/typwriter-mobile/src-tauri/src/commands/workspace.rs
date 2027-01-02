@@ -91,8 +91,7 @@ fn finish_entry_change(
         // in place it outlives the file: `export_pdf` would still write out the
         // document the user just deleted, and the renderer would keep serving
         // its pages. Same reasoning as the reset in `open_workspace`.
-        *compile.document.lock() = None;
-        compile.page_lookup.lock().clear();
+        compile.clear();
     }
     info!(
         "entry change: {from:?} -> {to:?} (main={:?}, main_changed={main_changed})",
@@ -122,10 +121,16 @@ fn join_rel(parent: &str, name: &str) -> String {
 
 /// Reject names that are unsafe as a single path segment.
 fn validate_workspace_name(name: &str) -> Result<(), String> {
-    if name.trim().is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return Err("Workspace name cannot be empty".into());
     }
-    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+    if trimmed == "." || trimmed == ".." {
+        return Err("Workspace name cannot be '.' or '..'".into());
+    }
+    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+    {
         return Err("Workspace name contains invalid characters".into());
     }
     Ok(())
@@ -333,34 +338,40 @@ pub async fn delete_workspace(
     id: String,
     app: AppHandle,
     workspace: State<'_, Arc<WorkspaceState>>,
+    world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<(), String> {
-    match resolve_target(&app, &id)? {
-        Target::App { name, dir } => {
-            if system_dir(&app).as_deref() == Some(dir.as_path()) {
-                return Err("The package store is managed by the app and can't be deleted".into());
-            }
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-            }
-            info!("delete_workspace: {name:?}");
-        }
-        Target::Folder { entry, mirror } => {
-            if workspace.root.read().as_deref() == Some(mirror.as_path()) {
-                workspace.replace_sync(None);
-                watcher.stop();
-                *workspace.root.write() = None;
-                if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
-                    ext_mgr.set_workspace_root(None);
+    let workspace = workspace.inner().clone();
+    let world = world.inner().clone();
+    let compile = compile.inner().clone();
+    let watcher = watcher.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match resolve_target(&app, &id)? {
+            Target::App { name, dir } => {
+                if system_dir(&app).as_deref() == Some(dir.as_path()) {
+                    return Err(
+                        "The package store is managed by the app and can't be deleted".into(),
+                    );
                 }
+                release_root(&app, &workspace, &world, &compile, &watcher, &dir);
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+                }
+                info!("delete_workspace: {name:?}");
             }
-            registry::update(&app, |r| r.folders.retain(|f| f.id != entry.id))?;
-            let _ = std::fs::remove_dir_all(&mirror);
-            folders::release_unused_grant(&app, &entry.remote);
-            info!("remove folder workspace: {:?}", entry.name);
+            Target::Folder { entry, mirror } => {
+                release_root(&app, &workspace, &world, &compile, &watcher, &mirror);
+                registry::update(&app, |r| r.folders.retain(|f| f.id != entry.id))?;
+                let _ = std::fs::remove_dir_all(&mirror);
+                folders::release_unused_grant(&app, &entry.remote);
+                info!("remove folder workspace: {:?}", entry.name);
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -394,14 +405,13 @@ fn open_workspace_blocking(
 ) -> Result<WorkspaceInfo, String> {
     let t = Instant::now();
     let target = resolve_target(app, id)?;
-    // Whatever was syncing is being left: say "stopped" for it before this
-    // workspace says "started", so the announcements read in order.
-    workspace.replace_sync(None);
     let (id, name, dir, sync) = match target {
         Target::App { name, dir } => {
             if !dir.is_dir() {
                 return Err(format!("Workspace \"{name}\" not found"));
             }
+            // Only stop the previous sync once the target is confirmed valid.
+            workspace.replace_sync(None);
             (app_id(&name), name, dir, None)
         }
         Target::Folder { entry, mirror } => {
@@ -415,20 +425,30 @@ fn open_workspace_blocking(
                     location.clone(),
                 ),
             );
-            // Syncing starts now, and the UI says so (progress included).
-            sync.announce();
             if has_synced(&mirror) {
+                workspace.replace_sync(None);
+                // Syncing starts now, and the UI says so (progress included).
+                sync.announce();
                 // The fastest open: straight from the last synced copy. The
                 // frontend asks for a rescan as soon as the editor is up, and
                 // whatever changed meanwhile arrives like any external edit.
                 info!("open_workspace: opening {location} from its last synced copy");
             } else {
                 // Nothing to show yet: the first copy has to finish first.
-                let changed = sync.pull().map_err(|e| {
-                    format!(
-                        "Can't reach the folder {location}. It may have been moved or deleted, or access to it was revoked. ({e})"
-                    )
-                })?;
+                // Keep any previous workspace's sync undisturbed if the folder
+                // is unreachable; stop the new sync if it fails so no stray
+                // state lingers.
+                sync.announce();
+                let changed = match sync.pull() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        sync.stop();
+                        return Err(format!(
+                            "Can't reach the folder {location}. It may have been moved or deleted, or access to it was revoked. ({e})"
+                        ));
+                    }
+                };
+                workspace.replace_sync(None);
                 info!(
                     "open_workspace: first sync copied {} entries from {location}",
                     changed.len()
@@ -490,8 +510,7 @@ fn open_workspace_blocking(
         world.set_root(dir.clone());
         // Drop the previous workspace's compiled document so the preview (and PDF
         // export) can never serve the old workspace's pages after a switch.
-        *compile.document.lock() = None;
-        compile.page_lookup.lock().clear();
+        compile.clear();
         if let Some(id) = main_id {
             world.set_main(id);
         }
@@ -578,12 +597,23 @@ pub struct MovedWorkspace {
 
 /// Let go of `dir` if the backend still has it open (Home keeps the last
 /// workspace loaded): its watcher or sync would otherwise write into a copy
-/// that is about to be deleted.
-fn release_root(app: &AppHandle, workspace: &WorkspaceState, watcher: &WatcherState, dir: &Path) {
+/// that is about to be deleted, and its compiler state would keep serving a
+/// document from a removed workspace.
+fn release_root(
+    app: &AppHandle,
+    workspace: &WorkspaceState,
+    world: &MobileWorld,
+    compile: &CompileState,
+    watcher: &WatcherState,
+    dir: &Path,
+) {
     if workspace.root.read().as_deref() == Some(dir) {
+        let _gate = world.lock_session_for_change();
         workspace.replace_sync(None);
         watcher.stop();
         *workspace.root.write() = None;
+        world.clear_session();
+        compile.clear();
         if let Some(ext_mgr) = app.try_state::<Arc<crate::extensions::ExtensionManager>>() {
             ext_mgr.set_workspace_root(None);
         }
@@ -602,9 +632,13 @@ pub async fn move_workspace_to_folder(
     id: String,
     app: AppHandle,
     workspace: State<'_, Arc<WorkspaceState>>,
+    world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<Option<MovedWorkspace>, String> {
     let workspace = workspace.inner().clone();
+    let world = world.inner().clone();
+    let compile = compile.inner().clone();
     let watcher = watcher.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Target::App { name, dir } = resolve_target(&app, &id)? else {
@@ -621,7 +655,7 @@ pub async fn move_workspace_to_folder(
         };
         // Offered as the default for the next one.
         set_last_parent(&app, dest.clone())?;
-        release_root(&app, &workspace, &watcher, &dir);
+        release_root(&app, &workspace, &world, &compile, &watcher, &dir);
         let t = Instant::now();
         let parent = open_remote(&app, &dest);
         let to = migrate_one(&app, &*parent, &name, &dir)?;
@@ -648,15 +682,19 @@ pub async fn move_workspace_to_app(
     id: String,
     app: AppHandle,
     workspace: State<'_, Arc<WorkspaceState>>,
+    world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<MovedWorkspace, String> {
     let workspace = workspace.inner().clone();
+    let world = world.inner().clone();
+    let compile = compile.inner().clone();
     let watcher = watcher.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Target::Folder { entry, mirror } = resolve_target(&app, &id)? else {
             return Err("This workspace is already stored in the app".into());
         };
-        release_root(&app, &workspace, &watcher, &mirror);
+        release_root(&app, &workspace, &world, &compile, &watcher, &mirror);
         let location = entry.remote.display();
         // Take the newest version along. Saves are written to the folder
         // first, so a mirror that synced before is never ahead of it: if the
@@ -1050,7 +1088,11 @@ pub async fn rename_entry(
     compile: State<'_, Arc<CompileState>>,
     watcher: State<'_, Arc<WatcherState>>,
 ) -> Result<EntryChange, String> {
-    if new_name.contains(['/', '\\']) {
+    let trimmed_new = new_name.trim();
+    if trimmed_new.is_empty() || trimmed_new == "." || trimmed_new == ".." {
+        return Err("Invalid name".into());
+    }
+    if new_name.contains(['/', '\\']) || new_name.chars().any(char::is_control) {
         return Err("Name cannot contain path separators".into());
     }
     let workspace = workspace.inner().clone();
@@ -1059,7 +1101,7 @@ pub async fn rename_entry(
     let watcher = watcher.inner().clone();
     blocking(move || {
         let root = current_root(&workspace)?;
-        let abs = resolve_in_root(&root, &rel_path)?;
+        let abs = crate::workspace::resolve_entry_in_root(&root, &rel_path)?;
         let parent = abs
             .parent()
             .ok_or_else(|| "Cannot rename the workspace root".to_string())?;
@@ -1102,7 +1144,7 @@ pub async fn move_entry(
     let watcher = watcher.inner().clone();
     blocking(move || {
         let root = current_root(&workspace)?;
-        let abs = resolve_in_root(&root, &rel_path)?;
+        let abs = crate::workspace::resolve_entry_in_root(&root, &rel_path)?;
         // Empty new_parent_rel means the workspace root.
         let new_parent = if new_parent_rel.is_empty() {
             root.clone()
@@ -1153,7 +1195,7 @@ pub async fn delete_entry(
     let watcher = watcher.inner().clone();
     blocking(move || {
         let root = current_root(&workspace)?;
-        let abs = resolve_in_root(&root, &rel_path)?;
+        let abs = crate::workspace::resolve_entry_in_root(&root, &rel_path)?;
         // A delete that removed nothing must not be reported as one: the caller
         // fans the change out, closing tabs and clearing the main file for a
         // path that was never there.

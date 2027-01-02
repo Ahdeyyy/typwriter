@@ -24,7 +24,7 @@
   }
 
   async function goto(diag: Diagnostic) {
-    app.closeOverlay();
+    app.closeAllOverlays();
     if (!diag.range) return;
     if (diag.filePath && diag.filePath !== editor.relPath) {
       const res = await editor.loadFile(diag.filePath);

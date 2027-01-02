@@ -52,6 +52,7 @@ pub struct ExportShareOptions {
     pub standard: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
+    pub include_date: Option<bool>,
     pub pretty: Option<bool>,
     pub package_mode: Option<String>,
 }
@@ -224,11 +225,8 @@ fn render_pdf_bytes(
     options: &PdfExportOptions,
 ) -> Result<Vec<u8>, String> {
     let orig_doc = state
-        .document
-        .lock()
-        .as_ref()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?
-        .clone();
+        .doc()
+        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?;
 
     let has_title = options
         .title
@@ -271,7 +269,7 @@ fn render_pdf_bytes(
 
     let timestamp = if options.include_date.unwrap_or(false) {
         use chrono::{Datelike, Timelike};
-        let now = chrono::Local::now();
+        let now = chrono::Utc::now();
         typst::foundations::Datetime::from_ymd_hms(
             now.year(),
             now.month() as u8,
@@ -311,11 +309,8 @@ fn render_png_pages(
     prefix: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let doc = state
-        .document
-        .lock()
-        .as_ref()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?
-        .clone();
+        .doc()
+        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?;
 
     let total = doc.pages().len();
     if total == 0 {
@@ -368,11 +363,8 @@ fn render_svg_pages(
     prefix: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let doc = state
-        .document
-        .lock()
-        .as_ref()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?
-        .clone();
+        .doc()
+        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?;
 
     let total = doc.pages().len();
     if total == 0 {
@@ -421,11 +413,24 @@ fn render_svg_pages(
     Ok(pages)
 }
 
-fn render_html_bytes(world: &MobileWorld, pretty: bool) -> Result<Vec<u8>, String> {
+fn render_html_bytes(
+    app: &AppHandle,
+    workspace: &crate::workspace::WorkspaceState,
+    world: &MobileWorld,
+    compile: &CompileState,
+    pretty: bool,
+) -> Result<Vec<u8>, String> {
+    let _gate = world.session_gate.read();
+    let _compile_guard = compile.compile_lock.lock();
     if !world.has_main() {
         return Err("No main file set".to_string());
     }
+    let _ = crate::document::refresh(app, workspace);
+    world.revalidate();
     let _ = world.wait_for_fonts(std::time::Duration::from_secs(10));
+    if world.session_change_pending() {
+        return Err("Export cancelled because the workspace changed".to_string());
+    }
 
     let warned = typst::compile::<typst_html::HtmlDocument>(world);
     let doc = warned.output.map_err(|diags| {
@@ -567,13 +572,17 @@ pub async fn export_svg(
 #[tauri::command]
 pub async fn export_html(
     app: AppHandle,
+    workspace: State<'_, Arc<crate::workspace::WorkspaceState>>,
     world: State<'_, Arc<MobileWorld>>,
+    compile: State<'_, Arc<CompileState>>,
     config: HtmlExportOptions,
 ) -> Result<String, String> {
+    let workspace = workspace.inner().clone();
     let world = world.inner().clone();
+    let compile = compile.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let t = Instant::now();
-        let bytes = render_html_bytes(&world, config.pretty.unwrap_or(false))?;
+        let bytes = render_html_bytes(&app, &workspace, &world, &compile, config.pretty.unwrap_or(false))?;
         let suggested = format!("{}.html", main_stem(&world));
         save_single_file(&app, &suggested, "text/html", &bytes, "HTML document", "html")?;
         info!("export_html: ok {suggested} ({:.1}ms)", t.elapsed().as_secs_f64() * 1000.0);
@@ -588,14 +597,16 @@ pub async fn export_html(
 #[tauri::command]
 pub async fn export_for_share(
     app: AppHandle,
+    workspace: State<'_, Arc<crate::workspace::WorkspaceState>>,
     world: State<'_, Arc<MobileWorld>>,
     compile: State<'_, Arc<CompileState>>,
     config: ExportShareOptions,
 ) -> Result<ExportShareResult, String> {
+    let workspace = workspace.inner().clone();
     let world = world.inner().clone();
     let compile = compile.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let res = write_share_cache(&app, &world, &compile, config)?;
+        let res = write_share_cache(&app, &workspace, &world, &compile, config)?;
         share_cached_file(&app, &res)?;
         Ok(res)
     })
@@ -651,6 +662,7 @@ fn share_cached_file(app: &AppHandle, res: &ExportShareResult) -> Result<(), Str
 /// Render an export into `<app cache>/export` for sharing.
 fn write_share_cache(
     app: &AppHandle,
+    workspace: &crate::workspace::WorkspaceState,
     world: &MobileWorld,
     compile: &CompileState,
     config: ExportShareOptions,
@@ -712,7 +724,7 @@ fn write_share_cache(
             }
         }
         "html" => {
-            let bytes = render_html_bytes(world, config.pretty.unwrap_or(false))?;
+            let bytes = render_html_bytes(app, workspace, world, compile, config.pretty.unwrap_or(false))?;
             let file_name = format!("{stem}.html");
             let path = cache_dir.join(&file_name);
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
@@ -729,7 +741,7 @@ fn write_share_cache(
                 standard: config.standard,
                 title: config.title,
                 author: config.author,
-                include_date: None,
+                include_date: config.include_date,
             };
             let bytes = render_pdf_bytes(compile, &pdf_opts)?;
             let file_name = format!("{stem}.pdf");
@@ -856,9 +868,11 @@ pub async fn export_pdf_to_uri(
 #[tauri::command]
 pub async fn export_pdf_to_cache_file(
     app: AppHandle,
+    workspace: State<'_, Arc<crate::workspace::WorkspaceState>>,
     world: State<'_, Arc<MobileWorld>>,
     compile: State<'_, Arc<CompileState>>,
 ) -> Result<String, String> {
+    let workspace = workspace.inner().clone();
     let world = world.inner().clone();
     let compile = compile.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -869,10 +883,11 @@ pub async fn export_pdf_to_cache_file(
             standard: None,
             title: None,
             author: None,
+            include_date: None,
             pretty: None,
             package_mode: None,
         };
-        write_share_cache(&app, &world, &compile, config).map(|res| res.file_path)
+        write_share_cache(&app, &workspace, &world, &compile, config).map(|res| res.file_path)
     })
     .await
     .map_err(|e| format!("export task panicked: {e}"))?

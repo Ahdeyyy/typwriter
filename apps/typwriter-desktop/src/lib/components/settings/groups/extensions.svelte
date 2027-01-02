@@ -26,7 +26,6 @@
   import { getSettingsSearch } from "../search.svelte.ts";
   import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { workspace } from "#lib/stores/workspace.svelte.ts";
-  import { revealFileInManager } from "#lib/ipc/commands.ts";
   import type { ExtensionInfo, ExtensionSourcePreview } from "#lib/types.ts";
 
   const search = getSettingsSearch();
@@ -252,7 +251,7 @@
     if (res) {
       scaffoldOpen = false;
       selectedId = res.id;
-      void revealFileInManager(res.entry_path);
+      void extensions.revealPath(res.entry_path);
     }
   }
 
@@ -280,7 +279,7 @@
   async function forkAndReveal(id: string) {
     const res = await extensions.forkBuiltin(id);
     if (res) {
-      void revealFileInManager(res.entry_path);
+      void extensions.revealPath(res.entry_path);
     }
   }
 
