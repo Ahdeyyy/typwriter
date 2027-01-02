@@ -14,7 +14,6 @@
   let { autoPresent = false, initialPage = null }: Props = $props();
 
   const listenerScope = new ListenerScope();
-  let destroyed = false;
 
   // Seed the shared visiblePage from the URL before <Preview> mounts. The
   // cross-window ask/reply that would otherwise deliver it is asynchronous,
@@ -57,14 +56,14 @@
 
   onMount(async () => {
     await preview.init().catch((err) => logError("preview popout init failed:", err));
-    if (destroyed) return;
+    if (listenerScope.destroyed) return;
 
     // The main window's preview pane hosts the same Present button. When this
     // popout is already open it can't hand the intent over through the URL, so
     // it asks over the event bus instead — including to *end* a presentation,
     // whose Esc key only reaches this window while it has focus.
-    listenerScope.listen<void>(
-      (cb) => onPresentationToggleRequest(() => cb()),
+    listenerScope.listen(
+      onPresentationToggleRequest,
       () => {
         if (preview.presentationMode) {
           preview
@@ -77,11 +76,10 @@
       (err) => logError("preview present-request listener failed:", err),
     );
 
-    if (autoPresent && !destroyed) await startPresenting();
+    if (autoPresent && !listenerScope.destroyed) await startPresenting();
   });
 
   onDestroy(() => {
-    destroyed = true;
     listenerScope.destroy();
     preview.destroy();
   });

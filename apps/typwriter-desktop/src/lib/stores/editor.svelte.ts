@@ -100,23 +100,18 @@ class EditorStore {
         return this.selection.to;
     }
     contentSyncSeq = $state(0);
-    private _pendingContentSyncs = new Map<
-        string,
-        { tabId: string; content: string; version: number; cursor?: number }
-    >();
-    private _contentSyncVersion = 0;
+    private _pendingContentSyncs = new Map<string, { content: string; cursor?: number }>();
 
     /** Enqueue a programmatic content sync for `tabId`. Keyed per tab so
      *  multi-tab reloads (VCS restore, Replace All, batch watcher writes)
      *  never overwrite earlier tabs' pending updates before Svelte flushes. */
     private _queueContentSync(tabId: string, content: string, cursor?: number): void {
-        const version = ++this._contentSyncVersion;
-        this._pendingContentSyncs.set(tabId, { tabId, content, version, cursor });
-        this.contentSyncSeq = version;
+        this._pendingContentSyncs.set(tabId, { content, cursor });
+        this.contentSyncSeq++;
     }
 
     /** Consume a pending sync request for `tabId`, if any. */
-    takeContentSync(tabId: string): { tabId: string; content: string; version: number; cursor?: number } | null {
+    takeContentSync(tabId: string): { content: string; cursor?: number } | null {
         const req = this._pendingContentSyncs.get(tabId) ?? null;
         if (req) this._pendingContentSyncs.delete(tabId);
         return req;
@@ -955,18 +950,10 @@ class EditorStore {
             }
         }
 
-        this._moveTimerKey(this._idleSaveTimers, oldId, newId);
-        this._moveTimerKey(this._typingPreviewTimers, oldId, newId);
-        const shadowVersion = this._shadowWriteVersions.get(oldId);
-        if (shadowVersion !== undefined) {
-            this._shadowWriteVersions.delete(oldId);
-            this._shadowWriteVersions.set(newId, shadowVersion);
-        }
-        const pendingSync = this._pendingContentSyncs.get(oldId);
-        if (pendingSync !== undefined) {
-            this._pendingContentSyncs.delete(oldId);
-            this._pendingContentSyncs.set(newId, { ...pendingSync, tabId: newId });
-        }
+        this._moveMapKey(this._idleSaveTimers, oldId, newId);
+        this._moveMapKey(this._typingPreviewTimers, oldId, newId);
+        this._moveMapKey(this._shadowWriteVersions, oldId, newId);
+        this._moveMapKey(this._pendingContentSyncs, oldId, newId);
 
         tab.id = newId;
         tab.relPath = newId;
@@ -1080,17 +1067,11 @@ class EditorStore {
         this._clearIdleSave(id);
     }
 
-    private _moveTimerKey(
-        map: Map<string, ReturnType<typeof setTimeout>>,
-        oldId: string,
-        newId: string,
-    ): void {
-        const timer = map.get(oldId);
-        if (timer === undefined) {
-            return;
-        }
+    private _moveMapKey<V>(map: Map<string, V>, oldId: string, newId: string): void {
+        const value = map.get(oldId);
+        if (value === undefined) return;
         map.delete(oldId);
-        map.set(newId, timer);
+        map.set(newId, value);
     }
 
     /** Called by the editor view when the caret moves without the document

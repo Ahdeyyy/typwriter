@@ -314,23 +314,23 @@ impl MobileWorld {
         self.package_index.start_background_load();
     }
 
-    /// Update the workspace root and flush all caches. Cached paths are
-    /// resolved against the old root, so none of them survive a root change.
-    pub fn set_root(&self, path: PathBuf) {
-        *self.root.write() = Some(path);
+    fn reset_root(&self, root: Option<PathBuf>) {
+        *self.root.write() = root;
         *self.main.write() = None;
         self.slots.write().clear();
         *self.now.lock() = None;
         typst::comemo::evict(0);
     }
 
+    /// Update the workspace root and flush all caches. Cached paths are
+    /// resolved against the old root, so none of them survive a root change.
+    pub fn set_root(&self, path: PathBuf) {
+        self.reset_root(Some(path));
+    }
+
     /// Detach the current workspace/document session and flush all caches.
     pub fn clear_session(&self) {
-        *self.root.write() = None;
-        *self.main.write() = None;
-        self.slots.write().clear();
-        *self.now.lock() = None;
-        typst::comemo::evict(0);
+        self.reset_root(None);
     }
 
     pub fn root(&self) -> Option<PathBuf> {

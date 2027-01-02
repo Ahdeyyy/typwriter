@@ -886,43 +886,44 @@
       view.state.selection.main.head === req.cursor;
     if (oldText === newText && cursorAlreadyMatches) return;
 
-    const maxLen = Math.min(oldText.length, newText.length);
-    let lcp = 0;
-    while (
-      lcp < maxLen &&
-      oldText.charCodeAt(lcp) === newText.charCodeAt(lcp)
-    ) {
-      lcp++;
-    }
-    // Never split a UTF-16 surrogate pair at the prefix boundary.
-    if (lcp > 0) {
-      const prev = oldText.charCodeAt(lcp - 1);
-      if (prev >= 0xd800 && prev <= 0xdbff) lcp--;
-    }
-    let lcs = 0;
-    while (
-      lcs < maxLen - lcp &&
-      oldText.charCodeAt(oldText.length - 1 - lcs) ===
-        newText.charCodeAt(newText.length - 1 - lcs)
-    ) {
-      lcs++;
-    }
-    // Never split a UTF-16 surrogate pair at the suffix boundary.
-    if (lcs > 0) {
-      const next = oldText.charCodeAt(oldText.length - lcs);
-      if (next >= 0xdc00 && next <= 0xdfff) lcs--;
-    }
-
-    const oldEnd = oldText.length - lcs;
-    const newEnd = newText.length - lcs;
-
     const scrollTop = view.scrollDOM.scrollTop;
     if (oldText !== newText) {
+      const maxLen = Math.min(oldText.length, newText.length);
+      let lcp = 0;
+      while (
+        lcp < maxLen &&
+        oldText.charCodeAt(lcp) === newText.charCodeAt(lcp)
+      ) {
+        lcp++;
+      }
+      // Never split a UTF-16 surrogate pair at the prefix boundary.
+      if (lcp > 0) {
+        const prev = oldText.charCodeAt(lcp - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) lcp--;
+      }
+      let lcs = 0;
+      while (
+        lcs < maxLen - lcp &&
+        oldText.charCodeAt(oldText.length - 1 - lcs) ===
+          newText.charCodeAt(newText.length - 1 - lcs)
+      ) {
+        lcs++;
+      }
+      // Never split a UTF-16 surrogate pair at the suffix boundary.
+      if (lcs > 0) {
+        const next = oldText.charCodeAt(oldText.length - lcs);
+        if (next >= 0xdc00 && next <= 0xdfff) lcs--;
+      }
+
       // Apply the content change first without setting selection: CodeMirror
       // maps the existing selection through the change automatically, and any
       // Rust-computed cursor (in new-doc space) is applied right afterwards.
       view.dispatch({
-        changes: { from: lcp, to: oldEnd, insert: newText.slice(lcp, newEnd) },
+        changes: {
+          from: lcp,
+          to: oldText.length - lcs,
+          insert: newText.slice(lcp, newText.length - lcs),
+        },
         scrollIntoView: false,
         annotations: programmaticSync.of(true),
       });

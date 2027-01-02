@@ -128,10 +128,10 @@ pub fn parse_github_url(raw: &str) -> Result<ParsedGitHubSource, String> {
         {
             rest = &rest[..rest.len() - 1];
         }
-        let mut decoded_rest = Vec::with_capacity(rest.len());
-        for seg in rest {
-            decoded_rest.push(percent_decode_segment(seg)?);
-        }
+        let decoded_rest: Vec<String> = rest
+            .iter()
+            .map(|seg| percent_decode_segment(seg))
+            .collect::<Result<_, _>>()?;
         (Some(decoded_ref), decoded_rest)
     } else {
         return Err(
@@ -161,16 +161,12 @@ fn percent_decode_segment(s: &str) -> Result<String, String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("Invalid percent-encoding in GitHub URL.".into());
-            }
-            let hi = (bytes[i + 1] as char)
-                .to_digit(16)
+            let byte = bytes
+                .get(i + 1..i + 3)
+                .and_then(|pair| std::str::from_utf8(pair).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
                 .ok_or_else(|| "Invalid percent-encoding in GitHub URL.".to_string())?;
-            let lo = (bytes[i + 2] as char)
-                .to_digit(16)
-                .ok_or_else(|| "Invalid percent-encoding in GitHub URL.".to_string())?;
-            out.push(((hi << 4) | lo) as u8);
+            out.push(byte);
             i += 3;
         } else {
             out.push(bytes[i]);

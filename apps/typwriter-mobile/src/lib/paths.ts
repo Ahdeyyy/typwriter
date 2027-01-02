@@ -3,6 +3,11 @@
 // src-tauri/src/workspace.rs — the two must agree, or the frontend's tabs and
 // the persisted metadata drift apart after a rename.
 
+/** Whether `rel` names a Typst source file (`.typ`, case-insensitive). */
+export function isTypstPath(rel: string | null | undefined): rel is string {
+  return typeof rel === "string" && /\.typ$/i.test(rel);
+}
+
 /** Last segment of a workspace-relative path. Returns `rel` unchanged when it
  *  has no separator. */
 export function basename(rel: string): string {

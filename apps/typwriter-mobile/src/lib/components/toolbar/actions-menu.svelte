@@ -16,6 +16,7 @@
   import { app } from "#lib/stores/app.svelte.ts";
   import { dismissOnBack } from "#lib/back-dismiss.svelte.ts";
   import { editor } from "#lib/stores/editor.svelte.ts";
+  import { isTypstPath } from "#lib/paths.ts";
   import { extensions } from "#lib/stores/extensions.svelte.ts";
   import { workspace } from "#lib/stores/workspace.svelte.ts";
   import { compileStore } from "#lib/stores/compile.svelte.ts";
@@ -29,7 +30,7 @@
   }: { onFormat: () => void; side?: "top" | "bottom"; triggerClass?: string } = $props();
 
   // Only typst buffers can be formatted; disable otherwise.
-  const canFormat = $derived(editor.fileKind === "text" && /\.typ$/i.test(editor.relPath ?? ""));
+  const canFormat = $derived(editor.fileKind === "text" && isTypstPath(editor.relPath));
   const hasCommands = $derived(extensions.applicableCommands.length > 0);
 
   // Copy the whole open workspace to a user-chosen folder. Flush pending edits

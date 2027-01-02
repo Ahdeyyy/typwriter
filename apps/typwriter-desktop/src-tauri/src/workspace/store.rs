@@ -282,20 +282,15 @@ struct SessionTabsFile {
 /// Keeping open tabs and unsaved hot-exit buffers out of monolithic
 /// `app_data.json` avoids serializing and IPC-broadcasting every workspace's
 /// unsaved text buffers on every tab switch, cursor move, or edit.
-fn session_tabs_path(handle: &AppHandle, root: &Path) -> Option<std::path::PathBuf> {
+fn session_tabs_path_for(handle: &AppHandle, key: &str) -> Option<std::path::PathBuf> {
     let dir = handle.path().app_data_dir().ok()?.join("sessions");
-    let normalized = root.to_string_lossy().replace('\\', "/");
-    let hash = crate::workspace::document::document_id(Path::new(&normalized));
+    let hash = crate::workspace::document::document_id(Path::new(key));
     Some(dir.join(format!("{hash}.json")))
 }
 
-/// Legacy session path hash that did not normalize Windows backslashes.
-/// Kept only as a read fallback in [`get_workspace_tabs`].
-fn legacy_session_tabs_path(handle: &AppHandle, root: &Path) -> Option<std::path::PathBuf> {
-    let dir = handle.path().app_data_dir().ok()?.join("sessions");
-    let key = root.to_string_lossy();
-    let hash = crate::workspace::document::document_id(Path::new(key.as_ref()));
-    Some(dir.join(format!("{hash}.json")))
+fn session_tabs_path(handle: &AppHandle, root: &Path) -> Option<std::path::PathBuf> {
+    let normalized = root.to_string_lossy().replace('\\', "/");
+    session_tabs_path_for(handle, &normalized)
 }
 
 /// Persist the list of open tabs, the active tab, any unsaved editor buffers
@@ -395,12 +390,14 @@ pub fn get_workspace_tabs(
     HashMap<String, String>,
     Option<usize>,
 )> {
-    for path in [
-        session_tabs_path(handle, root),
-        legacy_session_tabs_path(handle, root),
-    ]
-    .into_iter()
-    .flatten()
+    let raw_root = root.to_string_lossy();
+    let legacy_path = raw_root
+        .contains('\\')
+        .then(|| session_tabs_path_for(handle, raw_root.as_ref()))
+        .flatten();
+    for path in [session_tabs_path(handle, root), legacy_path]
+        .into_iter()
+        .flatten()
     {
         if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(file) = serde_json::from_slice::<SessionTabsFile>(&bytes) {

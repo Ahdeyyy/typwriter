@@ -237,17 +237,25 @@ pub enum ExtensionSource {
 }
 
 #[derive(Debug)]
-struct CachedDirModule {
+struct CachedModule {
     entry: String,
     peers_fp: u64,
     world: Arc<ExtensionWorld>,
     module: Module,
 }
 
+fn stamps_fresh(stamps: &[(PathBuf, Option<SystemTime>, u64)]) -> bool {
+    stamps.iter().all(|(path, mtime, len)| {
+        std::fs::metadata(path)
+            .ok()
+            .is_some_and(|m| m.modified().ok() == *mtime && m.len() == *len)
+    })
+}
+
 #[derive(Debug)]
 pub struct DirectoryBundle {
     dir: PathBuf,
-    cached_module: Mutex<Option<CachedDirModule>>,
+    cached_module: Mutex<Option<CachedModule>>,
 }
 
 impl DirectoryBundle {
@@ -268,13 +276,7 @@ impl DirectoryBundle {
         // Check live stamps from `cached.world` so files read lazily inside
         // command/hook handlers (after module eval) also invalidate the cache.
         let stamps = cached.world.read_stamps();
-        let fresh = !stamps.is_empty()
-            && stamps.iter().all(|(path, mtime, len)| {
-                std::fs::metadata(path)
-                    .ok()
-                    .is_some_and(|m| m.modified().ok() == *mtime && m.len() == *len)
-            });
-        if fresh {
+        if !stamps.is_empty() && stamps_fresh(&stamps) {
             Some((Arc::clone(&cached.world), cached.module.clone()))
         } else {
             *guard = None;
@@ -288,12 +290,11 @@ impl DirectoryBundle {
         peers_fp: u64,
         world: Arc<ExtensionWorld>,
         module: Module,
-        stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
     ) {
-        if stamps.is_empty() {
+        if world.read_stamps().is_empty() {
             return;
         }
-        *self.cached_module.lock() = Some(CachedDirModule {
+        *self.cached_module.lock() = Some(CachedModule {
             entry,
             peers_fp,
             world,
@@ -320,7 +321,7 @@ impl DirectoryBundle {
 #[derive(Debug)]
 pub struct MemoryBundle {
     files: Arc<HashMap<String, Bytes>>,
-    cached_module: Mutex<Option<(String, u64, Arc<ExtensionWorld>, Module, Vec<(PathBuf, Option<SystemTime>, u64)>)>>,
+    cached_module: Mutex<Option<CachedModule>>,
 }
 
 impl MemoryBundle {
@@ -334,18 +335,12 @@ impl MemoryBundle {
         peers_fp: u64,
     ) -> Option<(Arc<ExtensionWorld>, Module)> {
         let mut guard = self.cached_module.lock();
-        let (cached_entry, cached_fp, world, module, _) = guard.as_ref()?;
-        if cached_entry != entry || *cached_fp != peers_fp {
+        let cached = guard.as_ref()?;
+        if cached.entry != entry || cached.peers_fp != peers_fp {
             return None;
         }
-        let peer_stamps = world.read_stamps();
-        let fresh = peer_stamps.iter().all(|(path, mtime, len)| {
-            std::fs::metadata(path)
-                .ok()
-                .is_some_and(|m| m.modified().ok() == *mtime && m.len() == *len)
-        });
-        if fresh {
-            Some((Arc::clone(world), module.clone()))
+        if stamps_fresh(&cached.world.read_stamps()) {
+            Some((Arc::clone(&cached.world), cached.module.clone()))
         } else {
             *guard = None;
             None
@@ -358,9 +353,13 @@ impl MemoryBundle {
         peers_fp: u64,
         world: Arc<ExtensionWorld>,
         module: Module,
-        peer_stamps: Vec<(PathBuf, Option<SystemTime>, u64)>,
     ) {
-        *self.cached_module.lock() = Some((entry, peers_fp, world, module, peer_stamps));
+        *self.cached_module.lock() = Some(CachedModule {
+            entry,
+            peers_fp,
+            world,
+            module,
+        });
     }
 }
 

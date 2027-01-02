@@ -37,15 +37,13 @@
   function lineColToOffset(content: string, line: number, col: number): number {
     // CodeMirror 6 normalizes `\r\n` to `\n`, so strip trailing `\r` from each
     // line to match CM's UTF-16 document offsets on Windows CRLF files.
+    const lineLen = (s: string) => (s.endsWith("\r") ? s.length - 1 : s.length);
     const lines = content.split("\n");
     let offset = 0;
     for (let i = 0; i < line && i < lines.length; i++) {
-      const len = lines[i].endsWith("\r") ? lines[i].length - 1 : lines[i].length;
-      offset += len + 1;
+      offset += lineLen(lines[i]) + 1;
     }
-    const target = lines[line] ?? "";
-    const targetLen = target.endsWith("\r") ? target.length - 1 : target.length;
-    return offset + Math.min(col, targetLen);
+    return offset + Math.min(col, lineLen(lines[line] ?? ""));
   }
 
   async function jumpToDiagnostic(diag: SerializedDiagnostic) {

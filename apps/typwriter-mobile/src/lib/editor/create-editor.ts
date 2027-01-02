@@ -19,6 +19,7 @@ import { inlineDiagnostics } from "./inline-diagnostics";
 import { caretVisibility } from "./caret-visibility";
 import { inlineTitle, inlineTitleFor } from "./inline-title";
 import { immersive } from "#lib/stores/immersive.svelte.ts";
+import { isTypstPath } from "#lib/paths.ts";
 import { settings } from "#lib/stores/settings.svelte.ts";
 import { editor } from "#lib/stores/editor.svelte.ts";
 import { extensions } from "#lib/stores/extensions.svelte.ts";
@@ -103,7 +104,7 @@ function extensionPasteHandler(): Extension {
  *  text); `relPath` names the inline title and decides whether the
  *  Typst-only extras (keymap, spellcheck) apply. */
 export function createExtensions(lang: Extension | null, relPath: string): Extension[] {
-  const isTypst = /\.typ$/i.test(relPath);
+  const isTypst = isTypstPath(relPath);
   return [
     history(),
     indentOnInput(),

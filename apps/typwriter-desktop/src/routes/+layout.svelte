@@ -164,7 +164,7 @@
 
     // Background font reloads (settings change) replay the same event the
     // initial startup load uses; refresh the family list when they land.
-    listeners.listen<void>(onAppFontsLoaded, () => {
+    listeners.listen(onAppFontsLoaded, () => {
       settings.onFontsReloaded();
     }, (err) => logError("font listener failed:", err));
 
@@ -193,7 +193,7 @@
     }, (err) => logError("snippets sync listener failed:", err));
 
     void extensions.refresh();
-    listeners.listen<void>(onExtensionsChanged, () => {
+    listeners.listen(onExtensionsChanged, () => {
       void extensions.refresh();
     }, (err) => logError("extensions sync listener failed:", err));
 
@@ -214,7 +214,7 @@
     if (currentWindow.label === "main") {
       void initializeDocumentOpening();
       void whatsNew.checkAfterLaunch();
-      listeners.listen<void>(onShowTutorialRequest, async () => {
+      listeners.listen(onShowTutorialRequest, async () => {
         if (workspace.rootPath) {
           const left = await workspace.leave();
           if (left.isErr()) {

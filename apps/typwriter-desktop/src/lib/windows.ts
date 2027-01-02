@@ -30,6 +30,12 @@ export const DIFF_WINDOW_LABEL = 'diff';
  *  as `oklch(...)`, which Tauri won't parse. Reading the *creating* window's
  *  computed body background gives the already-resolved rgb for whatever theme
  *  is active, which is what the child will paint anyway. */
+function rgbToHex(r: number, g: number, b: number): string {
+    return `#${[r, g, b]
+        .map((n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0'))
+        .join('')}`;
+}
+
 function currentBackgroundHex(): string {
     if (typeof document === 'undefined') return '#000000';
     const computed = getComputedStyle(document.body).backgroundColor;
@@ -46,18 +52,13 @@ function currentBackgroundHex(): string {
             ctx.fillStyle = computed;
             ctx.fillRect(0, 0, 1, 1);
             const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
-            return `#${[r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('')}`;
+            return rgbToHex(r, g, b);
         }
     }
     if (!/^rgba?\(/i.test(computed)) return '#000000';
     const parts = computed.match(/[\d.]+/g);
     if (!parts || parts.length < 3) return '#000000';
-    const hex = parts
-        .slice(0, 3)
-        .map((n) => Math.max(0, Math.min(255, Math.round(Number(n)))))
-        .map((n) => n.toString(16).padStart(2, '0'))
-        .join('');
-    return `#${hex}`;
+    return rgbToHex(Number(parts[0]), Number(parts[1]), Number(parts[2]));
 }
 
 /** Creation options every child window shares.

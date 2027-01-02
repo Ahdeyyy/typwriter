@@ -220,13 +220,17 @@ fn parse_to_page_ranges(
 
 // ─── Rendering Core ──────────────────────────────────────────────────────────
 
+fn require_doc(state: &CompileState) -> Result<Arc<typst_layout::PagedDocument>, String> {
+    state
+        .doc()
+        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())
+}
+
 fn render_pdf_bytes(
     state: &CompileState,
     options: &PdfExportOptions,
 ) -> Result<Vec<u8>, String> {
-    let orig_doc = state
-        .doc()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?;
+    let orig_doc = require_doc(state)?;
 
     let has_title = options
         .title
@@ -308,9 +312,7 @@ fn render_png_pages(
     scale: f32,
     prefix: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let doc = state
-        .doc()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?;
+    let doc = require_doc(state)?;
 
     let total = doc.pages().len();
     if total == 0 {
@@ -362,9 +364,7 @@ fn render_svg_pages(
     page_range: Option<&str>,
     prefix: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let doc = state
-        .doc()
-        .ok_or_else(|| "Nothing compiled yet — open the preview first".to_string())?;
+    let doc = require_doc(state)?;
 
     let total = doc.pages().len();
     if total == 0 {

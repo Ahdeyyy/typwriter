@@ -13,6 +13,7 @@ import type { EditorState } from "@codemirror/state";
 import type { EditorView, ViewUpdate } from "@codemirror/view";
 import { snippet } from "@codemirror/autocomplete";
 import { getCompletions } from "#lib/ipc/commands.ts";
+import { isTypstPath } from "#lib/paths.ts";
 import { editor } from "#lib/stores/editor.svelte.ts";
 import { pinScroll } from "./scroll-pin";
 import {
@@ -47,7 +48,7 @@ class CompletionStore {
   onCursorActivity(update: ViewUpdate) {
     const sel = update.state.selection.main;
     const head = sel.head;
-    if (!/\.typ$/i.test(editor.relPath ?? "") || !sel.empty) {
+    if (!isTypstPath(editor.relPath) || !sel.empty) {
       this.clear();
       return;
     }
@@ -86,7 +87,7 @@ class CompletionStore {
   /** Manual trigger (Sparkle button) — reaches places auto-trigger declines. */
   trigger(view: EditorView) {
     const scope = completionScope(view.state);
-    if (!/\.typ$/i.test(editor.relPath ?? "") || !view.state.selection.main.empty || scope === "comment" || scope === "raw") {
+    if (!isTypstPath(editor.relPath) || !view.state.selection.main.empty || scope === "comment" || scope === "raw") {
       this.clear();
       return;
     }
@@ -108,7 +109,7 @@ class CompletionStore {
   private async request(view: EditorView, explicit: boolean) {
     this.debounceTimer = null;
     const relPath = editor.relPath;
-    if (!relPath || !/\.typ$/i.test(relPath) || editor.view !== view || !view.state.selection.main.empty) return;
+    if (!isTypstPath(relPath) || editor.view !== view || !view.state.selection.main.empty) return;
     const seq = this.requestSeq;
     const head = view.state.selection.main.head;
     const startDoc = view.state.doc;

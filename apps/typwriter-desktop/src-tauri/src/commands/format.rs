@@ -511,62 +511,53 @@ fn locate_unique(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 /// Recursively collect every `.typ` file under `dir`, skipping symlinks,
-/// hidden directories (e.g. `.git`, `.typwriter`), and build/dependency
+/// hidden entries (e.g. `.git`, `.typwriter`), and build/dependency
 /// directories (`node_modules`, `target`, `dist`) with a bounded depth.
 fn collect_typ_files(dir: &Path) -> Vec<PathBuf> {
     const MAX_DEPTH: usize = 32;
     let mut files = Vec::new();
-    collect_typ_files_inner(dir, 0, MAX_DEPTH, &mut files);
-    files
-}
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
 
-fn collect_typ_files_inner(dir: &Path, depth: usize, max_depth: usize, files: &mut Vec<PathBuf>) {
-    if depth > max_depth {
-        return;
-    }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            warn!("collect_typ_files: failed to read dir={dir:?} err=\"{err}\"");
-            return;
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            continue;
         }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
+        let entries = match std::fs::read_dir(&cur) {
+            Ok(entries) => entries,
             Err(err) => {
-                warn!("collect_typ_files: skipped entry in dir={dir:?} err=\"{err}\"");
+                warn!("collect_typ_files: failed to read dir={cur:?} err=\"{err}\"");
                 continue;
             }
         };
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        if ft.is_dir() {
-            if matches!(name, "node_modules" | "target" | "dist") {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
                 continue;
             }
-            collect_typ_files_inner(&path, depth + 1, max_depth, files);
-        } else if ft.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
-        {
-            files.push(path);
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if ft.is_dir() {
+                if !matches!(name, "node_modules" | "target" | "dist") {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+            {
+                files.push(path);
+            }
         }
     }
+    files
 }
 
 #[cfg(test)]

@@ -8,14 +8,18 @@ export class ListenerScope {
     private active = true;
     private listeners = new Set<UnlistenFn>();
 
-    listen<T>(
-        subscribe: (handler: (payload: T) => void) => ResultAsync<UnlistenFn, string>,
-        handler: (payload: T) => void,
+    get destroyed(): boolean {
+        return !this.active;
+    }
+
+    listen<Args extends unknown[]>(
+        subscribe: (handler: (...args: Args) => void) => ResultAsync<UnlistenFn, string>,
+        handler: (...args: Args) => void,
         onError: (error: string) => void,
     ): void {
         if (!this.active) return;
-        void subscribe((payload) => {
-            if (this.active) handler(payload);
+        void subscribe((...args) => {
+            if (this.active) handler(...args);
         }).match((unlisten) => {
             if (this.active) this.listeners.add(unlisten);
             else unlisten();

@@ -261,25 +261,16 @@ pub fn resolve_entry_in_root(root: &Path, rel: &str) -> Result<PathBuf, String> 
     if rel.is_empty() || rel.ends_with(['/', '\\']) {
         return Err(format!("invalid entry path: {rel}"));
     }
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        return Err(format!("absolute paths are not allowed: {rel}"));
-    }
-    let mut normal_count = 0usize;
-    for component in rel_path.components() {
-        match component {
-            Component::Normal(_) => normal_count += 1,
-            Component::CurDir => return Err(format!("invalid entry path: {rel}")),
-            Component::ParentDir => return Err(format!("path traversal is not allowed: {rel}")),
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("absolute paths are not allowed: {rel}"))
-            }
-        }
-    }
-    if normal_count == 0 {
+    let abs = resolve_in_root(root, rel)?;
+    let has_curdir = Path::new(rel)
+        .components()
+        .any(|c| matches!(c, Component::CurDir));
+    let has_normal = Path::new(rel)
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)));
+    if has_curdir || !has_normal {
         return Err(format!("invalid entry path: {rel}"));
     }
-    let abs = root.join(rel_path);
     if abs == root {
         return Err("cannot target the workspace root".into());
     }

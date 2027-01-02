@@ -72,7 +72,6 @@
   );
 
   let popoutCloseUnlisten: (() => void) | null = null;
-  let workspaceDestroyed = false;
   const listenerScope = new ListenerScope();
 
   // Start/stop tinymist as the setting or workspace root changes. `reconcile`
@@ -142,7 +141,7 @@
   function attachPopoutCloseListener(win: WebviewWindow) {
     popoutCloseUnlisten?.();
     popoutCloseUnlisten = null;
-    if (workspaceDestroyed) return;
+    if (listenerScope.destroyed) return;
     win
       .onCloseRequested(() => {
         preview.poppedOut = false;
@@ -156,7 +155,7 @@
         popoutCloseUnlisten = null;
       })
       .then((unlisten) => {
-        if (workspaceDestroyed) {
+        if (listenerScope.destroyed) {
           unlisten();
           return;
         }
@@ -292,14 +291,13 @@
 
     WebviewWindow.getByLabel(PREVIEW_WINDOW_LABEL)
       .then((existing) => {
-        if (!existing || workspaceDestroyed) return;
+        if (!existing || listenerScope.destroyed) return;
         preview.poppedOut = true;
         attachPopoutCloseListener(existing);
       })
       .catch((err) => logError("preview popout lookup failed:", err));
   });
   onDestroy(() => {
-    workspaceDestroyed = true;
     listenerScope.destroy();
     lspClient.destroy();
     diagnostics.destroy();

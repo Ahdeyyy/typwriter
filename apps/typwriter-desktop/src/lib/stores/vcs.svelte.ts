@@ -241,7 +241,6 @@ class VcsStore {
         this.pageDiffLoading = true;
         this.pageDiffRequestId = null;
         this._earlyPageDiffs.clear();
-        this._earlyPageDiffErrors.clear();
         const request = ++this.pageRequest;
         return vcsPageDiffRequest(this.primaryId, this.secondaryId)
             .map((requestId) => {
@@ -250,15 +249,8 @@ class VcsStore {
                 const early = this._earlyPageDiffs.get(requestId);
                 if (early) {
                     this._earlyPageDiffs.clear();
-                    this._earlyPageDiffErrors.clear();
-                    this.applyPageDiff(early);
-                    return;
-                }
-                const earlyErr = this._earlyPageDiffErrors.get(requestId);
-                if (earlyErr !== undefined) {
-                    this._earlyPageDiffs.clear();
-                    this._earlyPageDiffErrors.clear();
-                    this.applyPageDiffError(requestId, earlyErr);
+                    if (early.ok) this.applyPageDiff(early.payload);
+                    else this.applyPageDiffError(requestId, early.message);
                 }
             })
             .mapErr((err) => {
@@ -266,20 +258,21 @@ class VcsStore {
                 this.pageDiffLoading = false;
                 this.pageDiffRequestId = null;
                 this._earlyPageDiffs.clear();
-                this._earlyPageDiffErrors.clear();
                 this.pageDiffError = err;
                 logError('vcs: requestPageDiff failed:', err);
                 return err;
             });
     }
 
-    private _earlyPageDiffs = new Map<number, PageDiffPayload>();
-    private _earlyPageDiffErrors = new Map<number, string>();
+    private _earlyPageDiffs = new Map<
+        number,
+        { ok: true; payload: PageDiffPayload } | { ok: false; message: string }
+    >();
 
     /** Apply a result from the worker, ignoring anything we no longer want. */
     applyPageDiff(payload: PageDiffPayload): void {
         if (this.pageDiffRequestId === null && this.pageDiffLoading) {
-            this._earlyPageDiffs.set(payload.request_id, payload);
+            this._earlyPageDiffs.set(payload.request_id, { ok: true, payload });
             return;
         }
         if (payload.request_id !== this.pageDiffRequestId) return;
@@ -292,7 +285,7 @@ class VcsStore {
     /** Record a worker-side failure for the request we're waiting on. */
     applyPageDiffError(requestId: number, message: string): void {
         if (this.pageDiffRequestId === null && this.pageDiffLoading) {
-            this._earlyPageDiffErrors.set(requestId, message);
+            this._earlyPageDiffs.set(requestId, { ok: false, message });
             return;
         }
         if (requestId !== this.pageDiffRequestId) return;
@@ -318,7 +311,6 @@ class VcsStore {
         this.pageDiffLoading = false;
         this.pageDiffRequestId = null;
         this._earlyPageDiffs.clear();
-        this._earlyPageDiffErrors.clear();
     }
 
     /** Forget the page diff *and* tell the backend to stand down: stop any
@@ -337,15 +329,19 @@ class VcsStore {
 
     // ─── Restore ─────────────────────────────────────────────────────────
 
+    private flushAllTabsResult(): ResultAsync<void, string> {
+        return ResultAsync.fromPromise(
+            editor.flushAllTabs(),
+            (err) => (err instanceof Error ? err.message : String(err))
+        );
+    }
+
     restoreWorkspaceTo(id: string): ResultAsync<void, string> {
         // Flush in-memory edits to disk first so the pre-restore safety
         // commit (created server-side) captures the user's actual current
         // state rather than what was last saved. Without this, unsaved
         // shadow edits would be silently discarded by the restore.
-        return ResultAsync.fromPromise(
-            editor.flushAllTabs(),
-            (err) => (err instanceof Error ? err.message : String(err))
-        )
+        return this.flushAllTabsResult()
             .andThen(() => vcsRestoreWorkspace(id))
             .andThen(() => this.refresh())
             .andThen(() =>
@@ -371,10 +367,7 @@ class VcsStore {
     }
 
     restoreSingleFile(id: string, path: string): ResultAsync<void, string> {
-        return ResultAsync.fromPromise(
-            editor.flushAllTabs(),
-            (err) => (err instanceof Error ? err.message : String(err))
-        )
+        return this.flushAllTabsResult()
             .andThen(() => vcsRestoreFile(id, path))
             .andThen(() => this.refresh())
             .andThen(() => ResultAsync.fromSafePromise(this.reloadAfterRestore()))

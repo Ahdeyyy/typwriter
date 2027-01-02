@@ -6,7 +6,7 @@ import { ResultAsync, errAsync, okAsync } from "neverthrow";
 import type { EditorView } from "@codemirror/view";
 import * as ipc from "#lib/ipc/commands.ts";
 import type { WorkspaceFileChange } from "#lib/ipc/types.ts";
-import { basename, remapPath } from "#lib/paths.ts";
+import { basename, isTypstPath, remapPath } from "#lib/paths.ts";
 import { minimalChange } from "#lib/editor/minimal-change.ts";
 import { settings } from "./settings.svelte";
 import { compileStore } from "./compile.svelte";
@@ -356,28 +356,36 @@ class EditorStore {
       } else if (change.kind === "gone") {
         // Never write a deleted file back out: drop the buffer and everything
         // scheduled against it, then fall back the way closing its tab would.
-        this.discardPendingWrites();
-        if (this.tabs.length) {
-          // Deliberately no `persistTabsNow()` on this path. `loadFile` moves
-          // `relPath` in a microtask, so a persist here would still see the
-          // *deleted* path and write it out as the active tab — over the
-          // metadata the backend just remapped correctly. That metadata is
-          // already right; `loadFile` refreshes it once the switch lands.
-          const fallback = this.tabs[Math.min(survivorsBeforeActive, this.tabs.length - 1)]!;
-          void this.loadFile(fallback).mapErr(() => {
-            if (this.relPath === active) {
-              this.newTabOpen = true;
-              this.clearFile();
-              this.persistTabsNow();
-            }
-          });
-          return;
-        }
-        this.newTabOpen = true;
-        this.clearFile();
+        this._closeDeletedActiveTab(active, survivorsBeforeActive);
+        return;
       }
     }
 
+    this.persistTabsNow();
+  }
+
+  /** Drop the deleted active tab's buffer and either load the surviving
+   *  neighbor at `fallbackIndex` or open an empty new tab. */
+  private _closeDeletedActiveTab(deletedPath: string, fallbackIndex: number) {
+    this.discardPendingWrites();
+    if (this.tabs.length) {
+      // Deliberately no `persistTabsNow()` on this path. `loadFile` moves
+      // `relPath` in a microtask, so a persist here would still see the
+      // *deleted* path and write it out as the active tab — over the
+      // metadata the backend just remapped correctly. That metadata is
+      // already right; `loadFile` refreshes it once the switch lands.
+      const fallback = this.tabs[Math.min(fallbackIndex, this.tabs.length - 1)]!;
+      void this.loadFile(fallback).mapErr(() => {
+        if (this.relPath === deletedPath) {
+          this.newTabOpen = true;
+          this.clearFile();
+          this.persistTabsNow();
+        }
+      });
+      return;
+    }
+    this.newTabOpen = true;
+    this.clearFile();
     this.persistTabsNow();
   }
 
@@ -431,21 +439,7 @@ class EditorStore {
       if (tabsChanged || activeGone) {
         this.tabs = kept;
         if (activeGone) {
-          this.discardPendingWrites();
-          if (this.tabs.length) {
-            const fallback = this.tabs[Math.min(survivorsBeforeActive, this.tabs.length - 1)]!;
-            void this.loadFile(fallback).mapErr(() => {
-              if (this.relPath === active) {
-                this.newTabOpen = true;
-                this.clearFile();
-                this.persistTabsNow();
-              }
-            });
-          } else {
-            this.newTabOpen = true;
-            this.clearFile();
-            this.persistTabsNow();
-          }
+          this._closeDeletedActiveTab(active, survivorsBeforeActive);
         } else {
           this.persistTabsNow();
         }
@@ -677,8 +671,7 @@ class EditorStore {
    */
   formatActive(): ResultAsync<void, string> {
     const view = this.view;
-    if (this.fileKind !== "text" || !this.relPath || !view) return okAsync(undefined);
-    if (!/\.typ$/i.test(this.relPath)) return okAsync(undefined);
+    if (this.fileKind !== "text" || !isTypstPath(this.relPath) || !view) return okAsync(undefined);
 
     const original = view.state.doc.toString();
     const cursor = view.state.selection.main.head;

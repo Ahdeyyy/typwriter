@@ -20,6 +20,7 @@
     type InlineDiagnostic,
   } from "#lib/editor/inline-diagnostics.ts";
   import { editor } from "#lib/stores/editor.svelte.ts";
+  import { isTypstPath } from "#lib/paths.ts";
   import { settings } from "#lib/stores/settings.svelte.ts";
   import { compileStore } from "#lib/stores/compile.svelte.ts";
   import { completions } from "#lib/editor/completion-controller.svelte.ts";
@@ -132,7 +133,7 @@
     () => settings.spellcheck,
     (on) => {
       editor.view?.dispatch({
-        effects: spellC.reconfigure(spellcheckFor(/\.typ$/i.test(editor.relPath ?? ""), on)),
+        effects: spellC.reconfigure(spellcheckFor(isTypstPath(editor.relPath), on)),
       });
     },
     { lazy: true },

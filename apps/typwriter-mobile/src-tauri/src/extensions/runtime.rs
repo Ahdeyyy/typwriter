@@ -224,14 +224,12 @@ fn load_or_eval_module(
     )
     .map_err(|diags| RuntimeError::Eval(format_diagnostics(&world, &diags)))?;
 
-    let stamps = world.read_stamps();
     if let Some(bundle) = mem_ref {
         bundle.store_module(
             entry.to_string(),
             peers_fp,
             Arc::clone(&world),
             module.clone(),
-            stamps,
         );
     } else if let Some(bundle) = dir_ref {
         bundle.store_module(
@@ -239,7 +237,6 @@ fn load_or_eval_module(
             peers_fp,
             Arc::clone(&world),
             module.clone(),
-            stamps,
         );
     }
 

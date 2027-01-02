@@ -1107,33 +1107,32 @@ fn resolve_peers_for(
         return Vec::new();
     }
     let mut peers = Vec::with_capacity(ext.manifest.uses.len());
-    let mut seen: HashSet<String> = HashSet::new();
-    seen.insert(ext.manifest.id.clone());
-    let mut queue: std::collections::VecDeque<(String, String)> = ext
+    let mut seen: HashSet<&str> = HashSet::from([ext.manifest.id.as_str()]);
+    let mut queue: std::collections::VecDeque<(&str, &str)> = ext
         .manifest
         .uses
         .iter()
-        .map(|dep| (ext.manifest.id.clone(), dep.clone()))
+        .map(|dep| (ext.manifest.id.as_str(), dep.as_str()))
         .collect();
 
     while let Some((requester_id, peer_id)) = queue.pop_front() {
-        if !seen.insert(peer_id.clone()) {
+        if !seen.insert(peer_id) {
             continue;
         }
         let Some(peer) = exts.iter().find(|e| e.manifest.id == peer_id) else {
-            peers.push(PeerExtension::unavailable(&peer_id));
+            peers.push(PeerExtension::unavailable(peer_id));
             continue;
         };
         if !is_active(peer, prefs)
             || peer.manifest.api.exports.is_empty()
-            || has_dependency_cycle(&requester_id, &peer_id, exts)
+            || has_dependency_cycle(requester_id, peer_id, exts)
         {
-            peers.push(PeerExtension::unavailable(&peer_id));
+            peers.push(PeerExtension::unavailable(peer_id));
             continue;
         }
         for transitive in &peer.manifest.uses {
             if !seen.contains(transitive.as_str()) {
-                queue.push_back((peer.manifest.id.clone(), transitive.clone()));
+                queue.push_back((peer.manifest.id.as_str(), transitive.as_str()));
             }
         }
         let settings = peer
